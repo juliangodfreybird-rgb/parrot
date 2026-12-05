@@ -22,10 +22,10 @@ final class PlacesStore {
     var favorites: [Place] { saved.favorites }
     var recents: [Place] { saved.recents }
 
-    init() {
-        file = URL.applicationSupportDirectory
-            .appending(path: "Parrot", directoryHint: .isDirectory)
-            .appending(path: "places.json")
+    init(file: URL = URL.applicationSupportDirectory
+        .appending(path: "Parrot", directoryHint: .isDirectory)
+        .appending(path: "places.json")) {
+        self.file = file
         do {
             saved = try JSONDecoder().decode(SavedPlaces.self, from: Data(contentsOf: file))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {

@@ -11,6 +11,7 @@ let package = Package(
     targets: [
         .target(name: "ParrotCore"),
         .executableTarget(name: "parrot-poc", dependencies: ["ParrotCore"]),
-        .testTarget(name: "ParrotCoreTests", dependencies: ["ParrotCore"]),
+        .target(name: "ParrotAppModel", dependencies: ["ParrotCore"], path: "App/Parrot/Model", exclude: ["PlaceSearch.swift"]),
+        .testTarget(name: "ParrotCoreTests", dependencies: ["ParrotCore", "ParrotAppModel"]),
     ]
 )

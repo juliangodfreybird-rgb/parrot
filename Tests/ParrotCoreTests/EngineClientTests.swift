@@ -32,31 +32,38 @@ import Testing
 
     @Test func helperDeathFailsItsRequestsAndTheNextRequestRestartsIt() async throws {
         try await withHelper { client, _ in
-            let initial: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            let (initial, initialSession): (Echo, LocationSessionID) = try await client.requestWithSession(
+                .setLocation, udid: "echo", deadline: .now + .seconds(3)
+            )
 
             async let waiting: Bool = stops(client, udid: "waiting")
             async let dying: Bool = stops(client, udid: "die")
             let (firstStopped, secondStopped) = await (waiting, dying)
             #expect(firstStopped && secondStopped)
 
-            let restarted: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            let stopped = await stoppedGeneration(client)
+            #expect(stopped == initialSession.generation)
+            let (restarted, restartedSession): (Echo, LocationSessionID) = try await client.requestWithSession(
+                .clearLocation, udid: "echo", deadline: .now + .seconds(3)
+            )
             #expect(restarted.pid != initial.pid)
-            await client.shutdown()
-            let events = await recordedEvents(client)
-            #expect(events.filter { $0 == .engineRestarted }.count == 1)
+            #expect(restarted.udid == initial.udid)
+            #expect(restartedSession.generation != initialSession.generation)
         }
     }
 
     @Test func deliversUnsolicitedEventsAndRequestProgress() async throws {
         try await withHelper { client, _ in
             let progress = OSAllocatedUnfairLock(initialState: [Double?]())
-            let _: EmptyResult = try await client.request(.mount, udid: "events", timeout: .seconds(3)) { fraction in
+            let (_, session): (EmptyResult, LocationSessionID) = try await client.requestWithSession(
+                .mount, udid: "events", deadline: .now + .seconds(3)
+            ) { fraction in
                 progress.withLock { $0.append(fraction) }
             }
             #expect(progress.withLock { $0 } == [nil, 0.5])
             await client.shutdown()
             let events = await recordedEvents(client)
-            #expect(events.contains(.sessionLost(udid: "events", reason: "Cable disconnected.")))
+            #expect(events.contains(.sessionLost(udid: "events", session: session, reason: "Cable disconnected.")))
             #expect(events.contains(.log("Fake helper diagnostic")))
         }
     }
@@ -80,12 +87,32 @@ import Testing
     @Test func shutdownWaitsForCleanupAndDoesNotRestart() async throws {
         try await withHelper { client, directory in
             let _: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
-            await client.shutdown()
-            let marker = directory.appendingPathComponent("saw-stdin-eof")
-            #expect(FileManager.default.fileExists(atPath: marker.path))
+            #expect(await client.shutdown(restoring: "slow-clear", deadline: .now + .seconds(7)))
+            let marker = directory.appendingPathComponent("cleared-udid")
+            let target = try String(contentsOf: marker, encoding: .utf8)
+            #expect(target == "slow-clear")
             #expect(await stops(client, udid: "echo"))
             let events = await recordedEvents(client)
-            #expect(!events.contains(.engineRestarted))
+            #expect(!events.contains { if case .engineStopped = $0 { true } else { false } })
+        }
+    }
+
+    @Test func shutdownCanStartAHelperForAKnownTargetAndReportsFailedCleanup() async throws {
+        try await withHelper { client, directory in
+            #expect(await !client.shutdown(restoring: "cannot-clear", deadline: .now + .seconds(3)))
+            let marker = directory.appendingPathComponent("attempted-udid")
+            let target = try String(contentsOf: marker, encoding: .utf8)
+            #expect(target == "cannot-clear")
+        }
+    }
+
+    @Test func shutdownRetriesOnAReplacementIfTheHelperDiesBeforeClearing() async throws {
+        try await withHelper { client, directory in
+            let _: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            #expect(await client.shutdown(restoring: "die-before-clear", deadline: .now + .seconds(3)))
+            let marker = directory.appendingPathComponent("cleared-udid")
+            let target = try String(contentsOf: marker, encoding: .utf8)
+            #expect(target == "die-before-clear")
         }
     }
 
@@ -106,6 +133,24 @@ import Testing
         }
     }
 
+    private func stoppedGeneration(_ client: EngineClient) async -> UUID? {
+        await withTaskGroup(of: UUID?.self) { group in
+            group.addTask {
+                for await event in client.events {
+                    if case let .engineStopped(generation) = event { return generation }
+                }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return nil
+            }
+            let generation = await group.next()
+            group.cancelAll()
+            return generation ?? nil
+        }
+    }
+
     private func recordedEvents(_ client: EngineClient) async -> [EngineEvent] {
         var events: [EngineEvent] = []
         for await event in client.events {
@@ -118,16 +163,16 @@ import Testing
         _ run: (EngineClient, URL) async throws -> Void
     ) async throws {
         let files = FileManager.default
-        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let package = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let directory = package.appendingPathComponent(".build").appendingPathComponent(UUID().uuidString, isDirectory: true)
         let bin = directory.appendingPathComponent(".venv/bin", isDirectory: true)
         try files.createDirectory(at: bin, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: directory) }
 
-        let packagePython = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("engine/.venv/bin/python")
+        let packagePython = package.appendingPathComponent("engine/.venv/bin/python")
         let python = files.isExecutableFile(atPath: packagePython.path)
             ? packagePython : URL(fileURLWithPath: "/usr/bin/python3")
         try files.createSymbolicLink(at: bin.appendingPathComponent("python"), withDestinationURL: python)
@@ -168,7 +213,24 @@ import Testing
             mode = request.get("udid")
             assert type(request["deadline_ms"]) is int
 
-            if mode in {"first", "second"}:
+            if request["cmd"] == "shutdown":
+                attempted = Path("attempted-udid")
+                if mode == "die-before-clear" and not attempted.exists():
+                    attempted.write_text(mode)
+                    os._exit(9)
+                attempted.write_text(mode or "")
+                if mode == "cannot-clear":
+                    send({"id": request["id"], "ok": False, "error": {
+                        "code": "device_disconnected", "message": "The test phone disconnected."
+                    }})
+                else:
+                    if mode == "slow-clear":
+                        assert 5_400 < request["deadline_ms"] - time.time_ns() // 1_000_000 <= 6_600
+                        time.sleep(5.1)
+                    Path("cleared-udid").write_text(mode or "")
+                    send({"id": request["id"], "ok": True, "data": {}})
+                break
+            elif mode in {"first", "second"}:
                 assert 0 < request["deadline_ms"] - time.time_ns() // 1_000_000 <= 3_100
                 paired_requests.append(request)
                 if len(paired_requests) == 2:
@@ -183,7 +245,7 @@ import Testing
                     os._exit(9)
             elif mode == "events":
                 print("Fake helper diagnostic", file=sys.stderr, flush=True)
-                send({"event": "session_lost", "udid": mode, "reason": "Cable disconnected."})
+                send({"event": "session_lost", "id": request["id"], "udid": mode, "reason": "Cable disconnected."})
                 for fraction in [None, 0.5]:
                     send({"event": "progress", "id": request["id"], "fraction": fraction})
                 send({"id": request["id"], "ok": True, "data": {}})

@@ -11,9 +11,15 @@ guard geteuid() == 0 else {
     fail("The tunnel helper requires administrator privileges.")
 }
 
+// usbmuxd can list Network devices as well as USB, so use only the USB RSD monitor.
+let usbOptions = ["--usb", "--no-wifi", "--no-usbmux", "--no-mobdev2"]
 let arguments = CommandLine.arguments
-guard arguments.count == 2, arguments[1].hasPrefix("/") else {
+let suppliedOptions = Array(arguments.dropFirst(2))
+guard arguments.count >= 2, arguments[1].hasPrefix("/") else {
     fail("The development Python path is missing. Rebuild Parrot to configure it.")
+}
+guard suppliedOptions.isEmpty || suppliedOptions == usbOptions else {
+    fail("Only USB tunnel options are supported.")
 }
 let python = arguments[1]
 
@@ -37,6 +43,7 @@ guard (pathInfo.st_uid == 0 || pathInfo.st_uid == console.st_uid),
 let child = Process()
 child.executableURL = URL(fileURLWithPath: python)
 child.arguments = ["-m", "pymobiledevice3", "remote", "tunneld", "--host", "127.0.0.1", "--port", "49151"]
+    + usbOptions
 child.currentDirectoryURL = URL(fileURLWithPath: "/")
 child.environment = [
     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",

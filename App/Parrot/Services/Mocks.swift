@@ -30,6 +30,8 @@ actor MockTunnelProvider: TunnelProvider {
         publish(.running)
     }
 
+    func recheckHealth() {}
+
     func stop() {
         connectedAt = nil
         publish(.notInstalled)
@@ -49,6 +51,9 @@ actor MockLocationService: LocationService {
     private var developerModeAvailableAt: ContinuousClock.Instant?
     private var toolsPrepared = false
     private var heldCoordinate: Coordinate?
+    private let generation = UUID()
+    private var requestID = 0
+    private var closed = false
 
     init(tunnel: MockTunnelProvider) {
         self.tunnel = tunnel
@@ -98,12 +103,15 @@ actor MockLocationService: LocationService {
         toolsPrepared = true
     }
 
-    func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) {
+    func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
         guard try await readiness(udid: udid).isReady else {
             throw ParrotError(code: "not_ready", message: "Finish setting up your iPhone first.")
         }
         try? await Task.sleep(for: .milliseconds(650))
+        guard !closed else { throw ParrotError(code: "engine_crashed", message: "The demo helper stopped.") }
         heldCoordinate = coordinate
+        requestID += 1
+        return LocationSessionID(generation: generation, requestID: requestID)
     }
 
     func clearLocation(udid: String) async throws(ParrotError) {
@@ -112,8 +120,10 @@ actor MockLocationService: LocationService {
         heldCoordinate = nil
     }
 
-    func shutdown() {
+    func shutdown(restoring udid: String?, deadline: ContinuousClock.Instant) -> Bool {
+        closed = true
         heldCoordinate = nil
         eventFeed.finish()
+        return true
     }
 }

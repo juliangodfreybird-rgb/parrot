@@ -61,7 +61,7 @@ struct MainWindow: View {
                     ErrorBanner(message: error.message) { model.lastError = nil }
                 }
                 if mode == .teleport {
-                    LocationMap(pin: model.selectedPin, held: model.spoofState.held?.pin,
+                    LocationMap(pin: model.selectedPin, held: model.spoofState.confirmedLocation?.pin,
                                 destination: mapDestination, onDropPin: { model.selectedPin = $0 })
                 } else {
                     ContentUnavailableView {
@@ -145,14 +145,14 @@ struct MainWindow: View {
             HStack(spacing: 14) {
                 phoneStatus
                 Divider().frame(height: 14)
-                Label(model.connectionDescription, systemImage: "link")
+                connectionStatus
                 Divider().frame(height: 14)
                 Label(model.activityDescription, systemImage: "location")
             }
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 14) {
                     phoneStatus
-                    Label(model.connectionDescription, systemImage: "link")
+                    connectionStatus
                 }
                 Label(model.activityDescription, systemImage: "location")
             }
@@ -162,6 +162,19 @@ struct MainWindow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+    }
+
+    private var connectionStatus: some View {
+        HStack(spacing: 6) {
+            Label(model.connectionDescription, systemImage: "link")
+            if model.connectionNeedsReconnect {
+                Button("Reconnect") {
+                    Task { await model.startConnection() }
+                }
+                .controlSize(.small)
+                .disabled(model.startingConnection)
+            }
+        }
     }
 
     @ViewBuilder
@@ -246,7 +259,8 @@ extension AppModel {
     }
 
     var connectionDescription: String {
-        switch tunnelStatus {
+        if connectionNeedsReconnect { return "iPhone tunnel unavailable" }
+        return switch tunnelStatus {
         case .notInstalled: "Helper needs setup"
         case .awaitingApproval: "Helper needs permission"
         case .starting: "Connecting…"
@@ -258,8 +272,9 @@ extension AppModel {
     var activityDescription: String {
         switch spoofState {
         case .idle: "Using real location"
-        case let .moving(pin, _, _): "Moving to \(pin.name)…"
-        case let .holding(location): "At \(location.pin.name)"
+        case let .moving(location): "Moving to \(location.pin.name)…"
+        case let .holding(location, _): "At \(location.pin.name)"
+        case let .possiblySimulating(location): "\(location.phone.name) may still be using a simulated location"
         case .restoring: "Restoring real location…"
         }
     }

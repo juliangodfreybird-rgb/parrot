@@ -13,28 +13,29 @@ struct HeldLocation: Equatable {
 
 enum SpoofState: Equatable {
     case idle
-    case moving(to: MapPin, phone: PhoneSummary, previous: HeldLocation?)
-    case holding(HeldLocation)
+    case moving(HeldLocation)
+    case holding(HeldLocation, LocationSessionID)
+    case possiblySimulating(HeldLocation)
     case restoring(HeldLocation)
 
     var held: HeldLocation? {
         switch self {
         case .idle: nil
-        case let .moving(_, _, previous): previous
-        case let .holding(location), let .restoring(location): location
+        case .moving(let location), .holding(let location, _),
+             .possiblySimulating(let location), .restoring(let location): location
         }
     }
 
     var isBusy: Bool {
         switch self {
         case .moving, .restoring: true
-        case .idle, .holding: false
+        case .idle, .holding, .possiblySimulating: false
         }
     }
 
-    var activePhone: PhoneSummary? {
-        if case let .moving(_, phone, _) = self { return phone }
-        return held?.phone
+    var confirmedLocation: HeldLocation? {
+        if case let .holding(location, _) = self { return location }
+        return nil
     }
 }
 
@@ -42,7 +43,7 @@ enum SpoofState: Equatable {
 final class AppModel {
     private let locationService: LocationService
     private let tunnel: TunnelProvider
-    let places = PlacesStore()
+    let places: PlacesStore
 
     private(set) var tunnelStatus: TunnelStatus = .notInstalled
     private(set) var phones: [PhoneSummary] = []
@@ -53,6 +54,7 @@ final class AppModel {
     var lastError: ParrotError?
 
     private(set) var startingConnection = false
+    private(set) var checkingPhones = false
     private(set) var revealingDeveloperMode = false
     private(set) var preparingTools = false
     private(set) var preparationProgress: Double?
@@ -60,14 +62,17 @@ final class AppModel {
     private var readinessRequest = UUID()
     private var lastPhoneCheckError: ParrotError?
     private var preparationRequest: UUID?
-    private var operation: UUID?
+    // An event can arrive before the continuation for a successful set resumes.
+    private var lostSessions: Set<LocationSessionID> = []
+    private var stoppedGenerations: Set<UUID> = []
     private var engineTask: Task<Void, Never>?
     private var tunnelTask: Task<Void, Never>?
     private var quitting = false
 
-    init(locationService: LocationService, tunnel: TunnelProvider) {
+    init(locationService: LocationService, tunnel: TunnelProvider, places: PlacesStore = PlacesStore()) {
         self.locationService = locationService
         self.tunnel = tunnel
+        self.places = places
         lastError = places.loadError
     }
 
@@ -76,14 +81,21 @@ final class AppModel {
         tunnelStatus == .running || tunnelStatus == .runningWithPasswordFallback
     }
 
+    var connectionNeedsReconnect: Bool {
+        guard readiness?.tunnelAvailable == false else { return false }
+        if case .failed = tunnelStatus { return true }
+        return connectionReady
+    }
+
     var teleportUnavailable: String? {
         if spoofState.isBusy { return "Wait for Parrot to finish changing your location." }
+        if let held = spoofState.held, let selectedPhoneID, held.phone.id != selectedPhoneID {
+            return "Restore the real location on \(held.phone.name) before using another iPhone."
+        }
+        if connectionNeedsReconnect { return "Reconnect your iPhone’s developer tunnel." }
         if !connectionReady { return "Open Setup to get the connection helper ready." }
         if selectedPhone == nil { return phones.isEmpty ? "Connect and unlock your iPhone first." : "Choose an iPhone first." }
         if readiness?.isReady != true { return "Finish setting up your iPhone first." }
-        if let held = spoofState.held, held.phone.id != selectedPhoneID {
-            return "Restore the real location on \(held.phone.name) before using another iPhone."
-        }
         if selectedPin == nil { return "Search for a place or click the map to choose where to go." }
         return nil
     }
@@ -113,7 +125,7 @@ final class AppModel {
     func pollWhileOpen() async {
         startListening()
         while !Task.isCancelled && !quitting {
-            await refreshPhones()
+            await checkAgain()
             try? await Task.sleep(for: .seconds(2))
         }
     }
@@ -126,7 +138,10 @@ final class AppModel {
         readiness = nil
     }
 
-    private func refreshPhones() async {
+    func checkAgain() async {
+        guard !checkingPhones, !quitting else { return }
+        checkingPhones = true
+        defer { checkingPhones = false }
         do {
             let connected = try await locationService.devices()
             guard !Task.isCancelled, !quitting else { return }
@@ -155,6 +170,9 @@ final class AppModel {
             guard !Task.isCancelled, !quitting, readinessRequest == request else { return }
             readiness = result
             lastPhoneCheckError = nil
+            if !result.tunnelAvailable && connectionReady {
+                await tunnel.recheckHealth()
+            }
         } catch {
             guard !Task.isCancelled, !quitting, readinessRequest == request else { return }
             readiness = nil
@@ -172,7 +190,10 @@ final class AppModel {
         guard !startingConnection, !quitting else { return }
         startingConnection = true
         defer { startingConnection = false }
-        do { try await tunnel.start() } catch { lastError = error }
+        do {
+            try await tunnel.start()
+            if let id = selectedPhoneID { await refreshReadiness(for: id) }
+        } catch { lastError = error }
     }
 
     func openApprovalSettings() { tunnel.openApprovalSettings() }
@@ -216,22 +237,26 @@ final class AppModel {
               coordinate.isValid, !quitting else { return }
         let pin = selectedPin.flatMap { $0.coordinate == coordinate ? $0 : nil }
             ?? MapPin(coordinate: coordinate, name: "Dropped pin")
-        let previous = spoofState.held
-        let token = UUID()
-        operation = token
-        spoofState = .moving(to: pin, phone: phone, previous: previous)
+        let location = HeldLocation(pin: pin, phone: phone)
+        spoofState = .moving(location)
+        defer {
+            lostSessions.removeAll()
+            stoppedGenerations.removeAll()
+        }
         do {
-            try await locationService.setLocation(coordinate, udid: phone.id)
+            let session = try await locationService.setLocation(coordinate, udid: phone.id)
+            guard !quitting else { return }
+            if lostSessions.contains(session) || stoppedGenerations.contains(session.generation) {
+                spoofState = .possiblySimulating(location)
+                return
+            }
+            spoofState = .holding(location, session)
         } catch {
-            guard operation == token else { return }
-            operation = nil
-            spoofState = previous.map(SpoofState.holding) ?? .idle
+            guard !quitting else { return }
+            spoofState = .possiblySimulating(location)
             lastError = error
             return
         }
-        guard operation == token else { return }
-        operation = nil
-        spoofState = .holding(HeldLocation(pin: pin, phone: phone))
         do {
             try places.recordTeleport(name: pin.name, coordinate: coordinate)
         } catch { lastError = error }
@@ -239,42 +264,44 @@ final class AppModel {
 
     func restoreRealLocation() async {
         guard restoreUnavailable == nil, let held = spoofState.held, !quitting else { return }
-        let token = UUID()
-        operation = token
         spoofState = .restoring(held)
         do {
             try await locationService.clearLocation(udid: held.phone.id)
-            guard operation == token else { return }
+            guard !quitting else { return }
             spoofState = .idle
         } catch {
-            guard operation == token else { return }
-            spoofState = .holding(held)
+            guard !quitting else { return }
+            spoofState = .possiblySimulating(held)
             lastError = error
         }
-        operation = nil
     }
 
-    func shutdown() async {
+    func shutdown(deadline: ContinuousClock.Instant) async -> Bool {
         quitting = true
-        operation = nil
+        let target = spoofState.held
+        if let target { spoofState = .restoring(target) }
         engineTask?.cancel()
         tunnelTask?.cancel()
-        await locationService.shutdown()
-        if await tunnel.status == .runningWithPasswordFallback { await tunnel.stop() }
+        let stopFallback = await tunnel.status == .runningWithPasswordFallback
+        let engineDeadline = stopFallback ? deadline - .milliseconds(400) : deadline
+        let restored = await locationService.shutdown(restoring: target?.phone.id, deadline: engineDeadline)
+        if stopFallback { await tunnel.stop() }
+        return restored || target == nil
     }
 
     private func handle(_ event: EngineEvent) {
-        switch event {
-        case .sessionLost(let id, _):
-            guard spoofState.activePhone?.id == id else { return }
-        case .engineRestarted:
+        switch (spoofState, event) {
+        case (.moving(let location), .sessionLost(let id, let session, _))
+            where location.phone.id.caseInsensitiveCompare(id) == .orderedSame:
+            lostSessions.insert(session)
+        case (.moving, .engineStopped(let generation)):
+            stoppedGenerations.insert(generation)
+        case (.holding(let location, let current), .sessionLost(_, let session, _)) where current == session:
+            spoofState = .possiblySimulating(location)
+        case (.holding(let location, let current), .engineStopped(let generation)) where current.generation == generation:
+            spoofState = .possiblySimulating(location)
+        default:
             break
-        case .log:
-            return
         }
-        operation = nil
-        spoofState = .idle
-        lastError = ParrotError(code: "location_ended",
-                                message: "Your iPhone is back at its real location — tap Teleport to set it again.")
     }
 }

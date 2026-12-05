@@ -57,6 +57,7 @@ struct TunnelFallback: Equatable, Sendable {
         session_dir=$3
         parrot_pid=$4
         parrot_start=$5
+        shift 5
 
         session_is_active() {
             [ -d "$session_dir" ] && [ ! -e "$session_dir/stop" ] &&
@@ -64,7 +65,7 @@ struct TunnelFallback: Equatable, Sendable {
         }
 
         session_is_active || exit 0
-        "$helper" "$python" &
+        "$helper" "$python" "$@" &
         child=$!
         stopping=0
         trap 'stopping=1' HUP TERM
@@ -84,8 +85,9 @@ struct TunnelFallback: Equatable, Sendable {
         """
 
     static func elevatedCommand(helper: String, python: String, directory: String,
-                                pid: pid_t, startTime: String) -> String {
+                                pid: pid_t, startTime: String, tunnelOptions: [String] = []) -> String {
         let arguments = [watchScript, "parrot-tunnel-watch", helper, python, directory, String(pid), startTime]
+            + tunnelOptions
         return "/bin/sh -c " + arguments.map(shellQuote).joined(separator: " ") +
             " </dev/null >/dev/null 2>&1 &"
     }

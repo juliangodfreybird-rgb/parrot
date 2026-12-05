@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager, redirect_stdout, suppress
 from dataclasses import dataclass
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from threading import Thread
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
+from weakref import WeakValueDictionary
 
 from developer_disk_image import repo as ddi_repository
 from packaging.version import Version
@@ -24,6 +26,8 @@ from urllib3.exceptions import ReadTimeoutError
 from pymobiledevice3 import exceptions as exc
 from pymobiledevice3.common import get_home_folder
 from pymobiledevice3.lockdown import DeviceClass, create_using_usbmux
+from pymobiledevice3.osu.os_utils import get_os_utils
+from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
 from pymobiledevice3.restore import tss
 from pymobiledevice3.services.amfi import AmfiService
 from pymobiledevice3.services.cryptexd import (
@@ -43,7 +47,7 @@ from pymobiledevice3.services.mobile_image_mounter import (
     uses_cryptex_image,
     uses_personalized_image,
 )
-from pymobiledevice3.tunneld.api import get_tunneld_device_by_udid
+from pymobiledevice3.tunneld.api import get_tunneld_tunnels
 from pymobiledevice3.usbmux import select_devices_by_connection_type
 
 LOG = logging.getLogger("parrot")
@@ -159,12 +163,68 @@ async def require_developer_access(client):
         raise exc.DeveloperModeIsNotEnabledError()
 
 
+def usb_rsd_interfaces(udid):
+    # Older macOS versions use Bonjour when IOKit cannot derive the private NCM address.
+    # The scope still has to belong to this iPhone's physical USB interface.
+    from ioregistry.exceptions import IORegistryException
+    from ioregistry.ioentry import get_io_services_by_type
+
+    serial = udid.replace("-", "").casefold()
+    for entry in get_io_services_by_type("IOEthernetInterface"):
+        try:
+            device = entry.get_parent_by_type("IOService", "IOUSBHostDevice").properties
+            name = entry.properties.get("BSD Name")
+        except IORegistryException:
+            continue
+        usb_serial = device.get("USB Serial Number", "")
+        if name and isinstance(usb_serial, str) and usb_serial.replace("-", "").casefold() == serial:
+            yield name
+
+
 async def find_tunnel(client):
-    rsd = await get_tunneld_device_by_udid(client.identifier, TUNNELD)
-    if rsd is not None and (rsd.udid or "").casefold() != client.identifier.casefold():
+    tunnels = await get_tunneld_tunnels(TUNNELD)
+    if not isinstance(tunnels, dict):
+        raise exc.TunneldConnectionError()
+    udid = client.identifier.casefold()
+    entries = next((entries for key, entries in tunnels.items() if key.casefold() == udid), [])
+    if not isinstance(entries, list):
+        raise exc.TunneldConnectionError()
+    usb_addresses = get_os_utils().usb_rsd_addresses() if entries else {}
+    usb_address = next(
+        (address for key, address in (usb_addresses or {}).items() if key.casefold() == udid), None,
+    )
+    usb_interfaces = set(usb_rsd_interfaces(udid)) if usb_addresses is None else set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("origin") is not None:
+            continue
+        interface = entry.get("interface", "")
+        # In 11.69.1 the listing's interface is the monitor's task key, not the utun name.
+        usb = isinstance(interface, str) and (
+            interface.casefold() == f"usbmux-{udid}-usb" or (usb_address is not None and interface == usb_address)
+        )
+        if not usb and usb_interfaces and isinstance(interface, str):
+            address, _, scope = interface.partition("%")
+            with suppress(ValueError):
+                usb = scope in usb_interfaces and ipaddress.IPv6Address(address).is_link_local
+        host, port = entry.get("tunnel-address"), entry.get("tunnel-port")
+        if not usb or not isinstance(host, str) or type(port) is not int or not 0 < port < 65536:
+            continue
+        rsd = RemoteServiceDiscoveryService(
+            (host, port), name=interface, auxiliary_metadata=entry.get("auxiliary-metadata"),
+        )
+        try:
+            await rsd.connect()
+        except (TimeoutError, OSError, *DROPPED_CHANNEL):
+            continue
+        if (rsd.udid or "").casefold() == udid:
+            return rsd
         await rsd.close()
-        raise exc.DeviceNotFoundError(client.identifier)
-    return rsd
+    return None
+
+
+async def ddi_mounted(provider):
+    async with MobileImageMounterService(provider) as mounter:
+        return await mounter.is_image_mounted(image_type_for_device(provider))
 
 
 async def developer_provider(stack, client):
@@ -189,8 +249,7 @@ async def status(client):
                 stack.push_async_callback(rsd.close)
         if client.paired:
             try:
-                async with MobileImageMounterService(rsd or client) as mounter:
-                    mounted = await mounter.is_image_mounted(image_type_for_device(client))
+                mounted = await ddi_mounted(rsd or client)
             except exc.InvalidConnectionError:
                 raise
             except STATUS_UNAVAILABLE:
@@ -252,9 +311,14 @@ class MountWorker:
 
     def __init__(self):
         self.work = None
+        self.lock = asyncio.Lock()
 
     async def run(self, operation, deadline_ms):
-        if self.work is not None:
+        async with self.lock:
+            return await self.run_exclusively(operation, deadline_ms)
+
+    async def run_exclusively(self, operation, deadline_ms):
+        if self.work is not None and not self.work.done():
             await asyncio.shield(self.work)
         seconds_left(deadline_ms)
         loop = asyncio.get_running_loop()
@@ -303,76 +367,135 @@ def sign_request(make_request, deadline_ms):
         return asyncio.run(make_request())
 
 
-async def mount_cryptex(provider, assets, worker, deadline_ms):
-    require_ddi_cryptex_support(provider.product_version, provider.udid)
-    async with CryptexdService(provider) as cryptex:
-        installed = await cryptex.copy_installed()
-        if any(item.identifier == DDI_CRYPTEX_IDENTIFIER for item in installed):
+async def install_cryptex(open_provider, assets, worker, deadline_ms):
+    async with open_provider() as provider:
+        if await ddi_mounted(provider):
+            return
+        require_ddi_cryptex_support(provider.product_version, provider.udid)
+        async with CryptexdService(provider) as cryptex:
+            identifiers = await cryptex.read_personalization_identifiers()
+            nonce = await cryptex.cryptex_nonce(assets.nonce_domain)
+
+    async def ticket_request():
+        request = tss.TSSRequest()
+        request.add_cryptex1_tags(assets.build_identity, identifiers, nonce)
+        return await request.send_receive()
+
+    ticket = await worker.run(lambda: sign_request(ticket_request, deadline_ms), deadline_ms)
+    signature = ticket.get("Cryptex1,Ticket") or ticket["ApImg4Ticket"]
+    if not signature:
+        raise exc.CryptexdError("Apple did not return a developer disk image ticket.")
+
+    async with open_provider() as provider:
+        if await ddi_mounted(provider):
+            return
+        async with CryptexdService(provider) as cryptex:
+            if await cryptex.cryptex_nonce(assets.nonce_domain) != nonce:
+                raise exc.CryptexdError("The developer disk image nonce changed while waiting for its ticket.")
+            installed = await cryptex.copy_installed()
             seconds_left(deadline_ms)
-            await cryptex.uninstall(DDI_CRYPTEX_IDENTIFIER)
-
-        identifiers = await cryptex.read_personalization_identifiers()
-        nonce = await cryptex.cryptex_nonce(assets.nonce_domain)
-
-        async def ticket_request():
-            request = tss.TSSRequest()
-            request.add_cryptex1_tags(assets.build_identity, identifiers, nonce)
-            return await request.send_receive()
-
-        ticket = await worker.run(lambda: sign_request(ticket_request, deadline_ms), deadline_ms)
-        seconds_left(deadline_ms)
-        await cryptex.install(
-            assets.image, assets.trustcache, ticket.get("Cryptex1,Ticket") or ticket["ApImg4Ticket"],
-            assets.info, assets.volumehash, assets.cryptex1_properties,
-        )
-        if not any(item.identifier == DDI_CRYPTEX_IDENTIFIER for item in await cryptex.copy_installed()):
-            raise exc.CryptexdError("The developer disk image cryptex did not appear after install.")
+            if any(item.identifier == DDI_CRYPTEX_IDENTIFIER for item in installed):
+                await cryptex.uninstall(DDI_CRYPTEX_IDENTIFIER)
+            await cryptex.install(
+                assets.image, assets.trustcache, signature,
+                assets.info, assets.volumehash, assets.cryptex1_properties,
+            )
+        await verify_mount(provider)
 
 
-async def mount_image(provider, worker, deadline_ms, progress):
-    personalized = uses_personalized_image(provider)
-    cryptex = uses_cryptex_image(provider)
-    mounter_type = PersonalizedImageMounter if personalized else DeveloperDiskImageMounter
-    async with mounter_type(provider) as mounter:
-        await mounter.raise_if_cannot_mount()
+async def personalized_ticket(open_provider, assets, worker, deadline_ms):
+    _, build_manifest, _, digest = assets
+    async with open_provider() as provider, PersonalizedImageMounter(provider) as mounter:
+        if await mounter.is_image_mounted(image_type_for_device(provider)):
+            return None
+        try:
+            return await mounter.query_personalization_manifest("DeveloperDiskImage", digest)
+        except exc.MissingManifestError:
+            await mounter.close()
+        identifiers = await mounter.query_personalization_identifiers()
+        nonce = await mounter.query_nonce("DeveloperDiskImage")
+        ecid = provider.ecid
+
+    async def ticket_request():
+        return await request_personalization_manifest(plistlib.loads(build_manifest), identifiers, ecid, nonce)
+
+    return await worker.run(lambda: sign_request(ticket_request, deadline_ms), deadline_ms)
+
+
+async def install_image(open_provider, mounter_type, payload, ticket, extras, deadline_ms):
+    async with open_provider() as provider:
+        async with mounter_type(provider) as mounter:
+            if await mounter.is_image_mounted(image_type_for_device(provider)):
+                return
+            try:
+                seconds_left(deadline_ms)
+                await mounter.upload_image(mounter.IMAGE_TYPE, payload, ticket)
+                seconds_left(deadline_ms)
+                await mounter.mount_image(mounter.IMAGE_TYPE, ticket, extras=extras)
+            except exc.AlreadyMountedError:
+                pass
+        await verify_mount(provider)
+
+
+async def verify_mount(provider):
+    if not await ddi_mounted(provider):
+        raise exc.NotMountedError()
+
+
+async def mount_image(open_provider, worker, deadline_ms, progress):
+    async with open_provider() as provider:
+        if await ddi_mounted(provider):
+            progress(1.0)
+            return
+        personalized = uses_personalized_image(provider)
+        cryptex = uses_cryptex_image(provider)
+        ios_version = provider.product_version
 
     kind, files = ("cryptex", 5) if cryptex else ("personalized", 3) if personalized else ("classic", 2)
     loop = asyncio.get_running_loop()
     progress(None)
     http = BoundedHTTP(deadline_ms, lambda fraction: loop.call_soon_threadsafe(progress, fraction), files)
-    ios_version = provider.product_version
     assets = await worker.run(lambda: prepare_image(kind, ios_version, http), deadline_ms)
-    seconds_left(deadline_ms)
     progress(0.8)
     if cryptex:
-        await mount_cryptex(provider, assets, worker, deadline_ms)
+        await install_cryptex(open_provider, assets, worker, deadline_ms)
+    elif personalized:
+        ticket = await personalized_ticket(open_provider, assets, worker, deadline_ms)
+        if ticket is not None:
+            payload, _, trust_cache, _ = assets
+            await install_image(
+                open_provider, PersonalizedImageMounter, payload, ticket, {"ImageTrustCache": trust_cache}, deadline_ms,
+            )
     else:
-        async with mounter_type(provider) as mounter:
-            extras = None
-            if personalized:
-                payload, build_manifest, trust_cache, digest = assets
-                extras = {"ImageTrustCache": trust_cache}
-                try:
-                    ticket = await mounter.query_personalization_manifest("DeveloperDiskImage", digest)
-                except exc.MissingManifestError:
-                    await mounter.close()
-                    identifiers = await mounter.query_personalization_identifiers()
-                    nonce = await mounter.query_nonce("DeveloperDiskImage")
-                    ecid = provider.ecid
-
-                    async def ticket_request():
-                        return await request_personalization_manifest(
-                            plistlib.loads(build_manifest), identifiers, ecid, nonce,
-                        )
-
-                    ticket = await worker.run(lambda: sign_request(ticket_request, deadline_ms), deadline_ms)
-            else:
-                payload, ticket = assets
-            seconds_left(deadline_ms)
-            await mounter.upload_image(mounter.IMAGE_TYPE, payload, ticket)
-            seconds_left(deadline_ms)
-            await mounter.mount_image(mounter.IMAGE_TYPE, ticket, extras=extras)
+        payload, ticket = assets
+        await install_image(open_provider, DeveloperDiskImageMounter, payload, ticket, None, deadline_ms)
     progress(1.0)
+
+
+class DeviceCommands:
+    """Serialize access to one device and give waiting clears the next turn."""
+
+    def __init__(self):
+        self.condition = asyncio.Condition()
+        self.running = False
+        self.waiting_clears = 0
+
+    @asynccontextmanager
+    async def hold(self, *, clear=False):
+        async with self.condition:
+            self.waiting_clears += clear
+            try:
+                await self.condition.wait_for(lambda: not self.running and (clear or not self.waiting_clears))
+                self.running = True
+            finally:
+                self.waiting_clears -= clear
+                self.condition.notify_all()
+        try:
+            yield
+        finally:
+            async with self.condition:
+                self.running = False
+                self.condition.notify_all()
 
 
 def coordinate(request, key, limit):
@@ -397,7 +520,9 @@ class LocationSession:
     udid: str
     stack: AsyncExitStack
     channel: LocationChannel
-    watcher: asyncio.Task | None = None
+    request_id: int
+    usb_device_id: int
+    watchers: tuple[asyncio.Task, ...] = ()
     lost: bool = False
 
 
@@ -406,7 +531,25 @@ class Engine:
         self.emit = emit
         self.session = None
         self.held_udid = None
+        self.setting_location = False
+        self.device_commands = WeakValueDictionary()
+        self.location_commands = DeviceCommands()
+        self.mounting = set()
         self.mount_worker = MountWorker()
+
+    def commands_for(self, udid):
+        key = udid.casefold()
+        commands = self.device_commands.get(key)
+        if commands is None:
+            commands = self.device_commands[key] = DeviceCommands()
+        return commands
+
+    @asynccontextmanager
+    async def mount_provider(self, udid):
+        async with self.commands_for(udid).hold(), AsyncExitStack() as stack:
+            client = await stack.enter_async_context(usb_iphone(udid))
+            await require_developer_access(client)
+            yield await developer_provider(stack, client)
 
     @asynccontextmanager
     async def open_location(self, udid):
@@ -416,27 +559,49 @@ class Engine:
             provider = await developer_provider(stack, client)
             dvt = await stack.enter_async_context(DvtProvider(provider))
             channel = await stack.enter_async_context(await dvt.dtx.open_channel(LocationChannel))
-            yield channel, dvt.dtx
+            yield channel, dvt.dtx, client.service.mux_device.devid
 
     def session_lost(self, session, detail):
         if self.session is session and not session.lost:
             session.lost = True
             LOG.info("Location channel closed: %s", detail)
-            self.emit({"event": "session_lost", "udid": session.udid, "reason": DISCONNECTED})
+            # The set reply owns the outcome while a retry is possible.
+            if not self.setting_location:
+                self.emit({
+                    "event": "session_lost", "id": session.request_id,
+                    "udid": session.udid, "reason": DISCONNECTED,
+                })
 
     async def watch_transport(self, session, connection):
         await connection.wait_disconnected()
         self.session_lost(session, "DTX transport disconnected")
 
+    async def session_has_usb(self, session):
+        try:
+            async with asyncio.timeout(2):
+                connected = await usb_devices()
+        except (TimeoutError, OSError, EngineError, exc.MuxException):
+            connected = []
+        if any(device.devid == session.usb_device_id and device.serial.casefold() == session.udid.casefold()
+               for device in connected):
+            return not session.lost
+        self.session_lost(session, "USB detached")
+        return False
+
+    async def watch_usb(self, session):
+        while await self.session_has_usb(session):
+            await asyncio.sleep(0.5)
+
     async def close_session(self):
         session, self.session = self.session, None
         if session is not None:
-            session.watcher.cancel()
+            for watcher in session.watchers:
+                watcher.cancel()
             session.channel.report_loss = None
             with suppress(*DROPPED_CHANNEL):
                 await session.stack.aclose()
 
-    async def set_location(self, udid, lat, lon, deadline_ms):
+    async def set_location(self, udid, lat, lon, request_id, deadline_ms):
         if self.held_udid is not None:
             if self.held_udid.casefold() != udid.casefold():
                 raise EngineError("device_error", "Clear the location on the iPhone already simulating before selecting another iPhone.")
@@ -448,21 +613,28 @@ class Engine:
                 await self.close_session()
             if self.session is None:
                 async with AsyncExitStack() as stack:
-                    channel, connection = await stack.enter_async_context(self.open_location(udid))
+                    channel, connection, device_id = await stack.enter_async_context(self.open_location(udid))
                     seconds_left(deadline_ms)
-                    session = LocationSession(udid, stack.pop_all(), channel)
+                    session = LocationSession(udid, stack.pop_all(), channel, request_id, device_id)
                     self.session = session
                     channel.report_loss = lambda detail, current=session: self.session_lost(current, detail)
-                    session.watcher = asyncio.create_task(self.watch_transport(session, connection))
+                    session.watchers = (
+                        asyncio.create_task(self.watch_transport(session, connection)),
+                        asyncio.create_task(self.watch_usb(session)),
+                    )
 
             seconds_left(deadline_ms)
             session = self.session
-            # iOS may apply the set before a reply arrives, or before stdout delivers it.
-            self.held_udid = session.udid
+            session.request_id = request_id
             try:
-                if session.channel.closed:
+                if session.channel.closed or not await self.session_has_usb(session):
                     raise exc.ChannelClosedError()
+                seconds_left(deadline_ms)
+                # iOS may apply the set before a reply arrives, or before stdout delivers it.
+                self.held_udid = session.udid
                 await session.channel.simulate_location_with_latitude_longitude_(lat, lon)
+                if session.lost:
+                    raise exc.ChannelClosedError()
                 return
             except DROPPED_CHANNEL:
                 self.session_lost(session, "Location command lost its channel")
@@ -476,7 +648,7 @@ class Engine:
             session = self.session
             if session is not None:
                 try:
-                    if not session.lost and not session.channel.closed:
+                    if not session.lost and not session.channel.closed and await self.session_has_usb(session):
                         seconds_left(deadline_ms)
                         await session.channel.stop_location_simulation()
                         self.held_udid = None
@@ -487,16 +659,19 @@ class Engine:
                 if self.held_udid is None:
                     return
 
-        async with self.open_location(udid) as (channel, _):
+        async with self.open_location(udid) as (channel, _, _):
             seconds_left(deadline_ms)
             await channel.stop_location_simulation()
             if clearing_held:
                 self.held_udid = None
 
-    async def shutdown(self, deadline_ms):
+    async def shutdown(self, udid, deadline_ms):
         try:
-            if self.held_udid is not None:
-                await self.clear_location(self.held_udid, deadline_ms)
+            target = self.held_udid or udid
+            if target is not None:
+                await self.clear_location(target, deadline_ms)
+            if udid is not None and target.casefold() != udid.casefold():
+                await self.clear_location(udid, deadline_ms)
         finally:
             await self.close_session()
 
@@ -512,41 +687,47 @@ class Engine:
         if not isinstance(udid, str) or not udid.strip():
             raise EngineError("invalid_request", "Provide a valid iPhone identifier.")
 
-        if command == "set_location":
-            await self.set_location(
-                udid, coordinate(request, "lat", 90), coordinate(request, "lon", 180), deadline_ms,
-            )
-            return {}
-        if command == "clear_location":
-            await self.clear_location(udid, deadline_ms)
-            return {}
+        if command == "mount":
+            key = udid.casefold()
+            if key in self.mounting:
+                raise EngineError("timed_out", "Parrot is already preparing this iPhone.")
+            self.mounting.add(key)
+            reporting = True
 
-        async with AsyncExitStack() as stack:
-            client = await stack.enter_async_context(usb_iphone(udid))
-            if command == "status":
-                return await status(client)
-            if command == "reveal_developer_mode":
+            def progress(fraction):
+                if reporting and deadline_ms > time.time_ns() // 1_000_000:
+                    self.emit({"event": "progress", "id": request["id"], "fraction": fraction})
+
+            try:
+                await mount_image(lambda: self.mount_provider(udid), self.mount_worker, deadline_ms, progress)
+                return {"ddi_mounted": True}
+            finally:
+                reporting = False
+                self.mounting.remove(key)
+
+        clearing = command == "clear_location"
+        async with self.commands_for(udid).hold(clear=clearing):
+            if command in ("set_location", "clear_location"):
+                async with self.location_commands.hold(clear=clearing):
+                    if clearing:
+                        await self.clear_location(udid, deadline_ms)
+                    else:
+                        lat, lon = coordinate(request, "lat", 90), coordinate(request, "lon", 180)
+                        self.setting_location = True
+                        try:
+                            await self.set_location(udid, lat, lon, request["id"], deadline_ms)
+                        finally:
+                            self.setting_location = False
+                    return {}
+
+            async with usb_iphone(udid) as client:
+                if command == "status":
+                    return await status(client)
                 if not client.paired:
                     raise exc.NotPairedError()
                 seconds_left(deadline_ms)
                 await AmfiService(client).reveal_developer_mode_option_in_ui()
                 return {}
-            await require_developer_access(client)
-            provider = await developer_provider(stack, client)
-            request_id = request["id"]
-            reporting = True
-
-            def progress(fraction):
-                if reporting and deadline_ms > time.time_ns() // 1_000_000:
-                    self.emit({"event": "progress", "id": request_id, "fraction": fraction})
-
-            try:
-                await mount_image(provider, self.mount_worker, deadline_ms, progress)
-            except exc.AlreadyMountedError:
-                progress(1.0)
-            finally:
-                reporting = False
-            return {"ddi_mounted": True}
 
 
 def error_response(request_id, error):
@@ -556,9 +737,11 @@ def error_response(request_id, error):
 async def serve(input_fd, output_fd):
     loop = asyncio.get_running_loop()
     stopped = asyncio.Event()
-    pending = asyncio.Queue(maxsize=MAX_PENDING)
+    active = set()
     input_buffer = bytearray()
     outgoing = deque()
+    drained = asyncio.Event()
+    shutdown_request = None
 
     def flush():
         try:
@@ -575,17 +758,20 @@ async def serve(input_fd, output_fd):
         except OSError:
             stopped.set()
         loop.remove_writer(output_fd)
+        drained.set()
 
-    def emit(message):
-        if stopped.is_set():
+    def emit(message, *, final=False):
+        if stopped.is_set() and not final:
             return
         if len(outgoing) >= MAX_PENDING * 2:
             stopped.set()
             return
+        drained.clear()
         outgoing.append(json.dumps(message, allow_nan=False).encode() + b"\n")
         flush()
 
     def receive():
+        nonlocal shutdown_request
         try:
             chunk = os.read(input_fd, 4096)
         except BlockingIOError:
@@ -610,51 +796,76 @@ async def serve(input_fd, output_fd):
             except (ValueError, RecursionError):
                 emit(error_response(None, EngineError("invalid_request", "Send a JSON object with an integer request ID.")))
                 continue
-            try:
-                pending.put_nowait(request)
-            except asyncio.QueueFull:
+            if request.get("cmd") == "shutdown":
+                udid, deadline_ms = request.get("udid"), request.get("deadline_ms")
+                if (udid is not None and (not isinstance(udid, str) or not udid.strip())) or (
+                    type(deadline_ms) is not int or not -(2**63) <= deadline_ms < 2**63
+                ):
+                    emit(error_response(request["id"], EngineError("invalid_request", "Invalid cleanup request.")))
+                    continue
+                shutdown_request = request
+                loop.remove_reader(input_fd)
+                stopped.set()
+                break
+            limit = MAX_PENDING + (request.get("cmd") == "clear_location")
+            if len(active) >= limit:
                 emit(error_response(request["id"], EngineError("timed_out", "Parrot is busy. Try again in a moment.")))
+                continue
+            task = asyncio.create_task(process_request(request))
+            active.add(task)
+            task.add_done_callback(active.discard)
         if len(input_buffer) > MAX_REQUEST_BYTES:
             stopped.set()
 
     engine = Engine(emit)
 
-    async def process_requests():
-        while not stopped.is_set():
-            request = await pending.get()
-            request_id = request["id"]
-            command = request.get("cmd")
-            deadline_ms = request.get("deadline_ms")
-            try:
-                if type(deadline_ms) is not int or not -(2**63) <= deadline_ms < 2**63:
-                    raise EngineError("invalid_request", "Provide a valid request deadline.")
-                async with asyncio.timeout(seconds_left(deadline_ms)):
-                    data = await engine.dispatch(request, deadline_ms)
-                emit({"id": request_id, "ok": True, "data": data})
-            except Exception as error:
-                if not isinstance(error, (EngineError, TimeoutError)):
-                    LOG.warning("%s failed: %s: %s", command, type(error).__name__, error)
-                emit(error_response(request_id, friendly_error(error, command)))
+    async def process_request(request):
+        if stopped.is_set():
+            return
+        request_id = request["id"]
+        command = request.get("cmd")
+        deadline_ms = request.get("deadline_ms")
+        try:
+            if type(deadline_ms) is not int or not -(2**63) <= deadline_ms < 2**63:
+                raise EngineError("invalid_request", "Provide a valid request deadline.")
+            async with asyncio.timeout(seconds_left(deadline_ms)):
+                data = await engine.dispatch(request, deadline_ms)
+            emit({"id": request_id, "ok": True, "data": data})
+        except Exception as error:
+            if not isinstance(error, (EngineError, TimeoutError)):
+                LOG.warning("%s failed: %s: %s", command, type(error).__name__, error)
+            emit(error_response(request_id, friendly_error(error, command)))
 
     os.set_blocking(input_fd, False)
     os.set_blocking(output_fd, False)
     loop.add_reader(input_fd, receive)
-    worker = asyncio.create_task(process_requests())
     try:
         await stopped.wait()
     finally:
         stopped.set()
         loop.remove_reader(input_fd)
-        loop.remove_writer(output_fd)
-        # Cancellation prevents queued work and in-flight host preparation from reaching the phone.
-        worker.cancel()
-        deadline_ms = time.time_ns() // 1_000_000 + 5000
+        # Drop queued commands and cancel active work before clearing on this connection.
+        remaining = set(active)
+        for task in remaining:
+            task.cancel()
+        deadline_ms = shutdown_request["deadline_ms"] if shutdown_request else time.time_ns() // 1_000_000 + 7000
+        target = shutdown_request.get("udid") if shutdown_request else None
         try:
-            async with asyncio.timeout(5):
-                await asyncio.wait({worker})
-                await engine.shutdown(deadline_ms)
+            async with asyncio.timeout(seconds_left(deadline_ms)):
+                if remaining:
+                    await asyncio.wait(remaining)
+                await engine.shutdown(target, deadline_ms)
+            if shutdown_request:
+                emit({"id": shutdown_request["id"], "ok": True, "data": {}}, final=True)
         except Exception as error:
             LOG.warning("Could not clear the location on exit: %s", error)
+            if shutdown_request:
+                emit(error_response(shutdown_request["id"], friendly_error(error, "clear_location")), final=True)
+        if outgoing:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(seconds_left(deadline_ms)):
+                    await drained.wait()
+        loop.remove_writer(output_fd)
 
 
 if __name__ == "__main__":

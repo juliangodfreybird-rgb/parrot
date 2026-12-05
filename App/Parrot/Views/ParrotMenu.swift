@@ -8,10 +8,16 @@ struct ParrotMenu: View {
         Text(model.phoneDescription)
         Text(model.connectionDescription)
         Text(model.activityDescription)
-        if let location = model.spoofState.held {
+        if let location = model.spoofState.confirmedLocation {
             Text("Current place: \(location.pin.name)")
         }
         Divider()
+        if model.connectionNeedsReconnect {
+            Button("Reconnect") {
+                Task { await model.startConnection() }
+            }
+            .disabled(model.startingConnection)
+        }
         Button("Restore real location") {
             Task { await model.restoreRealLocation() }
         }

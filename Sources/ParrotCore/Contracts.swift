@@ -81,13 +81,24 @@ public struct DeviceReadiness: Sendable, Equatable {
     }
 }
 
+/// Identifies the set that established a location on one helper process.
+public struct LocationSessionID: Sendable, Hashable {
+    public let generation: UUID
+    public let requestID: Int
+
+    public init(generation: UUID, requestID: Int) {
+        self.generation = generation
+        self.requestID = requestID
+    }
+}
+
 /// Asynchronous things the engine reports without being asked.
 public enum EngineEvent: Sendable, Equatable {
     /// The phone holding a simulated location disconnected or its channel dropped.
-    /// iOS has probably reverted to the real location.
-    case sessionLost(udid: String, reason: String)
-    /// The helper process died unexpectedly and was restarted. Any held location was lost.
-    case engineRestarted
+    /// The app can no longer confirm the simulated location.
+    case sessionLost(udid: String, session: LocationSessionID, reason: String)
+    /// A helper connection was retired. A later generation may already be active.
+    case engineStopped(generation: UUID)
     /// A diagnostic line for the log viewer (never shown as an alert).
     case log(String)
 }
@@ -115,7 +126,7 @@ public protocol LocationService: AnyObject, Sendable {
 
     /// Sets the simulated location and keeps holding it until cleared.
     /// Calling again moves the held location without a gap.
-    func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError)
+    func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID
 
     /// Stops simulating so the phone returns to its real location.
     func clearLocation(udid: String) async throws(ParrotError)
@@ -123,9 +134,9 @@ public protocol LocationService: AnyObject, Sendable {
     /// Unsolicited events. Single consumer (the app model).
     var events: AsyncStream<EngineEvent> { get }
 
-    /// Best-effort, time-bounded (≤ 5 s) cleanup for app quit: clears any held
-    /// location on the phone that holds it, then stops the helper.
-    func shutdown() async
+    /// Restore the specified phone if needed and stop the helper within the quit deadline.
+    /// Returns whether restoration was confirmed.
+    func shutdown(restoring udid: String?, deadline: ContinuousClock.Instant) async -> Bool
 }
 
 // MARK: - TunnelProvider (implemented by the tunnel layer)
@@ -152,6 +163,8 @@ public protocol TunnelProvider: AnyObject, Sendable {
     /// Ensures the tunnel is running: approve-once background helper first,
     /// falling back to a one-time-per-session admin password prompt.
     func start() async throws(ParrotError)
+    /// Recheck the reachability of a helper reported as running.
+    func recheckHealth() async
     /// Stops the tunnel (used on quit only when the fallback is active).
     func stop() async
     /// Opens System Settings at Login Items so the user can approve the helper.

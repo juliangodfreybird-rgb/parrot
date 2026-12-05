@@ -35,11 +35,48 @@ final class ParrotAppDelegate: NSObject, NSApplicationDelegate {
         guard let model else { return .terminateNow }
         guard !waitingForCleanup else { return .terminateLater }
         waitingForCleanup = true
+        let deadline = ContinuousClock.now + .seconds(8)
+        let progress = model.spoofState.held.map { _ in showRestoringLocation() }
         Task {
-            await model.shutdown()
+            let restored = await model.shutdown(deadline: deadline)
+            progress?.orderOut(nil)
+            if !restored {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Parrot couldn’t confirm your real location was restored"
+                alert.informativeText = "Restart your iPhone to return to your real location."
+                alert.addButton(withTitle: "Quit Parrot")
+                alert.runModal()
+            }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    private func showRestoringLocation() -> NSPanel {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 310, height: 70),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        panel.title = "Parrot"
+        panel.isReleasedWhenClosed = false
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.startAnimation(nil)
+        let stack = NSStackView(views: [spinner, NSTextField(labelWithString: "Restoring your real location…")])
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        if let content = panel.contentView {
+            content.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            ])
+        }
+        panel.center()
+        panel.orderFrontRegardless()
+        return panel
     }
 }
 

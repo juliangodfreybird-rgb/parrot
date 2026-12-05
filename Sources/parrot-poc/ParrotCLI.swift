@@ -16,17 +16,17 @@ struct ParrotCLI {
         let logs = Task {
             for await event in service.events {
                 if case .log(let message) = event { writeError(message) }
-                if case .sessionLost(let udid, let reason) = event { writeError("\(udid) — \(reason)") }
-                if case .engineRestarted = event { writeError("The Parrot helper restarted.") }
+                if case .sessionLost(let udid, _, let reason) = event { writeError("\(udid) — \(reason)") }
+                if case .engineStopped = event { writeError("The Parrot helper stopped.") }
             }
         }
         do {
             let (command, udid) = try parse(arguments)
             try await run(command, udid: udid, service: service)
-            await service.shutdown()
+            _ = await service.shutdown()
             await logs.value
         } catch {
-            await service.shutdown()
+            _ = await service.shutdown()
             await logs.value
             writeError(error.localizedDescription)
             exit(1)
@@ -127,13 +127,20 @@ struct ParrotCLI {
         }
 
         let target = try await selectPhone(udid, service: service)
-        try await service.setLocation(coordinate, udid: target)
-        print("Simulating \(coordinate.latitude), \(coordinate.longitude). Press Ctrl-C to restore your real location.")
-        fflush(nil)
-        var iterator = signals.makeAsyncIterator()
-        _ = await iterator.next()
-        try await service.clearLocation(udid: target)
-        print("Location simulation cleared.")
+        do throws(ParrotError) {
+            _ = try await service.setLocation(coordinate, udid: target)
+            print("Simulating \(coordinate.latitude), \(coordinate.longitude). Press Ctrl-C to restore your real location.")
+            fflush(nil)
+            var iterator = signals.makeAsyncIterator()
+            _ = await iterator.next()
+            try await service.clearLocation(udid: target)
+            print("Location simulation cleared.")
+        } catch {
+            if await !service.shutdown(restoring: target) {
+                writeError("Restart your iPhone to return to your real location.")
+            }
+            throw error
+        }
     }
 
     private static func answer(_ value: Bool?) -> String {

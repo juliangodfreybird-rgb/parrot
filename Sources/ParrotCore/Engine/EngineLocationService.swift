@@ -38,24 +38,32 @@ public final class EngineLocationService: LocationService {
         let _: EmptyResult = try await request(.revealDeveloperMode, udid: udid)
     }
 
-    public func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) {
+    public func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
         guard coordinate.isValid else {
             throw ParrotError(
                 code: "invalid_coordinates",
                 message: "Enter a latitude from -90 to 90 and a longitude from -180 to 180."
             )
         }
-        let _: EmptyResult = try await request(
-            .setLocation, udid: udid, lat: coordinate.latitude, lon: coordinate.longitude
-        )
+        do {
+            let (_, session): (EmptyResult, LocationSessionID) = try await client.requestWithSession(
+                .setLocation, udid: udid, lat: coordinate.latitude, lon: coordinate.longitude,
+                deadline: .now + .seconds(30)
+            )
+            return session
+        } catch {
+            throw Self.parrotError(error)
+        }
     }
 
     public func clearLocation(udid: String) async throws(ParrotError) {
         let _: EmptyResult = try await request(.clearLocation, udid: udid)
     }
 
-    public func shutdown() async {
-        await client.shutdown()
+    public func shutdown(
+        restoring udid: String? = nil, deadline: ContinuousClock.Instant = .now + .seconds(8)
+    ) async -> Bool {
+        await client.shutdown(restoring: udid, deadline: deadline)
     }
 
     private func request<Payload: Codable & Sendable>(
@@ -67,21 +75,28 @@ public final class EngineLocationService: LocationService {
     ) async throws(ParrotError) -> Payload {
         do {
             return try await client.request(command, udid: udid, lat: lat, lon: lon, progress: progress)
-        } catch let error as EngineFailure {
-            throw ParrotError(code: error.code, message: error.message)
-        } catch let error as EngineClientError {
+        } catch {
+            throw Self.parrotError(error)
+        }
+    }
+
+    private static func parrotError(_ error: any Error) -> ParrotError {
+        switch error {
+        case let error as EngineFailure:
+            return ParrotError(code: error.code, message: error.message)
+        case let error as EngineClientError:
             let code: String
             switch error {
             case .timeout, .busy: code = "timed_out"
             case .couldNotStart, .stopped, .invalidResponse: code = "engine_crashed"
             }
-            throw ParrotError(code: code, message: error.localizedDescription)
-        } catch let error as ParrotError {
-            throw error
-        } catch is CancellationError {
-            throw ParrotError(code: "cancelled", message: "The request was cancelled.")
-        } catch {
-            throw ParrotError(code: "engine_crashed", message: "The Parrot helper could not complete the request. Try again.")
+            return ParrotError(code: code, message: error.localizedDescription)
+        case let error as ParrotError:
+            return error
+        case is CancellationError:
+            return ParrotError(code: "cancelled", message: "The request was cancelled.")
+        default:
+            return ParrotError(code: "engine_crashed", message: "The Parrot helper could not complete the request. Try again.")
         }
     }
 }

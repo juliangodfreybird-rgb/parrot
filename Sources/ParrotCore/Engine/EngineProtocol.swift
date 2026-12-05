@@ -1,7 +1,7 @@
 import Foundation
 
 public enum EngineCommand: String, Codable, Sendable {
-    case ping, devices, status, mount
+    case ping, devices, status, mount, shutdown
     case revealDeveloperMode = "reveal_developer_mode"
     case setLocation = "set_location"
     case clearLocation = "clear_location"
@@ -97,7 +97,7 @@ public struct EmptyResult: Codable, Sendable {}
 enum EngineMessage: Decodable {
     case success(id: Int)
     case failure(id: Int, EngineFailure)
-    case sessionLost(udid: String, reason: String)
+    case sessionLost(udid: String, requestID: Int, reason: String)
     case progress(id: Int, fraction: Double?)
 
     private enum Keys: String, CodingKey {
@@ -111,6 +111,7 @@ enum EngineMessage: Decodable {
             case "session_lost":
                 self = .sessionLost(
                     udid: try fields.decode(String.self, forKey: .udid),
+                    requestID: try fields.decode(Int.self, forKey: .id),
                     reason: try fields.decode(String.self, forKey: .reason)
                 )
             case "progress":

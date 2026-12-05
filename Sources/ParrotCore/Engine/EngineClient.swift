@@ -47,7 +47,8 @@ public actor EngineClient {
     private var helper: Helper?
     private var retirement: Task<Void, Never>?
     private var closed = false
-    private var needsRestart = false
+    private var shutdownTask: Task<Bool, Never>?
+    private var shutdownDeadline: ContinuousClock.Instant?
     private var nextID = 0
     private var pending: [Int: Pending] = [:]
 
@@ -82,9 +83,22 @@ public actor EngineClient {
         timeout: Duration? = nil,
         progress: (@Sendable (Double?) -> Void)? = nil
     ) async throws -> Payload {
-        let timeout = timeout ?? (command == .mount ? .seconds(300) : .seconds(30))
-        let deadline = ContinuousClock.now.advanced(by: timeout)
-        let (seconds, attoseconds) = timeout.components
+        let deadline = ContinuousClock.now + (timeout ?? (command == .mount ? .seconds(300) : .seconds(30)))
+        let (payload, _): (Payload, LocationSessionID) = try await requestWithSession(
+            command, udid: udid, lat: lat, lon: lon, deadline: deadline, progress: progress
+        )
+        return payload
+    }
+
+    func requestWithSession<Payload: Codable & Sendable>(
+        _ command: EngineCommand,
+        udid: String?,
+        lat: Double? = nil,
+        lon: Double? = nil,
+        deadline: ContinuousClock.Instant,
+        progress: (@Sendable (Double?) -> Void)? = nil
+    ) async throws -> (Payload, LocationSessionID) {
+        let (seconds, attoseconds) = ContinuousClock.now.duration(to: deadline).components
         let epochMilliseconds = Date().timeIntervalSince1970 * 1_000
         let timeoutMilliseconds = Double(seconds) * 1_000 + Double(attoseconds) / 1e15
         let deadlineMs = Int64(exactly: (epochMilliseconds + timeoutMilliseconds).rounded(.up)) ?? .max
@@ -100,9 +114,10 @@ public actor EngineClient {
             throw ParrotError(code: "invalid_request", message: "The request is too large. Check the iPhone identifier.")
         }
         let frame = line
+        let session = LocationSessionID(generation: helper.id, requestID: id)
 
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Payload, any Error>) in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Payload, LocationSessionID), any Error>) in
                 let timer = Task { [weak self] in
                     do { try await Task.sleep(until: deadline, clock: .continuous) }
                     catch { return }
@@ -114,7 +129,7 @@ public actor EngineClient {
                     resolve: { data in
                         let reply = try JSONDecoder().decode(EngineResponse<Payload>.self, from: data)
                         guard let payload = reply.data else { throw EngineClientError.invalidResponse }
-                        continuation.resume(returning: payload)
+                        continuation.resume(returning: (payload, session))
                     },
                     fail: { continuation.resume(throwing: $0) },
                     progress: progress
@@ -138,14 +153,52 @@ public actor EngineClient {
         }
     }
 
-    /// Close stdin for location cleanup, and observe child exit before returning.
-    public func shutdown() async {
-        closed = true
-        if let helper {
-            retire(helper, error: .stopped)
+    /// Reserve the end of the quit deadline for the child to exit after its clear window.
+    @discardableResult
+    public func shutdown(
+        restoring udid: String? = nil, deadline: ContinuousClock.Instant = .now + .seconds(8)
+    ) async -> Bool {
+        if let shutdownTask { return await shutdownTask.value }
+        shutdownDeadline = deadline
+        let task = Task { await finishShutdown(restoring: udid, deadline: deadline) }
+        shutdownTask = task
+        return await task.value
+    }
+
+    private func finishShutdown(restoring udid: String?, deadline: ContinuousClock.Instant) async -> Bool {
+        for (id, request) in pending {
+            fail(id, helperID: request.helperID, error: EngineClientError.stopped)
         }
-        await retirement?.value
+
+        var restored = udid == nil
+        if let helper = helper, !helper.process.isRunning {
+            connectionFailed(helperID: helper.id, error: .stopped)
+        }
+        if helper != nil || udid != nil {
+            restored = false
+            for attempt in 0...1 {
+                do {
+                    let _: (EmptyResult, LocationSessionID) = try await requestWithSession(
+                        .shutdown, udid: udid, deadline: deadline - .milliseconds(500)
+                    )
+                    restored = true
+                    break
+                } catch EngineClientError.stopped where attempt == 0 && udid != nil {
+                    continue
+                } catch {
+                    diagnose(error.localizedDescription)
+                    break
+                }
+            }
+        }
+        closed = true
+        if let helper { retire(helper, error: .stopped, deadline: deadline) }
         eventContinuation.finish()
+        // A retirement already in progress has its own deadline. It must not extend quit.
+        while retirement != nil && ContinuousClock.now < deadline {
+            try? await Task.sleep(until: min(deadline, .now + .milliseconds(10)), clock: .continuous)
+        }
+        return restored
     }
 
     private func startIfNeeded(
@@ -153,7 +206,7 @@ public actor EngineClient {
     ) async throws -> Helper {
         while true {
             try Task.checkCancellation()
-            guard !closed else { throw EngineClientError.stopped }
+            guard !closed, shutdownTask == nil || command == .shutdown else { throw EngineClientError.stopped }
             guard ContinuousClock.now < deadline else { throw EngineClientError.timeout(command) }
             if let helper { return helper }
             guard retirement == nil else {
@@ -196,11 +249,6 @@ public actor EngineClient {
 
         let helper = Helper(id: helperID, process: child, writer: writer)
         self.helper = helper
-        if needsRestart {
-            needsRestart = false
-            eventContinuation.yield(.engineRestarted)
-        }
-
         let responses = Self.lines(from: stdout.fileHandleForReading, requireNewline: true)
         Task { [weak self] in
             do {
@@ -239,8 +287,9 @@ public actor EngineClient {
                 }
             case .failure(let id, let error):
                 fail(id, helperID: helperID, error: error)
-            case .sessionLost(let udid, let reason):
-                eventContinuation.yield(.sessionLost(udid: udid, reason: reason))
+            case .sessionLost(let udid, let requestID, let reason):
+                let session = LocationSessionID(generation: helperID, requestID: requestID)
+                eventContinuation.yield(.sessionLost(udid: udid, session: session, reason: reason))
             case .progress(let id, let fraction):
                 if let request = pending[id], request.helperID == helperID {
                     request.progress?(fraction)
@@ -267,19 +316,23 @@ public actor EngineClient {
 
     private func connectionFailed(helperID: UUID, error: EngineClientError) {
         guard let helper, helper.id == helperID else { return }
-        needsRestart = true
-        diagnose(error.localizedDescription)
-        retire(helper, error: error)
+        if shutdownTask == nil {
+            eventContinuation.yield(.engineStopped(generation: helperID))
+            diagnose(error.localizedDescription)
+        }
+        retire(helper, error: error, deadline: shutdownDeadline ?? .now + .seconds(8))
     }
 
-    private func retire(_ helper: Helper, error: EngineClientError) {
+    private func retire(
+        _ helper: Helper, error: EngineClientError, deadline: ContinuousClock.Instant = .now + .seconds(8)
+    ) {
         self.helper = nil
         helper.writer.close()
         for id in Array(pending.keys) {
             fail(id, helperID: helper.id, error: error)
         }
         retirement = Task { [weak self] in
-            await Self.waitForExit(helper.process)
+            await Self.waitForExit(helper.process, deadline: deadline)
             await self?.finishedRetiring()
         }
     }
@@ -288,16 +341,13 @@ public actor EngineClient {
         retirement = nil
     }
 
-    nonisolated private static func waitForExit(_ process: Process) async {
-        let start = ContinuousClock.now
-        let terminate = start + .milliseconds(4_750)
-        let kill = start + .milliseconds(4_900)
-        let end = start + .seconds(5)
+    nonisolated private static func waitForExit(_ process: Process, deadline: ContinuousClock.Instant) async {
+        let terminate = deadline - .milliseconds(500)
+        let kill = deadline - .milliseconds(150)
         var sentTerminate = false
         var sentKill = false
         while process.isRunning {
             let now = ContinuousClock.now
-            if now >= end { return }
             if now >= kill && !sentKill {
                 sentKill = true
                 Darwin.kill(process.processIdentifier, SIGKILL)
@@ -305,7 +355,8 @@ public actor EngineClient {
                 sentTerminate = true
                 process.terminate()
             }
-            try? await Task.sleep(until: min(now + .milliseconds(10), end), clock: .continuous)
+            if now >= deadline { return }
+            try? await Task.sleep(until: min(now + .milliseconds(10), deadline), clock: .continuous)
         }
     }
 

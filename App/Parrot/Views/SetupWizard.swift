@@ -26,7 +26,9 @@ struct SetupWizard: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     step(1, "Allow the connection helper", icon: "link",
-                         complete: model.connectionReady, active: !model.connectionReady) {
+                         complete: model.connectionReady && !model.connectionNeedsReconnect,
+                         active: !model.connectionReady || model.connectionNeedsReconnect,
+                         showDetails: model.tunnelStatus == .runningWithPasswordFallback) {
                         connectionInstructions
                     }
                     step(2, "Connect and unlock your iPhone", icon: "cable.connector",
@@ -35,8 +37,13 @@ struct SetupWizard: View {
                         Text("Plug in your iPhone with a cable and unlock it.")
                     }
                     step(3, "Trust this Mac", icon: "hand.tap",
-                         complete: paired, active: model.selectedPhone != nil && !paired) {
+                         complete: paired, active: model.selectedPhone != nil && !paired, showDetails: true) {
                         Text("Tap Trust when your iPhone asks whether to trust this computer.")
+                        Text("If you don’t see the prompt, unplug and reconnect your iPhone, then unlock it. You can also open Finder, select your iPhone in the sidebar, and click Trust.")
+                        Button(model.checkingPhones ? "Checking…" : "Check again") {
+                            Task { await model.checkAgain() }
+                        }
+                        .disabled(model.checkingPhones)
                     }
                     step(4, "Turn on Developer Mode", icon: "switch.2",
                          complete: developerModeConfirmed, active: paired && !developerModeConfirmed) {
@@ -46,7 +53,7 @@ struct SetupWizard: View {
                          complete: toolsReady, active: paired && modeMayBeOn && !toolsReady) {
                         toolsInstructions
                     }
-                    step(6, "Done", icon: "location.fill", complete: ready, active: false) {
+                    step(6, "Done", icon: "location.fill", complete: ready, active: false, showDetails: ready) {
                         Text("Your iPhone is ready to teleport.")
                     }
                 }
@@ -74,6 +81,20 @@ struct SetupWizard: View {
 
     @ViewBuilder
     private var connectionInstructions: some View {
+        if model.connectionNeedsReconnect {
+            Text("Parrot couldn’t reach your iPhone through the developer tunnel. Keep your iPhone unlocked and connected with a cable.")
+            Button("Reconnect") {
+                Task { await model.startConnection() }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.startingConnection)
+        } else {
+            helperInstructions
+        }
+    }
+
+    @ViewBuilder
+    private var helperInstructions: some View {
         Text("Parrot needs permission to create a secure connection to your iPhone.")
         switch model.tunnelStatus {
         case .notInstalled, .failed:
@@ -129,13 +150,13 @@ struct SetupWizard: View {
                 Task { await model.prepareDeveloperTools() }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!paired || !modeMayBeOn)
+            .disabled(!paired || !modeMayBeOn || model.connectionNeedsReconnect)
             .help(paired && modeMayBeOn ? "Get your iPhone ready to teleport." : "Connect your iPhone and turn on Developer Mode first.")
         }
     }
 
     private func step<Content: View>(_ number: Int, _ title: String, icon: String,
-                                     complete: Bool, active: Bool,
+                                     complete: Bool, active: Bool, showDetails: Bool = false,
                                      @ViewBuilder content: () -> Content) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text("\(number)")
@@ -157,8 +178,7 @@ struct SetupWizard: View {
                             .accessibilityLabel("Complete")
                     }
                 }
-                if active || (complete && number == 6)
-                    || (number == 1 && model.tunnelStatus == .runningWithPasswordFallback) {
+                if active || showDetails {
                     content().font(.callout)
                 }
             }

@@ -52,6 +52,14 @@ public actor TunnelManager: TunnelProvider {
         try await task.value.get()
     }
 
+    public func recheckHealth() async {
+        let reported = status
+        guard reported == .running || reported == .runningWithPasswordFallback, startTask == nil else { return }
+        if await !TunnelHealth.isReachable(), status == reported, startTask == nil {
+            publish(.failed(Self.readinessError))
+        }
+    }
+
     public func stop() async {
         guard let session = fallback else { return }
         fallback = nil
@@ -188,8 +196,10 @@ public actor TunnelManager: TunnelProvider {
 
         let session = try TunnelFallback.makeSession()
         fallback = session
-        let command = TunnelFallback.elevatedCommand(helper: helper, python: python, directory: session.directory.path,
-                                                     pid: pid, startTime: startTime)
+        let command = TunnelFallback.elevatedCommand(
+            helper: helper, python: python, directory: session.directory.path, pid: pid, startTime: startTime,
+            tunnelOptions: ["--usb", "--no-wifi", "--no-usbmux", "--no-mobdev2"]
+        )
         let error = await TunnelFallback.authorize(command: command)
         guard fallback == session else { return }
         if let error {

@@ -61,6 +61,7 @@ func tunnelWrapperStopsOnMarkerOrParentExit(parentExits: Bool) async throws {
     try """
         #!/bin/sh
         trap 'printf stopped > "$1"; exit 0' TERM
+        [ "$2 $3 $4 $5" = "--usb --no-wifi --no-usbmux --no-mobdev2" ] || exit 1
         printf running > "$1"
         while :; do /bin/sleep 0.05; done
         """.write(to: helper, atomically: true, encoding: .utf8)
@@ -82,7 +83,7 @@ func tunnelWrapperStopsOnMarkerOrParentExit(parentExits: Bool) async throws {
     launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
     launcher.arguments = ["-c", TunnelFallback.elevatedCommand(
         helper: helper.path, python: marker.path, directory: directory.path,
-        pid: pid, startTime: startTime
+        pid: pid, startTime: startTime, tunnelOptions: ["--usb", "--no-wifi", "--no-usbmux", "--no-mobdev2"]
     )]
     try launcher.run()
     launcher.waitUntilExit()
