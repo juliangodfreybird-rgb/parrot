@@ -1,0 +1,272 @@
+import SwiftUI
+import ParrotCore
+
+enum ParrotMode: String, CaseIterable, Identifiable {
+    case teleport = "Teleport"
+    case route = "Route"
+    case joystick = "Joystick"
+    case house = "House"
+
+    var id: Self { self }
+
+    var symbol: String {
+        switch self {
+        case .teleport: "location.fill"
+        case .route: "point.topleft.down.to.point.bottomright.curvepath"
+        case .joystick: "gamecontroller"
+        case .house: "house"
+        }
+    }
+
+    var preview: String {
+        switch self {
+        case .teleport: ""
+        case .route: "Plan a trip with several stops."
+        case .joystick: "Move around the map with on-screen controls."
+        case .house: "Keep a place you can return to in one click."
+        }
+    }
+}
+
+struct MapDestination: Equatable {
+    var id = UUID()
+    let pin: MapPin
+}
+
+struct MainWindow: View {
+    let model: AppModel
+    @State private var mode: ParrotMode = .teleport
+    @State private var searchFocusRequest = 0
+    @State private var mapDestination: MapDestination?
+    @State private var showingSetup = false
+    @AppStorage("acceptedLocationNotice") private var acceptedLocationNotice = false
+
+    var body: some View {
+        NavigationSplitView {
+            VStack(spacing: 0) {
+                modeTabs
+                Divider()
+                if mode == .teleport {
+                    TeleportSidebar(model: model, searchFocusRequest: searchFocusRequest,
+                                    onChoose: choosePlace)
+                } else {
+                    Spacer()
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 290, ideal: 320, max: 390)
+            .accessibilityIdentifier("Parrot sidebar")
+        } detail: {
+            VStack(spacing: 0) {
+                if !showingSetup, let error = model.lastError {
+                    ErrorBanner(message: error.message) { model.lastError = nil }
+                }
+                if mode == .teleport {
+                    LocationMap(pin: model.selectedPin, held: model.spoofState.held?.pin,
+                                destination: mapDestination, onDropPin: { model.selectedPin = $0 })
+                } else {
+                    ContentUnavailableView {
+                        Label(mode.rawValue, systemImage: mode.symbol)
+                    } description: {
+                        Text("\(mode.preview) Coming soon.")
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                Divider()
+                statusBar
+            }
+            .toolbar {
+                ToolbarItem {
+                    Button {
+                        showingSetup = true
+                    } label: {
+                        Label("Setup", systemImage: "iphone")
+                    }
+                    .help("Open iPhone setup")
+                }
+            }
+        }
+        .frame(minWidth: 880, minHeight: 560)
+        .tint(Color(.accent))
+        .task { await model.pollWhileOpen() }
+        .onChange(of: setupTrigger, initial: true) { _, trigger in
+            if !acceptedLocationNotice || !trigger.ready { showingSetup = true }
+        }
+        .sheet(isPresented: $showingSetup) {
+            if acceptedLocationNotice {
+                SetupWizard(model: model) { showingSetup = false }
+                    .allowsQuitWhilePresented()
+            } else {
+                LocationNotice {
+                    acceptedLocationNotice = true
+                }
+                .interactiveDismissDisabled()
+                .allowsQuitWhilePresented()
+            }
+        }
+        .focusedSceneValue(\.parrotSearch, {
+            mode = .teleport
+            searchFocusRequest += 1
+        })
+    }
+
+    private var setupTrigger: SetupTrigger {
+        SetupTrigger(phoneID: model.selectedPhoneID,
+                     ready: model.connectionReady && model.readiness?.isReady == true)
+    }
+
+    private var modeTabs: some View {
+        HStack(spacing: 4) {
+            ForEach(ParrotMode.allCases) { item in
+                Button {
+                    mode = item
+                } label: {
+                    VStack(spacing: 5) {
+                        Image(systemName: item.symbol).font(.system(size: 16))
+                        Text(item.rawValue).font(.caption.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 49)
+                    .foregroundStyle(mode == item ? Color(.accent) : Color.primary)
+                    .background {
+                        if mode == item {
+                            RoundedRectangle(cornerRadius: 9).fill(Color(.accent).opacity(0.13))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(mode == item ? .isSelected : [])
+            }
+        }
+        .padding(10)
+    }
+
+    private var statusBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) {
+                phoneStatus
+                Divider().frame(height: 14)
+                Label(model.connectionDescription, systemImage: "link")
+                Divider().frame(height: 14)
+                Label(model.activityDescription, systemImage: "location")
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 14) {
+                    phoneStatus
+                    Label(model.connectionDescription, systemImage: "link")
+                }
+                Label(model.activityDescription, systemImage: "location")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private var phoneStatus: some View {
+        if model.phones.count > 1 {
+            HStack(spacing: 5) {
+                PhonePicker(model: model)
+                if model.selectedPhone != nil {
+                    Text(model.readiness?.isReady == true ? "Ready" : "Connected")
+                }
+            }
+        } else {
+            Label(model.phoneDescription, systemImage: "iphone")
+        }
+    }
+
+    private func choosePlace(_ pin: MapPin) {
+        model.selectedPin = pin
+        mapDestination = MapDestination(pin: pin)
+    }
+
+    private struct SetupTrigger: Equatable {
+        var phoneID: String?
+        var ready: Bool
+    }
+}
+
+struct ParrotSearchKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
+extension FocusedValues {
+    var parrotSearch: (() -> Void)? {
+        get { self[ParrotSearchKey.self] }
+        set { self[ParrotSearchKey.self] = newValue }
+    }
+}
+
+struct PhonePicker: View {
+    let model: AppModel
+
+    var body: some View {
+        Picker("iPhone", selection: Binding(get: { model.selectedPhoneID }, set: model.selectPhone)) {
+            if model.selectedPhoneID == nil { Text("Choose an iPhone").tag(nil as String?) }
+            ForEach(model.phones) { phone in
+                Text(phone.name).tag(Optional(phone.id))
+            }
+        }
+    }
+}
+
+struct ErrorBanner: View {
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text(message)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss message")
+            .help("Dismiss message")
+        }
+        .padding(12)
+        .background(.orange.opacity(0.13))
+    }
+}
+
+extension AppModel {
+    var phoneDescription: String {
+        if let selectedPhone {
+            return readiness?.isReady == true ? "\(selectedPhone.name) is ready" : "\(selectedPhone.name) is connected"
+        }
+        return phones.isEmpty ? "No iPhone connected" : "Choose an iPhone"
+    }
+
+    var connectionDescription: String {
+        switch tunnelStatus {
+        case .notInstalled: "Helper needs setup"
+        case .awaitingApproval: "Helper needs permission"
+        case .starting: "Connecting…"
+        case .running, .runningWithPasswordFallback: "Helper connected"
+        case .failed: "Helper couldn’t connect"
+        }
+    }
+
+    var activityDescription: String {
+        switch spoofState {
+        case .idle: "Using real location"
+        case let .moving(pin, _, _): "Moving to \(pin.name)…"
+        case let .holding(location): "At \(location.pin.name)"
+        case .restoring: "Restoring real location…"
+        }
+    }
+}
+
+extension Coordinate {
+    var displayText: String {
+        "\(latitude.formatted(.number.precision(.fractionLength(4)))), \(longitude.formatted(.number.precision(.fractionLength(4))))"
+    }
+}

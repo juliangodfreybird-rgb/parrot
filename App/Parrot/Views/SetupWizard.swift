@@ -1,0 +1,196 @@
+import SwiftUI
+
+struct SetupWizard: View {
+    let model: AppModel
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Set up your iPhone", systemImage: "iphone")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                Text("Follow each step to get ready to teleport.")
+                    .foregroundStyle(.secondary)
+                if model.phones.count > 1 {
+                    PhonePicker(model: model)
+                }
+            }
+            .padding(20)
+
+            if let error = model.lastError {
+                ErrorBanner(message: error.message) { model.lastError = nil }
+            }
+
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    step(1, "Allow the connection helper", icon: "link",
+                         complete: model.connectionReady, active: !model.connectionReady) {
+                        connectionInstructions
+                    }
+                    step(2, "Connect and unlock your iPhone", icon: "cable.connector",
+                         complete: model.selectedPhone != nil,
+                         active: model.connectionReady && model.selectedPhone == nil) {
+                        Text("Plug in your iPhone with a cable and unlock it.")
+                    }
+                    step(3, "Trust this Mac", icon: "hand.tap",
+                         complete: paired, active: model.selectedPhone != nil && !paired) {
+                        Text("Tap Trust when your iPhone asks whether to trust this computer.")
+                    }
+                    step(4, "Turn on Developer Mode", icon: "switch.2",
+                         complete: developerModeConfirmed, active: paired && !developerModeConfirmed) {
+                        developerModeInstructions
+                    }
+                    step(5, "Prepare developer tools", icon: "arrow.down.circle",
+                         complete: toolsReady, active: paired && modeMayBeOn && !toolsReady) {
+                        toolsInstructions
+                    }
+                    step(6, "Done", icon: "location.fill", complete: ready, active: false) {
+                        Text("Your iPhone is ready to teleport.")
+                    }
+                }
+                .padding(20)
+            }
+            Divider()
+
+            HStack {
+                Spacer()
+                Button(ready ? "Done" : "Close", action: close)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(ready ? .defaultAction : .cancelAction)
+            }
+            .padding(16)
+        }
+        .frame(width: 550, height: 535)
+    }
+
+    private var paired: Bool { model.readiness?.paired == true }
+    private var toolsReady: Bool { model.readiness?.developerToolsMounted == true }
+    private var developerModeConfirmed: Bool { model.readiness?.developerModeEnabled == true }
+    private var modeMayBeOn: Bool { model.readiness?.developerModeEnabled != false }
+    private var ready: Bool { model.connectionReady && model.readiness?.isReady == true }
+
+    @ViewBuilder
+    private var connectionInstructions: some View {
+        Text("Parrot needs permission to create a secure connection to your iPhone.")
+        switch model.tunnelStatus {
+        case .notInstalled, .failed:
+            Button(model.startingConnection ? "Connecting…" : "Set up connection") {
+                Task { await model.startConnection() }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.startingConnection)
+        case .awaitingApproval:
+            Text("In System Settings, open General → Login Items and turn on the switch for Parrot.")
+            Button("Open System Settings", action: model.openApprovalSettings)
+                .buttonStyle(.borderedProminent)
+        case .starting:
+            ProgressView("Connecting…").controlSize(.small)
+        case .runningWithPasswordFallback:
+            Text("You’ll be asked for your Mac password once each time you open Parrot.")
+        case .running:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var developerModeInstructions: some View {
+        if paired, model.readiness?.developerModeEnabled == nil {
+            Text("Parrot couldn’t check Developer Mode. If it’s already on, you can prepare developer tools.")
+        }
+        Text("Your iPhone restarts once when you turn this on.")
+        VStack(alignment: .leading, spacing: 3) {
+            Text("1. Open Settings → Privacy & Security on your iPhone.")
+            Text("2. Tap Developer Mode and turn it on.")
+            Text("3. After the restart, unlock your iPhone and tap Turn On.")
+        }
+        if !developerModeConfirmed {
+            Button(model.revealingDeveloperMode ? "Looking for your iPhone…" : "Show the switch on my iPhone") {
+                Task { await model.revealDeveloperMode() }
+            }
+            .disabled(!paired || model.revealingDeveloperMode)
+            .help(paired ? "Make Developer Mode appear in your iPhone’s Settings." : "Connect your iPhone and tap Trust first.")
+        }
+    }
+
+    @ViewBuilder
+    private var toolsInstructions: some View {
+        Text("The first download may take a few minutes.")
+        if model.preparingTools {
+            if let progress = model.preparationProgress {
+                ProgressView("Preparing your iPhone…", value: progress)
+            } else {
+                ProgressView("Preparing your iPhone…").controlSize(.small)
+            }
+        } else if !toolsReady {
+            Button("Prepare my iPhone") {
+                Task { await model.prepareDeveloperTools() }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!paired || !modeMayBeOn)
+            .help(paired && modeMayBeOn ? "Get your iPhone ready to teleport." : "Connect your iPhone and turn on Developer Mode first.")
+        }
+    }
+
+    private func step<Content: View>(_ number: Int, _ title: String, icon: String,
+                                     complete: Bool, active: Bool,
+                                     @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text("\(number)")
+                .font(.callout.monospacedDigit().weight(.semibold))
+                .foregroundStyle(active ? Color(.accent) : Color.secondary)
+                .frame(width: 25, height: 25)
+                .background(.quaternary, in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Label(title, systemImage: icon)
+                        .font(.headline)
+                        .accessibilityLabel("Step \(number). \(title)")
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if complete {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .accessibilityLabel("Complete")
+                    }
+                }
+                if active || (complete && number == 6)
+                    || (number == 1 && model.tunnelStatus == .runningWithPasswordFallback) {
+                    content().font(.callout)
+                }
+            }
+        }
+        .padding(11)
+        .background {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(active ? Color(.accent).opacity(0.09) : Color.clear)
+        }
+    }
+}
+
+struct LocationNotice: View {
+    let accept: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Welcome to Parrot", systemImage: "location.circle.fill")
+                .font(.title2.bold())
+                .foregroundStyle(Color(.accent))
+                .accessibilityAddTraits(.isHeader)
+            Text("Some location-based games and dating apps may ban accounts for changing their location. Use Parrot responsibly.")
+            Text("Parrot doesn’t collect your data.")
+            HStack {
+                Spacer()
+                Button("Continue to setup", action: accept)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 415)
+    }
+}

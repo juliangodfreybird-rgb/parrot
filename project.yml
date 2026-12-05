@@ -1,0 +1,67 @@
+# XcodeGen spec for the Parrot Mac app. Regenerate with: xcodegen generate
+# The generated Parrot.xcodeproj is NOT committed; this file is the source of truth.
+name: Parrot
+options:
+  bundleIdPrefix: app.parrot
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+packages:
+  ParrotKit:
+    path: .
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    # Free, unsigned distribution: ad-hoc signing only (see project memory / README).
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+targets:
+  Parrot:
+    type: application
+    platform: macOS
+    sources:
+      - path: App/Parrot
+    dependencies:
+      - package: ParrotKit
+        product: ParrotCore
+      - target: ParrotTunnelHelper
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.parrot.Parrot
+        PRODUCT_NAME: Parrot
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Parrot
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Parrot uses your local network to reach your iPhone.
+        # Not sandboxed: Parrot launches its helper processes and talks to usbmuxd.
+        ENABLE_APP_SANDBOX: NO
+        # Where the Python engine lives during development (see EngineClient).
+        PARROT_ENGINE_DIR: $(PROJECT_DIR)/engine
+    postBuildScripts:
+      # Owned by the tunnel layer: copies the helper binary + launchd plist into the bundle.
+      - name: Embed tunnel helper
+        script: |
+          set -euo pipefail
+          "${PROJECT_DIR}/App/TunnelHelper/embed.sh"
+        basedOnDependencyAnalysis: false
+
+  ParrotTunnelHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - path: App/TunnelHelper
+        excludes:
+          - "*.plist"
+          - "*.sh"
+          - "*.md"
+    settings:
+      base:
+        PRODUCT_NAME: parrot-tunnel-helper
+        SKIP_INSTALL: YES

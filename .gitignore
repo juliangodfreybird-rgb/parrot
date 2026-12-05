@@ -1,0 +1,11 @@
+.venv/
+.build/
+__pycache__/
+.swiftpm/
+.DS_Store
+
+# Xcode
+*.xcodeproj/
+DerivedData/
+build/
+.codex-temp/

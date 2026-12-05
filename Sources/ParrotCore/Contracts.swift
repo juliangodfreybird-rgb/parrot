@@ -1,0 +1,159 @@
+// Contracts.swift: the shared interfaces between Parrot's three layers.
+//
+//   App (SwiftUI)  ──uses──▶  LocationService  (implemented by the engine layer)
+//                  ──uses──▶  TunnelProvider   (implemented by the tunnel layer)
+//
+// The UI depends ONLY on these protocols and value types. Never import engine or
+// tunnel internals from UI code. Changing anything in this file is an
+// architecture decision: coordinate it, don't edit it unilaterally.
+
+import Foundation
+
+// MARK: - Value types
+
+/// A point on Earth. Latitude -90...90, longitude -180...180.
+public struct Coordinate: Codable, Sendable, Hashable {
+    public var latitude: Double
+    public var longitude: Double
+
+    public init(latitude: Double, longitude: Double) {
+        self.latitude = latitude
+        self.longitude = longitude
+    }
+
+    public var isValid: Bool {
+        (-90...90).contains(latitude) && (-180...180).contains(longitude)
+            && latitude.isFinite && longitude.isFinite
+    }
+}
+
+/// A user-facing failure. `message` is plain English, safe to show directly.
+public struct ParrotError: Error, LocalizedError, Sendable, Equatable {
+    /// Stable machine-readable slug, e.g. "no_device", "not_trusted",
+    /// "developer_mode_off", "device_locked", "tunnel_not_running",
+    /// "ddi_mount_failed", "device_disconnected", "timed_out", "engine_crashed".
+    public var code: String
+    public var message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+
+    public var errorDescription: String? { message }
+}
+
+/// A USB-connected iPhone.
+public struct PhoneSummary: Sendable, Hashable, Identifiable {
+    public var udid: String
+    public var name: String
+    public var iosVersion: String
+    public var id: String { udid }
+
+    public init(udid: String, name: String, iosVersion: String) {
+        self.udid = udid
+        self.name = name
+        self.iosVersion = iosVersion
+    }
+}
+
+/// Everything the setup wizard needs to know about one phone.
+/// `nil` means "could not determine"; the UI must treat it as unknown, not false.
+public struct DeviceReadiness: Sendable, Equatable {
+    public var phone: PhoneSummary
+    public var paired: Bool
+    public var developerModeEnabled: Bool?
+    public var developerToolsMounted: Bool?
+    public var tunnelAvailable: Bool
+
+    public init(phone: PhoneSummary, paired: Bool, developerModeEnabled: Bool?,
+                developerToolsMounted: Bool?, tunnelAvailable: Bool) {
+        self.phone = phone
+        self.paired = paired
+        self.developerModeEnabled = developerModeEnabled
+        self.developerToolsMounted = developerToolsMounted
+        self.tunnelAvailable = tunnelAvailable
+    }
+
+    /// True when a location can be set right now.
+    public var isReady: Bool {
+        paired && developerModeEnabled != false && developerToolsMounted == true && tunnelAvailable
+    }
+}
+
+/// Asynchronous things the engine reports without being asked.
+public enum EngineEvent: Sendable, Equatable {
+    /// The phone holding a simulated location disconnected or its channel dropped.
+    /// iOS has probably reverted to the real location.
+    case sessionLost(udid: String, reason: String)
+    /// The helper process died unexpectedly and was restarted. Any held location was lost.
+    case engineRestarted
+    /// A diagnostic line for the log viewer (never shown as an alert).
+    case log(String)
+}
+
+// MARK: - LocationService (implemented by the engine layer)
+
+/// Talks to iPhones. Every method is safe to call from any task.
+/// Every method that targets a phone takes an explicit `udid`; implementations must
+/// never act on a different phone than the one requested.
+public protocol LocationService: AnyObject, Sendable {
+    /// USB-connected iPhones. An empty array is normal, not an error.
+    func devices() async throws(ParrotError) -> [PhoneSummary]
+
+    /// Current readiness of one phone.
+    func readiness(udid: String) async throws(ParrotError) -> DeviceReadiness
+
+    /// Loads Apple's developer tools onto the phone if they aren't loaded yet.
+    /// May download files the first time (can take minutes); reports 0...1 progress when known.
+    func prepareDeveloperTools(udid: String,
+                               progress: @escaping @Sendable (Double?) -> Void) async throws(ParrotError)
+
+    /// Makes the "Developer Mode" switch appear in the phone's Settings
+    /// (Settings > Privacy & Security). Does not turn it on.
+    func revealDeveloperModeOption(udid: String) async throws(ParrotError)
+
+    /// Sets the simulated location and keeps holding it until cleared.
+    /// Calling again moves the held location without a gap.
+    func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError)
+
+    /// Stops simulating so the phone returns to its real location.
+    func clearLocation(udid: String) async throws(ParrotError)
+
+    /// Unsolicited events. Single consumer (the app model).
+    var events: AsyncStream<EngineEvent> { get }
+
+    /// Best-effort, time-bounded (≤ 5 s) cleanup for app quit: clears any held
+    /// location on the phone that holds it, then stops the helper.
+    func shutdown() async
+}
+
+// MARK: - TunnelProvider (implemented by the tunnel layer)
+
+/// iOS 17+ needs a root-privileged network tunnel to reach developer services.
+public enum TunnelStatus: Sendable, Equatable {
+    /// Never set up on this Mac.
+    case notInstalled
+    /// Registered, waiting for the user to allow it in System Settings > General > Login Items.
+    case awaitingApproval
+    /// Starting or restarting.
+    case starting
+    /// Running and reachable on 127.0.0.1:49151.
+    case running
+    /// Using the per-session password fallback (approve-once wasn't possible).
+    case runningWithPasswordFallback
+    case failed(ParrotError)
+}
+
+public protocol TunnelProvider: AnyObject, Sendable {
+    var status: TunnelStatus { get async }
+    /// Emits every status change. Single consumer (the app model).
+    var statusUpdates: AsyncStream<TunnelStatus> { get }
+    /// Ensures the tunnel is running: approve-once background helper first,
+    /// falling back to a one-time-per-session admin password prompt.
+    func start() async throws(ParrotError)
+    /// Stops the tunnel (used on quit only when the fallback is active).
+    func stop() async
+    /// Opens System Settings at Login Items so the user can approve the helper.
+    func openApprovalSettings()
+}
