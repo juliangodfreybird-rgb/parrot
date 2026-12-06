@@ -72,6 +72,12 @@ struct WanderSidebar: View {
                                 : "Search for a place", focusRequest: searchFocusRequest, onChoose: onChoose)
                 .padding(-12)
 
+            SavedItemsView(library: model.library, kind: .wander, canEdit: route.canEdit,
+                           current: ambient.wanderArea.map(SavedItem.Content.wander),
+                           defaultName: "Wander, \(Date.now.formatted(date: .abbreviated, time: .omitted))") { item in
+                if case let .wander(area) = item.content { ambient.load(area) }
+            }
+
             radiusSection
             if ambient.wanderStyle == .park { parkPathsSection }
             favoritesSection
@@ -288,6 +294,12 @@ struct HouseSidebar: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+
+            SavedItemsView(library: model.library, kind: .house, canEdit: route.canEdit,
+                           current: ambient.houseArea.map(SavedItem.Content.house),
+                           defaultName: "House, \(Date.now.formatted(date: .abbreviated, time: .omitted))") { item in
+                if case let .house(area) = item.content { ambient.load(area) }
             }
 
             HStack {

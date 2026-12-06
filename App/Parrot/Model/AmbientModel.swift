@@ -363,6 +363,36 @@ final class AmbientModel {
                           }, mode: wanderMode, style: style)
     }
 
+    /// Replaces the whole Wander setup with a saved one.
+    func load(_ area: WanderArea) {
+        wanderCenter = area.center.isValid ? area.center : nil
+        wanderRadius = Self.clampedRadius(area.radiusMeters)
+        wanderMode = area.mode == .bike ? .bike : .walk
+        favorites = area.favorites.filter(\.coordinate.isValid).map(Self.sanitized)
+        selectedFavoriteID = nil
+        switch area.style {
+        case .town:
+            wanderStyle = .town
+            parkPaths = []
+        case let .park(paths):
+            wanderStyle = .park
+            parkPaths = Self.sanitizedParkPaths(paths)
+        }
+        parkPathIsOpen = false
+        parkPathsNeedRedrawing = !ParkPathGeometry(paths: parkPaths).isValid
+        resetWanderTool()
+        saveWander()
+    }
+
+    /// Replaces the whole House setup with a saved one.
+    func load(_ area: HouseArea) {
+        houseOutline = area.outline.filter(\.isValid)
+        bedroom = area.bedroom.flatMap { $0.isValid ? $0 : nil }
+        houseActivityLevel = min(HouseArea.activityRange.upperBound,
+                                 max(HouseArea.activityRange.lowerBound, area.activityLevel))
+        houseTool = .outline
+    }
+
     // MARK: House editing
 
     /// Handles a map click while editing House. Shows instantly.

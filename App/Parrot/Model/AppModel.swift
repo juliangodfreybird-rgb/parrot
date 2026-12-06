@@ -49,6 +49,7 @@ final class AppModel {
     private let locationService: LocationService
     private let tunnel: TunnelProvider
     let places: PlacesStore
+    let library: LibraryModel
     let route: RouteModel
     let ambient: AmbientModel
     static let restoreUnconfirmed = ParrotError(code: "restore_unconfirmed", message:
@@ -115,10 +116,12 @@ final class AppModel {
     init(locationService: LocationService, tunnel: TunnelProvider, places: PlacesStore = PlacesStore(),
          routePlanner: (any RoutePlanner)? = nil, routePlayer: (any RoutePlaying)? = nil,
          signalEstimator: (any SignalEstimator)? = nil, routeDefaults: UserDefaults = .standard,
-         ambientDefaults: UserDefaults? = nil, routeConsent: RoutePlanningConsent? = nil) {
+         ambientDefaults: UserDefaults? = nil, routeConsent: RoutePlanningConsent? = nil,
+         library: LibraryModel? = nil) {
         self.locationService = locationService
         self.tunnel = tunnel
         self.places = places
+        self.library = library ?? LibraryModel(gpx: GPX())
         route = RouteModel(planner: routePlanner, player: routePlayer,
                            signalEstimator: signalEstimator, defaults: routeDefaults, consent: routeConsent)
         ambient = AmbientModel(defaults: ambientDefaults ?? routeDefaults)

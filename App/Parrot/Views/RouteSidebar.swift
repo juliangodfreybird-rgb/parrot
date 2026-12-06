@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import ParrotCore
 
 struct RouteSidebar: View {
@@ -7,12 +9,14 @@ struct RouteSidebar: View {
     let onChoose: (MapPin) -> Void
 
     private var route: RouteModel { model.route }
+    @State private var gpxMessage: String?
 
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
                     routeEditor
+                    routeLibrary
                     routePrivacy
                     routeSummary
                     routeSettings
@@ -60,6 +64,72 @@ struct RouteSidebar: View {
             }
         }
         .disabled(!route.canEdit)
+    }
+
+    private var routeLibrary: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SavedItemsView(
+                library: model.library, kind: .route, canEdit: route.canEdit,
+                current: route.waypoints.isEmpty ? nil
+                    : .route(mode: route.mode, waypoints: route.waypoints.map(\.pin.coordinate)),
+                defaultName: "\(route.mode.title) route, \(Date.now.formatted(date: .abbreviated, time: .omitted))"
+            ) { item in
+                if case let .route(mode, waypoints) = item.content {
+                    gpxMessage = nil
+                    route.load(mode: mode, points: waypoints)
+                }
+            }
+            HStack {
+                Button("Import GPX…") { importGPX() }
+                    .disabled(!route.canEdit)
+                Button("Export GPX…") { exportGPX() }
+                    .disabled(exportPoints.count < 2)
+            }
+            if let gpxMessage {
+                Text(gpxMessage).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var exportPoints: [Coordinate] {
+        if let planned = route.plannedRoute { return planned.path }
+        return route.waypoints.map(\.pin.coordinate)
+    }
+
+    private func importGPX() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "gpx") ?? .xml]
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a GPX file to use as a route."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let data = try? Data(contentsOf: url) else {
+            gpxMessage = "Parrot couldn’t open that file."
+            return
+        }
+        do {
+            let result = try model.library.routeImport(from: data)
+            route.load(mode: route.mode, points: result.points)
+            gpxMessage = result.notice ?? "Loaded \(result.points.count) points."
+        } catch {
+            switch error {
+            case let .invalid(message), let .tooLarge(message): gpxMessage = message
+            }
+        }
+    }
+
+    private func exportGPX() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "gpx") ?? .xml]
+        let name = "\(route.mode.routeName)"
+        panel.nameFieldStringValue = "\(name).gpx"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try model.library.exportGPX(name: name, points: exportPoints).write(to: url, options: .atomic)
+            gpxMessage = "Saved \(url.lastPathComponent)."
+        } catch {
+            gpxMessage = "Parrot couldn’t write that file."
+        }
     }
 
     private func waypointRow(_ waypoint: RouteWaypoint, index: Int) -> some View {

@@ -256,6 +256,17 @@ final class RouteModel {
         replan()
     }
 
+    /// Replaces the waypoints (saved route or GPX import) and plans again.
+    func load(mode newMode: TravelMode, points: [Coordinate]) {
+        guard canEdit else { return }
+        let valid = points.filter(\.isValid)
+        waypoints = valid.enumerated().map { index, point in
+            RouteWaypoint(pin: MapPin(coordinate: point, name: "Point \(index + 1)"))
+        }
+        mode = newMode
+        replan()
+    }
+
     func clear() {
         guard canEdit else { return }
         waypoints = []
