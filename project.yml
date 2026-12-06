@@ -66,6 +66,9 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: App/ParrotPhone
+    dependencies:
+      - package: ParrotKit
+        product: ParrotCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.parrot.ParrotPhone

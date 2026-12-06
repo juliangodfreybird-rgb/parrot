@@ -1,4 +1,5 @@
 import MapKit
+import ParrotCore
 import SwiftUI
 
 struct MapScreen: View {
@@ -11,13 +12,26 @@ struct MapScreen: View {
     @State private var results: [PlaceResult] = []
     @State private var showSettings = false
     @State private var showSetup = false
-    @State private var showHomeDialog = false
+    @State private var pinHaptic = 0
+    private var showHomeDialog: Binding<Bool> {
+        Binding(get: { model.goHomePhase == .confirming },
+                set: { if !$0 { model.cancelGoHomeDialog() } })
+    }
 
     var body: some View {
         ZStack {
             MapReader { proxy in
                 Map(position: $camera) {
-                    if let pin { Marker(pin.name, coordinate: pin.coordinate.cl).tint(Color.accentColor) }
+                    if let pin {
+                        Annotation("", coordinate: pin.coordinate.cl, anchor: .bottom) {
+                            VStack(spacing: 4) {
+                                Button("Teleport here") { Task { await model.teleport(to: pin.coordinate, name: pin.name) } }
+                                    .buttonStyle(.borderedProminent).controlSize(.small)
+                                Image(systemName: "mappin.circle.fill").font(.title).foregroundStyle(.red)
+                                    .background(Circle().fill(.white))
+                            }
+                        }
+                    }
                     if model.isFaking, let c = model.current {
                         Annotation("", coordinate: c.cl) {
                             Circle().fill(Color.accentColor).frame(width: 18, height: 18)
@@ -26,12 +40,14 @@ struct MapScreen: View {
                     }
                 }
                 .onMapCameraChange(frequency: .onEnd) { model.mapCenter = Coordinate($0.region.center) }
-                .onTapGesture(coordinateSpace: .local) { pt in
-                    if let c = proxy.convert(pt, from: .local) {
-                        pin = PlaceResult(name: "Dropped pin", subtitle: "", coordinate: Coordinate(c))
-                        results = []
-                    }
-                }
+                .onTapGesture(coordinateSpace: .local) { pt in drop(at: pt, proxy: proxy, haptic: false) }
+                .simultaneousGesture(
+                    LongPressGesture(minimumDuration: 0.5)
+                        .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
+                        .onEnded { value in
+                            if case .second(true, let drag?) = value { drop(at: drag.location, proxy: proxy, haptic: true) }
+                        })
+                .sensoryFeedback(.impact, trigger: pinHaptic)
             }
             .ignoresSafeArea()
 
@@ -40,11 +56,18 @@ struct MapScreen: View {
                 if !results.isEmpty { resultsList }
                 Spacer()
                 HStack { Spacer(); sideButtons }
-                if let pin { pinCard(pin) }
                 JoystickPanel(model: model)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
+        }
+        .confirmationDialog("Drive home?", isPresented: showHomeDialog, titleVisibility: .visible) {
+            Button("Drive home") { model.confirmGoHome() }
+            Button("Restore now", role: .destructive) { Task { await model.restore() } }
+            // No .cancel role: iOS 26 hides role-cancel buttons when it shows the dialog as a floating card.
+            Button("Cancel") { model.cancelGoHomeDialog() }
+        } message: {
+            Text("Parrot will drive back to where you were when you started: \(model.homeDistanceText), about \(model.homeETAText).")
         }
         .sheet(isPresented: $showSettings) { SettingsView(model: model, settings: model.settings, openSetup: { showSettings = false; showSetup = true }) }
         .sheet(isPresented: $showSetup) { SetupView() }
@@ -57,7 +80,7 @@ struct MapScreen: View {
             if demo == "settings" { showSettings = true; return }
             await model.teleport(to: Coordinate(latitude: 37.8199, longitude: -122.4783), name: "Golden Gate Bridge")
             camera = .camera(MapCamera(centerCoordinate: Coordinate(latitude: 37.8199, longitude: -122.4783).cl, distance: 3000))
-            if demo == "dialog" { model.requestGoHome(); showHomeDialog = true }
+            if demo == "dialog" { Task { await model.requestGoHome() } }
             #endif
         }
         .onChange(of: model.current) { _, c in
@@ -65,13 +88,13 @@ struct MapScreen: View {
                 camera = .camera(MapCamera(centerCoordinate: c.cl, distance: 1500))
             }
         }
-        .confirmationDialog("Drive home?", isPresented: $showHomeDialog, titleVisibility: .visible) {
-            Button("Drive home") { model.confirmGoHome() }
-            Button("Restore now", role: .destructive) { Task { await model.restore() } }
-            Button("Cancel", role: .cancel) { model.cancelGoHomeDialog() }
-        } message: {
-            Text("Parrot will drive from where your iPhone is now back to where you were when you started (about \(model.homeETAMinutes) min).")
-        }
+    }
+
+    private func drop(at pt: CGPoint, proxy: MapProxy, haptic: Bool) {
+        guard let c = proxy.convert(pt, from: .local) else { return }
+        pin = PlaceResult(name: "Dropped pin", subtitle: "", coordinate: Coordinate(c))
+        results = []
+        if haptic { pinHaptic += 1 }
     }
 
     // MARK: Pieces
@@ -132,7 +155,8 @@ struct MapScreen: View {
     private var sideButtons: some View {
         VStack(spacing: 10) {
             if model.canGoHome {
-                roundButton("house.fill", label: "Go home") { model.requestGoHome(); showHomeDialog = true }
+                roundButton("house.fill", label: "Go home") { Task { await model.requestGoHome() } }
+
             }
             if model.isFaking {
                 roundButton("arrow.uturn.backward", label: "Restore real location") { Task { await model.restore() } }
@@ -145,20 +169,6 @@ struct MapScreen: View {
             Image(systemName: icon).font(.title3.weight(.semibold)).foregroundStyle(.white)
                 .frame(width: 48, height: 48).background(Color.accentColor, in: Circle()).shadow(radius: 3)
         }.accessibilityLabel(label)
-    }
-
-    private func pinCard(_ p: PlaceResult) -> some View {
-        HStack {
-            VStack(alignment: .leading) {
-                Text(p.name).font(.headline)
-                Text(String(format: "%.4f, %.4f", p.coordinate.latitude, p.coordinate.longitude))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("Teleport here") { Task { await model.teleport(to: p.coordinate, name: p.name) } }
-                .buttonStyle(.borderedProminent).controlSize(.large)
-        }
-        .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 }
 

@@ -1,9 +1,12 @@
 import Foundation
 import Observation
+import ParrotCore
 
 @Observable @MainActor
 final class PhoneModel {
-    enum GoHomePhase: Equatable { case idle, confirming, driving }
+    enum GoHomePhase: Equatable { case idle, planning, confirming, driving }
+    static let tooFarMeters = 300_000.0
+    static let nearHomeMeters = 50.0
 
     let control: PhoneLocationControl
     let startSpots: StartSpotStore
@@ -25,6 +28,9 @@ final class PhoneModel {
 
     private var driveTask: Task<Void, Never>?
     private var moveTask: Task<Void, Never>?
+    private var planTask: Task<Void, Never>?
+    private(set) var pendingRoute: PlannedRoute?
+    private(set) var actualSpeed = 0.0
 
     init(control: PhoneLocationControl, startSpots: StartSpotStore, driver: DriveSimulator, settings: AppSettings) {
         self.control = control; self.startSpots = startSpots; self.driver = driver; self.settings = settings
@@ -35,10 +41,8 @@ final class PhoneModel {
         JoystickMath.speed(mode: mode, magnitude: magnitude,
                            sliderFraction: settings.advancedControls ? sliderFraction : nil)
     }
-    var homeETAMinutes: Int {
-        guard let cur = current, let home = startSpots.startSpot else { return 1 }
-        return max(1, Int((driver.estimatedSeconds(from: cur, to: home) / 60).rounded(.up)))
-    }
+    var homeETAText: String { pendingRoute.map { formatDuration($0.expectedDuration) } ?? "" }
+    var homeDistanceText: String { pendingRoute.map { settings.unit.formatDistance(meters: $0.distanceMeters) } ?? "" }
     var canGoHome: Bool { isFaking && startSpots.startSpot != nil }
 
     // MARK: Teleport / restore
@@ -53,8 +57,8 @@ final class PhoneModel {
     }
 
     func restore() async {
-        driveTask?.cancel(); driveTask = nil
-        stopMoveLoop(); magnitude = 0; isLocked = false
+        driveTask?.cancel(); driveTask = nil; planTask?.cancel(); planTask = nil; pendingRoute = nil
+        stopMoveLoop(); magnitude = 0; actualSpeed = 0; isLocked = false
         goHomePhase = .idle
         try? await control.clear()
         startSpots.clear()
@@ -71,22 +75,30 @@ final class PhoneModel {
 
     func releaseStick() {
         guard !isLocked else { return }
-        magnitude = 0; stopMoveLoop()
+        magnitude = 0   // the loop keeps running until braking brings us to a stop
     }
 
     func setLocked(_ on: Bool) {
         isLocked = on
-        if !on && moveTask != nil { magnitude = 0; stopMoveLoop() }
+        if !on { magnitude = 0 }
     }
 
-    /// Advance by `dt` seconds along the current stick vector.
+    /// Advance by `dt` seconds along the stick vector, limited by the mode's realistic acceleration.
     func tick(dt: Double = 1) async {
-        let v = currentSpeed
-        guard v > 0, goHomePhase != .driving else { return }
+        guard goHomePhase != .driving else { return }
+        let target = currentSpeed
+        guard target > 0 || actualSpeed > 0 else { stopMoveLoop(); return }
+        let before = actualSpeed
+        if target > actualSpeed { actualSpeed = min(target, actualSpeed + mode.accelerationLimit * dt) }
+        else { actualSpeed = max(target, actualSpeed - mode.decelerationLimit * dt) }
+        if actualSpeed < 0.05 && target == 0 { actualSpeed = 0 }
+        let v = (before + actualSpeed) / 2
+        guard v > 0 else { if magnitude == 0 { stopMoveLoop() }; return }
         if current == nil { await teleport(to: mapCenter, name: nil) }
         guard let cur = current else { return }
         let next = cur.moved(meters: v * dt, heading: heading)
         do { try await control.setLocation(next); current = next } catch { message = "Couldn't change location." }
+        if actualSpeed == 0 && magnitude == 0 { stopMoveLoop() }
     }
 
     private func startMoveLoop() {
@@ -103,17 +115,40 @@ final class PhoneModel {
 
     // MARK: Go home
 
-    func requestGoHome() { if canGoHome && goHomePhase == .idle { goHomePhase = .confirming } }
-    func cancelGoHomeDialog() { if goHomePhase == .confirming { goHomePhase = .idle } }
+    /// Starts "Go home": checks distance, plans the route, then asks for confirmation.
+    func requestGoHome() async {
+        guard canGoHome, goHomePhase == .idle, let from = current, let home = startSpots.startSpot else { return }
+        let d = from.distance(to: home)
+        if d < Self.nearHomeMeters { await restore(); return }
+        if d > Self.tooFarMeters { message = "That's too far to drive. Use Restore to go back."; return }
+        goHomePhase = .planning
+        stopMoveLoop(); magnitude = 0; isLocked = false
+        let useRoads = settings.followRealRoads
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let route = await driver.plan(from: from, to: home, useRoads: useRoads)
+            guard !Task.isCancelled, goHomePhase == .planning else { return }
+            pendingRoute = route
+            goHomePhase = .confirming
+        }
+        planTask = task
+        await task.value
+    }
+
+    func cancelGoHomeDialog() {
+        guard goHomePhase == .confirming || goHomePhase == .planning else { return }
+        planTask?.cancel(); planTask = nil; pendingRoute = nil; goHomePhase = .idle
+    }
 
     func confirmGoHome() {
-        guard goHomePhase == .confirming, let home = startSpots.startSpot, let from = current else { return }
+        guard goHomePhase == .confirming, let route = pendingRoute else { return }
         goHomePhase = .driving
-        stopMoveLoop(); magnitude = 0; isLocked = false
+        pendingRoute = nil
+        let ms = MovementSettings(repeatMode: .once, gpsWobble: true, speedPercent: 100, signal: settings.signalSetting)
         driveTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try await driver.drive(from: from, to: home) { c in
+                try await driver.play(route: route, settings: ms) { c in
                     try? await self.control.setLocation(c)
                     self.current = c
                 }

@@ -1,4 +1,5 @@
 import Foundation
+import ParrotCore
 
 enum PhoneConnectionStatus: Sendable, Equatable { case notConnected, ready }
 

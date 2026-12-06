@@ -1,12 +1,7 @@
 import Foundation
+import ParrotCore
 
-// TODO-replace: these minimal local types stand in for ParrotCore's Coordinate/TravelMode
-// until ParrotCore builds for iOS. Swap for `import ParrotCore` then.
-
-struct Coordinate: Codable, Sendable, Hashable {
-    var latitude: Double
-    var longitude: Double
-
+extension Coordinate {
     /// Great-circle distance in meters.
     func distance(to other: Coordinate) -> Double {
         let r = 6_371_000.0
@@ -23,16 +18,9 @@ struct Coordinate: Codable, Sendable, Hashable {
         let dLon = meters * sin(h) / (111_320 * max(0.01, cos(latitude * .pi / 180)))
         return Coordinate(latitude: latitude + dLat, longitude: longitude + dLon)
     }
-
-    func interpolated(to other: Coordinate, fraction f: Double) -> Coordinate {
-        Coordinate(latitude: latitude + (other.latitude - latitude) * f,
-                   longitude: longitude + (other.longitude - longitude) * f)
-    }
 }
 
-enum TravelMode: String, CaseIterable, Identifiable, Sendable {
-    case walk, bike, drive
-    var id: String { rawValue }
+extension TravelMode {
     var title: String { rawValue.capitalized }
     var icon: String {
         switch self { case .walk: "figure.walk"; case .bike: "bicycle"; case .drive: "car.fill" }
@@ -41,6 +29,9 @@ enum TravelMode: String, CaseIterable, Identifiable, Sendable {
     var speedRange: ClosedRange<Double> {
         switch self { case .walk: 0.9...1.6; case .bike: 3.5...7; case .drive: 5...30 }
     }
+    /// Joystick acceleration / braking limits (m/s^2); same values ParrotCore's simulator uses.
+    var accelerationLimit: Double { switch self { case .walk: 0.5; case .bike: 1.0; case .drive: 2.0 } }
+    var decelerationLimit: Double { switch self { case .walk: 0.5; case .bike: 1.0; case .drive: 3.0 } }
 }
 
 enum SpeedUnit: String, CaseIterable, Identifiable {
@@ -51,4 +42,20 @@ enum SpeedUnit: String, CaseIterable, Identifiable {
         let x = self == .mph ? v * 2.23694 : v * 3.6
         return String(format: "%.1f %@", x, label)
     }
+    /// "0.4 mi" / "650 ft" / "3.2 km" / "800 m".
+    func formatDistance(meters m: Double) -> String {
+        switch self {
+        case .mph:
+            let mi = m / 1609.344
+            return mi >= 0.1 ? String(format: "%.1f mi", mi) : String(format: "%.0f ft", m * 3.28084)
+        case .kmh:
+            return m >= 1000 ? String(format: "%.1f km", m / 1000) : String(format: "%.0f m", m)
+        }
+    }
+}
+
+func formatDuration(_ seconds: Double) -> String {
+    let mins = max(1, Int((seconds / 60).rounded(.up)))
+    if mins < 60 { return "\(mins) min" }
+    return "\(mins / 60) h \(mins % 60) min"
 }

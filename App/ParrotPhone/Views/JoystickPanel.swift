@@ -1,3 +1,4 @@
+import ParrotCore
 import SwiftUI
 
 struct JoystickPanel: View {

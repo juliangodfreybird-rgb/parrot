@@ -1,4 +1,5 @@
 import Foundation
+import ParrotCore
 import Testing
 @testable import ParrotPhone
 
@@ -9,16 +10,37 @@ final class FakeLocator: OneShotLocator {
     func currentLocation() async -> Coordinate? { reads += 1; return result }
 }
 
+func makeRoute(_ from: Coordinate, _ to: Coordinate, seconds: Double = 600) -> PlannedRoute {
+    PlannedRoute(mode: .drive, waypoints: [from, to], path: [from, to],
+                 segments: [RouteSegment(startIndex: 0, endIndex: 1, typicalSpeedMps: nil)],
+                 distanceMeters: from.distance(to: to), expectedDuration: seconds, source: .roads)
+}
+
 @MainActor
 final class SlowDriver: DriveSimulator {
     var arrives: Bool
+    var planCalls: [Bool] = []
+    var planDelay = false
     init(arrives: Bool) { self.arrives = arrives }
-    func estimatedSeconds(from: Coordinate, to: Coordinate) -> Double { 600 }
-    func drive(from: Coordinate, to: Coordinate, update: @MainActor (Coordinate) async -> Void) async throws {
-        await update(to)
+    func plan(from: Coordinate, to: Coordinate, useRoads: Bool) async -> PlannedRoute {
+        planCalls.append(useRoads)
+        if planDelay { try? await Task.sleep(for: .seconds(3600)) }
+        return makeRoute(from, to)
+    }
+    func play(route: PlannedRoute, settings: MovementSettings, update: @MainActor (Coordinate) async -> Void) async throws {
+        await update(route.path.last!)
         if !arrives { try await Task.sleep(for: .seconds(3600)) }
     }
 }
+
+struct FakePlanner: RoutePlanner {
+    let calls = Counter()
+    func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
+        calls.bump()
+        return makeRoute(waypoints[0], waypoints[1], seconds: 42)
+    }
+}
+final class Counter: @unchecked Sendable { private(set) var n = 0; func bump() { n += 1 } }
 
 @MainActor
 func makeDefaults() -> UserDefaults {
@@ -27,11 +49,12 @@ func makeDefaults() -> UserDefaults {
 }
 
 @MainActor
-func makeModel(arrives: Bool = true, defaults: UserDefaults = makeDefaults(), locator: FakeLocator = FakeLocator())
+func makeModel(arrives: Bool = true, defaults: UserDefaults = makeDefaults(), locator: FakeLocator = FakeLocator(),
+               driver: DriveSimulator? = nil)
     -> (PhoneModel, FakeLocator, MockPhoneLocationControl) {
     let control = MockPhoneLocationControl()
     let m = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
-                       driver: SlowDriver(arrives: arrives), settings: AppSettings(defaults: defaults))
+                       driver: driver ?? SlowDriver(arrives: arrives), settings: AppSettings(defaults: defaults))
     return (m, locator, control)
 }
 
@@ -111,33 +134,70 @@ let spot = Coordinate(latitude: 1, longitude: 2)
     }
 }
 
+/// A spot ~2 km from `spot`'s fake start: fake at `far`, home (start spot) at (10, 20) from FakeLocator.
+let nearby = Coordinate(latitude: 10.01, longitude: 20)       // ~1.1 km from home
+let veryNear = Coordinate(latitude: 10.0002, longitude: 20)   // ~22 m from home
+let farAway = Coordinate(latitude: 50, longitude: 20)         // thousands of km
+
 @MainActor
 @Suite struct GoHomeTests {
     @Test func confirmRequired() async {
         let (m, _, _) = makeModel()
-        await m.teleport(to: spot, name: "A")
+        await m.teleport(to: nearby, name: "A")
         m.confirmGoHome()                       // without request: nothing
         #expect(m.goHomePhase == .idle)
-        m.requestGoHome()
+        await m.requestGoHome()
         #expect(m.goHomePhase == .confirming)
-        m.cancelGoHomeDialog()
+        m.cancelGoHomeDialog()                  // Cancel
         m.confirmGoHome()
         #expect(m.goHomePhase == .idle)
         #expect(m.isFaking)
     }
+    @Test func etaAndDistanceText() async {
+        let (m, _, _) = makeModel()
+        await m.teleport(to: nearby, name: "A")
+        await m.requestGoHome()
+        #expect(m.homeETAText == "10 min")
+        #expect(m.homeDistanceText == "0.7 mi")
+        m.settings.unit = .kmh
+        #expect(m.homeDistanceText == "1.1 km")
+        #expect(formatDuration(42) == "1 min")
+        #expect(formatDuration(4000) == "1 h 7 min")
+    }
+    @Test func tooFarSaysUseRestore() async {
+        let (m, _, control) = makeModel()
+        await m.teleport(to: farAway, name: "A")
+        await m.requestGoHome()
+        #expect(m.goHomePhase == .idle)
+        #expect(m.message?.contains("Restore") == true)
+        #expect(m.isFaking)
+        #expect(control.clearCount == 0)
+    }
+    @Test func nearHomeJustRestores() async {
+        let (m, _, control) = makeModel()
+        await m.teleport(to: veryNear, name: "A")
+        await m.requestGoHome()
+        #expect(m.goHomePhase == .idle)
+        #expect(!m.isFaking)
+        #expect(control.clearCount == 1)
+    }
     @Test func autoRestoreOnArrival() async {
         let (m, _, control) = makeModel(arrives: true)
-        await m.teleport(to: spot, name: "A")
-        m.requestGoHome(); m.confirmGoHome()
+        await m.teleport(to: nearby, name: "A")
+        await m.requestGoHome(); m.confirmGoHome()
         await m.waitForDrive()
         #expect(!m.isFaking)
         #expect(m.startSpots.startSpot == nil)
         #expect(control.clearCount == 1)
     }
-    @Test func stopDoesNotRestore() async {
+    @Test func noAutoRestoreWithoutArrival() async {
         let (m, _, control) = makeModel(arrives: false)
-        await m.teleport(to: spot, name: "A")
-        m.requestGoHome(); m.confirmGoHome()
+        await m.teleport(to: nearby, name: "A")
+        await m.requestGoHome()
+        #expect(control.clearCount == 0)       // planning/confirming never restores
+        m.cancelGoHomeDialog()
+        #expect(m.isFaking && control.clearCount == 0)
+        await m.requestGoHome(); m.confirmGoHome()
         #expect(m.goHomePhase == .driving)
         m.stopDrive()
         await m.waitForDrive()
@@ -145,5 +205,51 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(m.isFaking)
         #expect(control.clearCount == 0)
         #expect(m.startSpots.startSpot != nil)
+    }
+}
+
+@MainActor
+@Suite struct RoadConsentTests {
+    @Test func consentSettingPassedAndDefaultOn() async {
+        let driver = SlowDriver(arrives: true)
+        let (m, _, _) = makeModel(driver: driver)
+        #expect(m.settings.followRealRoads)     // default on
+        await m.teleport(to: nearby, name: "A")
+        await m.requestGoHome()
+        m.cancelGoHomeDialog()
+        m.settings.followRealRoads = false
+        await m.requestGoHome()
+        #expect(driver.planCalls == [true, false])
+    }
+    @Test func onlinePlannerOnlyWhenAllowed() async {
+        let fake = FakePlanner()
+        let sim = RoadDriveSimulator(online: fake, tick: 0)
+        let r1 = await sim.plan(from: nearby, to: spot, useRoads: false)
+        #expect(fake.calls.n == 0)
+        #expect(r1.source == .straightLine)
+        let r2 = await sim.plan(from: nearby, to: spot, useRoads: true)
+        #expect(fake.calls.n == 1)
+        #expect(r2.expectedDuration == 42)
+    }
+    @Test func failureFallsBackToStraightLine() async {
+        struct Failing: RoutePlanner {
+            func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
+                throw ParrotError(code: "x", message: "no")
+            }
+        }
+        let sim = RoadDriveSimulator(online: Failing(), tick: 0)
+        let r = await sim.plan(from: nearby, to: spot, useRoads: true)
+        #expect(r.source == .straightLine)
+        #expect(r.path.count >= 2)
+    }
+    @Test func consentObjectFollowsSetting() {
+        let s = AppSettings(defaults: makeDefaults())
+        #expect(s.followRealRoads)
+        s.followRealRoads = false
+        #expect(!s.followRealRoads)
+        s.advancedControls = true; s.manualBars = 2
+        #expect(s.signalSetting == .manual(.two))
+        s.advancedControls = false
+        #expect(s.signalSetting == .auto)
     }
 }

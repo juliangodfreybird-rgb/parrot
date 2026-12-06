@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import ParrotCore
 
 /// Takes exactly one location reading on request.
 @MainActor

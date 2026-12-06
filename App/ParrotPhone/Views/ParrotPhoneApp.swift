@@ -1,3 +1,4 @@
+import ParrotCore
 import SwiftUI
 
 @main
@@ -10,7 +11,7 @@ struct ParrotPhoneApp: App {
         let control = MockPhoneLocationControl(status: mode ? .notConnected : .ready)
         _model = State(initialValue: PhoneModel(control: control,
                                                 startSpots: StartSpotStore(locator: Self.makeLocator()),
-                                                driver: StraightLineDriver(),
+                                                driver: RoadDriveSimulator(online: ValhallaRoutePlanner(consent: settings.consent)),
                                                 settings: settings))
     }
     @MainActor static func makeLocator() -> OneShotLocator {
