@@ -98,6 +98,13 @@ private struct FakeGPX: GPXCoding {
         #expect(result.notice == "Simplified to 25 points so Parrot can follow real roads.")
     }
 
+    @Test func staticImportRunsOffTheMainActorAndMatchesTheInstanceResult() async throws {
+        let coding = gpx(GPXContents(tracks: [.init(name: "Big", points: line(100))], waypoints: []))
+        let viaInstance = try LibraryModel(file: tempFile(), gpx: coding).routeImport(from: Data())
+        let detached = try await Task.detached { try LibraryModel.routeImport(gpx: coding, from: Data()) }.value
+        #expect(detached == viaInstance)
+    }
+
     @Test func importUsesWaypointsWhenNoTracksAndRejectsTooFew() throws {
         let wpts = line(3).map { GPXContents.Waypoint(name: nil, coordinate: $0) }
         let library = LibraryModel(file: tempFile(), gpx: gpx(GPXContents(tracks: [], waypoints: wpts)))

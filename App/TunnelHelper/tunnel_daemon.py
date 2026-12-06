@@ -464,7 +464,9 @@ class DeviceRegistry:
     def release(self, udid, entry):
         if not entry.task.done() or self.devices.get(udid) is not entry:
             return
-        if entry.worker is None or (entry.worker.done() and (entry.closed or entry.force_closed)):
+        # task.done() means maintain's abort attempt has finished; a failed abort or
+        # aclose must not pin the UDID and slot forever once the worker itself is over.
+        if entry.worker is None or entry.worker.done():
             del self.devices[udid]
             self.logged_capacity = False
 

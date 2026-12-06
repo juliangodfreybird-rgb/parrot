@@ -5,10 +5,16 @@ import Testing
 @testable import ParrotCore
 
 @Suite struct EngineClientTests {
+    /// Upper bound for requests expected to succeed. Each one may include spawning the Python
+    /// helper, whose start-up latency balloons while the whole suite runs in parallel. Success
+    /// returns as soon as the helper answers, so a large bound costs nothing; behaviour that depends
+    /// on a deadline expiring uses an explicit short deadline or an injected one instead.
+    private static let ready = Duration.seconds(60)
+
     @Test func matchesOutOfOrderRepliesByIDAndSendsEpochDeadlines() async throws {
         try await withHelper { client, _ in
-            async let first: Echo = client.request(.ping, udid: "first", timeout: .seconds(3))
-            async let second: Echo = client.request(.ping, udid: "second", timeout: .seconds(3))
+            async let first: Echo = client.request(.ping, udid: "first", timeout: Self.ready)
+            async let second: Echo = client.request(.ping, udid: "second", timeout: Self.ready)
             let (firstReply, secondReply) = try await (first, second)
             #expect(firstReply.udid == "first")
             #expect(secondReply.udid == "second")
@@ -19,6 +25,8 @@ import Testing
 
     @Test func timesOutAndIgnoresALateReply() async throws {
         try await withHelper { client, _ in
+            // Start the helper first so the short deadline below measures only the silent reply.
+            let _: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
             do {
                 let _: Echo = try await client.request(.ping, udid: "silent", timeout: .milliseconds(500))
                 Issue.record("The silent request should time out.")
@@ -26,7 +34,7 @@ import Testing
                 // The timeout ends this request while the helper remains usable.
             }
 
-            let reply: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            let reply: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
             #expect(reply.udid == "echo")
         }
     }
@@ -34,7 +42,7 @@ import Testing
     @Test func helperDeathFailsItsRequestsAndTheNextRequestRestartsIt() async throws {
         try await withHelper { client, _ in
             let (initial, initialSession): (Echo, LocationSessionID) = try await client.requestWithSession(
-                .setLocation, udid: "echo", deadline: .now + .seconds(3)
+                .setLocation, udid: "echo", deadline: .now + Self.ready
             )
 
             async let waiting: Bool = stops(client, udid: "waiting")
@@ -45,7 +53,7 @@ import Testing
             let stopped = await stoppedGeneration(client)
             #expect(stopped == initialSession.generation)
             let (restarted, restartedSession): (Echo, LocationSessionID) = try await client.requestWithSession(
-                .clearLocation, udid: "echo", deadline: .now + .seconds(3)
+                .clearLocation, udid: "echo", deadline: .now + Self.ready
             )
             #expect(restarted.pid != initial.pid)
             #expect(restarted.udid == initial.udid)
@@ -56,23 +64,23 @@ import Testing
     @Test func firstRouteWriteAndFenceRejectAReplacementHelper() async throws {
         try await withHelper { client, _ in
             let (attachment, initialSession): (RouteBindingResult, LocationSessionID) = try await client.requestWithSession(
-                .bindRouteLocation, udid: "echo", deadline: .now + .seconds(3)
+                .bindRouteLocation, udid: "echo", deadline: .now + Self.ready
             )
             let binding = RouteLocationBinding(session: initialSession, usbDeviceID: attachment.usbDeviceID)
             #expect(await stops(client, udid: "die-now"))
             let (_, replacement): (Echo, LocationSessionID) = try await client.requestWithSession(
-                .ping, udid: "echo", deadline: .now + .seconds(3)
+                .ping, udid: "echo", deadline: .now + Self.ready
             )
             #expect(replacement.generation != initialSession.generation)
 
             do {
                 let _: (Echo, LocationSessionID) = try await client.requestWithSession(
-                    .setRouteLocation, udid: "echo", deadline: .now + .seconds(3), binding: binding
+                    .setRouteLocation, udid: "echo", deadline: .now + Self.ready, binding: binding
                 )
                 Issue.record("The first write must stay on the bound helper.")
             } catch EngineClientError.stopped {}
             #expect(await client.fenceLocationWrites(udid: "echo", binding: binding) == .locationUncertain)
-            let reply: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            let reply: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
             #expect(reply.udid == "echo")
         }
     }
@@ -81,7 +89,7 @@ import Testing
         try await withHelper { client, _ in
             let progress = OSAllocatedUnfairLock(initialState: [Double?]())
             let (_, session): (EmptyResult, LocationSessionID) = try await client.requestWithSession(
-                .mount, udid: "events", deadline: .now + .seconds(3)
+                .mount, udid: "events", deadline: .now + Self.ready
             ) { fraction in
                 progress.withLock { $0.append(fraction) }
             }
@@ -111,15 +119,15 @@ import Testing
     @Test(arguments: ["malformed", "bad-payload", "fragment"])
     func invalidLineFailsTheConnection(mode: String) async throws {
         try await withHelper { client, _ in
-            let initial: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            let initial: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
             do {
-                let _: Echo = try await client.request(.ping, udid: mode, timeout: .seconds(3))
+                let _: Echo = try await client.request(.ping, udid: mode, timeout: Self.ready)
                 Issue.record("The invalid frame should fail the request.")
             } catch EngineClientError.invalidResponse {
                 // A valid reply on the retired connection cannot rescue the request.
             }
 
-            let restarted: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            let restarted: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
             #expect(restarted.pid != initial.pid)
         }
     }
@@ -129,7 +137,7 @@ import Testing
         try await withHelper { client, _ in
             let mode = applied ? "fence-applied" : "fence-discarded"
             let (attachment, boundSession): (RouteBindingResult, LocationSessionID) = try await client.requestWithSession(
-                .bindRouteLocation, udid: mode, deadline: .now + .seconds(3)
+                .bindRouteLocation, udid: mode, deadline: .now + Self.ready
             )
             let binding = RouteLocationBinding(session: boundSession, usbDeviceID: attachment.usbDeviceID)
             let (submissions, submitted) = AsyncStream<LocationSessionID>.makeStream()
@@ -197,7 +205,7 @@ import Testing
             do {
                 let _: (Echo, LocationSessionID) = try await client.requestWithSession(
                     .setRouteLocation, udid: udid, lat: coordinate.latitude, lon: coordinate.longitude,
-                    deadline: .now + .seconds(3), binding: binding, onSubmit: { submitted.yield($0) }
+                    deadline: .now + Self.ready, binding: binding, onSubmit: { submitted.yield($0) }
                 )
                 Issue.record("Expected a failed route reply.")
             } catch let error as EngineFailure {
@@ -218,7 +226,7 @@ import Testing
             }
             do {
                 let _: (Echo, LocationSessionID) = try await client.requestWithSession(
-                    .setRouteLocation, udid: "echo", deadline: .now + .seconds(3), binding: binding
+                    .setRouteLocation, udid: "echo", deadline: .now + Self.ready, binding: binding
                 )
                 Issue.record("The fenced binding must reject later writes.")
             } catch is CancellationError {}
@@ -230,7 +238,7 @@ import Testing
         try await withHelper { client, directory in
             let udid = "revocable"
             let binding = try await bind(client, udid: udid)
-            let _: Echo = try await client.request(.ping, udid: "pause-reader", timeout: .seconds(3))
+            let _: Echo = try await client.request(.ping, udid: "pause-reader", timeout: Self.ready)
             let resume = directory.appendingPathComponent("resume-reading")
             defer { try? Data().write(to: resume) }
             // The helper is paused and these frames exceed the pipe's capacity.
@@ -272,7 +280,7 @@ import Testing
                 } catch is RouteWriteNotSent {}
 
                 if let fence { #expect(await fence.value == .settled(nil)) }
-                let _: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+                let _: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
                 #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("route-frame-seen").path))
             }
         }
@@ -281,7 +289,7 @@ import Testing
     @Test func revokedBindNeverReachesTheHelperWhileItsReaderIsPaused() async throws {
         try await withHelper { client, directory in
             let service = EngineLocationService(client: client)
-            let _: Echo = try await client.request(.ping, udid: "pause-reader", timeout: .seconds(3))
+            let _: Echo = try await client.request(.ping, udid: "pause-reader", timeout: Self.ready)
             let resume = directory.appendingPathComponent("resume-reading")
             defer { try? Data().write(to: resume) }
 
@@ -300,7 +308,7 @@ import Testing
                 try Data().write(to: resume)
 
                 #expect(try await bind.value == nil)
-                let _: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+                let _: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
                 #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("bind-frame-seen").path))
             }
         }
@@ -319,7 +327,7 @@ import Testing
         }) { client, directory in
             let binding = try await bind(client, udid: "echo")
             let child: Echo = try await client.request(
-                .ping, udid: blockedWriter ? "block-reader" : "block-reply", timeout: .seconds(3)
+                .ping, udid: blockedWriter ? "block-reader" : "block-reply", timeout: Self.ready
             )
             let checkFence = {
                 let fence = Task { await client.fenceLocationWrites(udid: "echo", binding: binding) }
@@ -350,14 +358,14 @@ import Testing
             } else {
                 try await checkFence()
             }
-            let replacement: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            let replacement: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
             #expect(replacement.pid != child.pid)
         }
     }
 
     private func bind(_ client: EngineClient, udid: String) async throws -> RouteLocationBinding {
         let (result, session): (RouteBindingResult, LocationSessionID) = try await client.requestWithSession(
-            .bindRouteLocation, udid: udid, deadline: .now + .seconds(3)
+            .bindRouteLocation, udid: udid, deadline: .now + Self.ready
         )
         return RouteLocationBinding(session: session, usbDeviceID: result.usbDeviceID)
     }
@@ -401,11 +409,11 @@ import Testing
     @Test func droppingTheClientLetsTheHelperCleanUpOnEOF() async throws {
         try await withHelper { _, directory in
             var client: EngineClient? = EngineClient(engineDirectory: directory)
-            let reply: Echo? = try await client?.request(.ping, udid: "echo", timeout: .seconds(3))
+            let reply: Echo? = try await client?.request(.ping, udid: "echo", timeout: Self.ready)
             let child = try #require(reply)
             client = nil
 
-            let deadline = ContinuousClock.now + .seconds(3)
+            let deadline = ContinuousClock.now + Self.ready
             let marker = directory.appendingPathComponent("saw-stdin-eof").path
             while ContinuousClock.now < deadline {
                 if FileManager.default.fileExists(atPath: marker), kill(pid_t(child.pid), 0) == -1, errno == ESRCH {
@@ -419,7 +427,7 @@ import Testing
 
     @Test func shutdownWaitsForCleanupAndDoesNotRestart() async throws {
         try await withHelper { client, directory in
-            let _: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            let _: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
             #expect(await client.shutdown(restoring: "slow-clear", deadline: .now + .seconds(7)))
             let marker = directory.appendingPathComponent("cleared-udid")
             let target = try String(contentsOf: marker, encoding: .utf8)
@@ -432,7 +440,7 @@ import Testing
 
     @Test func shutdownCanStartAHelperForAKnownTargetAndReportsFailedCleanup() async throws {
         try await withHelper { client, directory in
-            #expect(await !client.shutdown(restoring: "cannot-clear", deadline: .now + .seconds(3)))
+            #expect(await !client.shutdown(restoring: "cannot-clear", deadline: .now + Self.ready))
             let marker = directory.appendingPathComponent("attempted-udid")
             let target = try String(contentsOf: marker, encoding: .utf8)
             #expect(target == "cannot-clear")
@@ -441,8 +449,8 @@ import Testing
 
     @Test func shutdownRetriesOnAReplacementIfTheHelperDiesBeforeClearing() async throws {
         try await withHelper { client, directory in
-            let _: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
-            #expect(await client.shutdown(restoring: "die-before-clear", deadline: .now + .seconds(3)))
+            let _: Echo = try await client.request(.ping, udid: "echo", timeout: Self.ready)
+            #expect(await client.shutdown(restoring: "die-before-clear", deadline: .now + Self.ready))
             let marker = directory.appendingPathComponent("cleared-udid")
             let target = try String(contentsOf: marker, encoding: .utf8)
             #expect(target == "die-before-clear")
@@ -457,7 +465,7 @@ import Testing
 
     private func stops(_ client: EngineClient, udid: String) async -> Bool {
         do {
-            let _: Echo = try await client.request(.ping, udid: udid, timeout: .seconds(3))
+            let _: Echo = try await client.request(.ping, udid: udid, timeout: Self.ready)
             return false
         } catch EngineClientError.stopped {
             return true
@@ -594,7 +602,7 @@ import Testing
             elif mode == "die-now":
                 os._exit(9)
             elif mode in {"first", "second"}:
-                assert 0 < request["deadline_ms"] - time.time_ns() // 1_000_000 <= 3_100
+                assert 0 < request["deadline_ms"] - time.time_ns() // 1_000_000 <= 60_100
                 paired_requests.append(request)
                 if len(paired_requests) == 2:
                     echo({"id": -1, "udid": "unsolicited reply"})

@@ -415,6 +415,20 @@ struct AmbientWanderTests {
         #expect(visits.count >= 2)
     }
 
+    @Test func weakSignalBikeParkWobbleStaysWithinTheCapAndTheTruePathIsUnchanged() throws {
+        let trails = [[wanderPoint(-140, 0), wanderPoint(140, 0)], [wanderPoint(0, -130), wanderPoint(0, 130)]]
+        let source = try WanderSource(
+            area: WanderArea(center: wanderCenter, radiusMeters: 300, mode: .bike, style: .park(paths: trails)),
+            settings: .init(), seed: 7, start: wanderStart, signal: .one)
+        for _ in 0..<2_000 {
+            let sample = source.advance(by: 1)
+            let reportedOffset = trails.map { distance(sample.reported, from: $0[0], to: $0[1]).0 }.min()!
+            let trueOffset = trails.map { distance(sample.onPath, from: $0[0], to: $0[1]).0 }.min()!
+            #expect(reportedOffset <= 8.6)
+            #expect(trueOffset < 0.06)
+        }
+    }
+
     @Test func identicalSeedsRepeatParkAndTownSamplesAndActivity() throws {
         for style in [WanderStyle.town, .park(paths: [
             [wanderPoint(-80, 0), wanderPoint(80, 0)], [wanderPoint(0, -120), wanderPoint(0, 120)],

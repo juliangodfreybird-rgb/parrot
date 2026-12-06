@@ -592,6 +592,38 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(entry.worker, return_exceptions=True)
             self.assertEqual(registry.devices, {})
 
+    async def test_release_frees_the_slot_after_failed_close_and_abort(self):
+        registry = daemon.DeviceRegistry()
+        entry = SimpleNamespace(
+            worker=asyncio.get_running_loop().create_future(), task=asyncio.get_running_loop().create_future(),
+            closed=False, force_closed=False,
+        )
+        registry.devices["phone"] = entry
+        registry.logged_capacity = True
+        # maintain() has not finished its abort attempt yet.
+        entry.worker.set_result(None)
+        registry.release("phone", entry)
+        self.assertIn("phone", registry.devices)
+        # aclose() raised (closed stays False) and abort() returned False.
+        entry.task.set_result(None)
+        registry.release("phone", entry)
+        self.assertEqual(registry.devices, {})
+        self.assertFalse(registry.logged_capacity)
+
+    async def test_release_keeps_the_slot_while_the_worker_never_finishes(self):
+        registry = daemon.DeviceRegistry()
+        entry = SimpleNamespace(
+            worker=asyncio.get_running_loop().create_future(), task=asyncio.get_running_loop().create_future(),
+            closed=False, force_closed=True,
+        )
+        registry.devices["phone"] = entry
+        entry.task.set_result(None)
+        registry.release("phone", entry)
+        self.assertIn("phone", registry.devices)
+        entry.worker.set_result(None)
+        registry.release("phone", entry)
+        self.assertEqual(registry.devices, {})
+
     async def test_quic_aborts_datagram_transport_before_handshake_yields(self):
         registry = daemon.DeviceRegistry()
         device = SimpleNamespace(serial="phone", devid=7)

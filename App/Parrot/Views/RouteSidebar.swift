@@ -104,28 +104,14 @@ struct RouteSidebar: View {
         panel.allowsMultipleSelection = false
         panel.message = "Choose a GPX file to use as a route."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let maxPoints = LibraryModel.maxRoutePoints
-        let notice = LibraryModel.simplifiedNotice
         isImporting = true
         gpxMessage = "Importing…"
         Task {
             // Read, parse and simplify off the main thread; GPX is Sendable.
-            let outcome: Result<(points: [Coordinate], notice: String?), GPXError>? = await Task.detached { () -> Result<(points: [Coordinate], notice: String?), GPXError>? in
+            let outcome: Result<LibraryModel.RouteImport, GPXError>? = await Task.detached { () -> Result<LibraryModel.RouteImport, GPXError>? in
                 guard let data = try? Data(contentsOf: url) else { return nil }
-                let gpx = GPX()
                 do throws(GPXError) {
-                    let contents = try gpx.parse(data)
-                    let track = contents.tracks.first { $0.points.contains(where: \.isValid) }
-                    var points = (track?.points ?? contents.waypoints.map(\.coordinate)).filter(\.isValid)
-                    guard points.count >= 2 else {
-                        return .failure(.invalid(message: "That GPX file needs at least two points to make a route."))
-                    }
-                    var note: String?
-                    if points.count > maxPoints {
-                        points = gpx.simplifyForRouting(points, maxWaypoints: maxPoints)
-                        note = notice
-                    }
-                    return .success((points, note))
+                    return .success(try LibraryModel.routeImport(gpx: GPX(), from: data))
                 } catch {
                     return .failure(error)
                 }
@@ -140,7 +126,8 @@ struct RouteSidebar: View {
                     return
                 }
                 route.load(mode: route.mode, points: result.points)
-                gpxMessage = result.notice ?? "Loaded \(result.points.count) points."
+                gpxMessage = result.notice ?? result.name.map { "Loaded “\($0)” (\(result.points.count) points)." }
+                    ?? "Loaded \(result.points.count) points."
             case let .failure(error)?:
                 switch error {
                 case let .invalid(message), let .tooLarge(message): gpxMessage = message

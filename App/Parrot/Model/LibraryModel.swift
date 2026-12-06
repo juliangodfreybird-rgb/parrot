@@ -6,8 +6,8 @@ import ParrotCore
 @Observable @MainActor
 final class LibraryModel {
     static let maxItems = 500
-    static let maxRoutePoints = 25
-    static let simplifiedNotice = "Simplified to 25 points so Parrot can follow real roads."
+    nonisolated static let maxRoutePoints = 25
+    nonisolated static let simplifiedNotice = "Simplified to 25 points so Parrot can follow real roads."
 
     static var defaultFile: URL {
         URL.applicationSupportDirectory
@@ -74,6 +74,11 @@ final class LibraryModel {
 
     /// Picks the first track (or route); with no tracks, uses the waypoints in order.
     func routeImport(from data: Data) throws(GPXError) -> RouteImport {
+        try Self.routeImport(gpx: gpx, from: data)
+    }
+
+    /// Pure and `nonisolated`, so large files can be parsed and simplified off the main actor.
+    nonisolated static func routeImport(gpx: any GPXCoding, from data: Data) throws(GPXError) -> RouteImport {
         let contents = try gpx.parse(data)
         let track = contents.tracks.first { $0.points.contains(where: \.isValid) }
         var points = (track?.points ?? contents.waypoints.map(\.coordinate)).filter(\.isValid)
@@ -82,9 +87,9 @@ final class LibraryModel {
             throw .invalid(message: "That GPX file needs at least two points to make a route.")
         }
         var notice: String?
-        if points.count > Self.maxRoutePoints {
-            points = gpx.simplifyForRouting(points, maxWaypoints: Self.maxRoutePoints)
-            notice = Self.simplifiedNotice
+        if points.count > maxRoutePoints {
+            points = gpx.simplifyForRouting(points, maxWaypoints: maxRoutePoints)
+            notice = simplifiedNotice
         }
         return RouteImport(name: name, points: points, notice: notice)
     }
