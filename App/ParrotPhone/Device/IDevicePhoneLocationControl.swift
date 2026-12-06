@@ -122,9 +122,29 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
 
     func setLocation(_ coordinate: Coordinate) async throws {
         try await withOperation {
-            try await sendLocation(coordinate)
+            try Task.checkCancellation()
+            guard coordinate.isValid else { throw DeviceLinkError.invalidCoordinate }
             needsRestore = true
+            try await sendLocation(coordinate)
             startResending()
+        }
+    }
+
+    /// Route writes stay on their original channel. A lost channel ends playback.
+    func setRouteLocation(_ coordinate: Coordinate) async throws {
+        try await withOperation {
+            try Task.checkCancellation()
+            guard coordinate.isValid else { throw DeviceLinkError.invalidCoordinate }
+            needsRestore = true
+            do {
+                try await link.setLocation(coordinate)
+                current = coordinate
+                startResending()
+            } catch {
+                current = nil
+                stopResending()
+                throw error
+            }
         }
     }
 

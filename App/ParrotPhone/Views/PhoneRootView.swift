@@ -1,0 +1,418 @@
+import MapKit
+import ParrotCore
+import SwiftUI
+
+enum PhoneTab: String, CaseIterable {
+    case teleport = "Teleport"
+    case route = "Route"
+    case wander = "Wander"
+    case house = "House"
+
+    var symbol: String {
+        switch self {
+        case .teleport: "location.fill"
+        case .route: "point.topleft.down.to.point.bottomright.curvepath"
+        case .wander: "figure.walk.motion"
+        case .house: "house.fill"
+        }
+    }
+}
+
+struct PhoneRootView: View {
+    let session: PhoneSession
+    let search: any PlaceSearching
+
+    private static let smallHeight: CGFloat = 178
+    private static let small = PresentationDetent.height(smallHeight)
+    private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
+
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var tab = PhoneTab.teleport
+    @State private var detent = Self.small
+    @State private var panelPresented = false
+    @State private var modal: Modal?
+    @State private var camera = MapCameraPosition.region(
+        MKCoordinateRegion(center: Self.initialCenter.mapCoordinate,
+                           latitudinalMeters: 5_000, longitudinalMeters: 5_000)
+    )
+    @State private var pin: PlaceResult?
+    @State private var pinHaptic = 0
+    @State private var places: PlacesStore
+    // Drafts belong to the sheet tabs. The map also displays plans from the active session.
+    @State private var draftRoute: PlannedRoute?
+    @State private var draftWander: WanderArea?
+    @State private var draftHouse: HouseArea?
+
+    private enum Modal: String, Identifiable {
+        case settings, setup, goHome
+        var id: Self { self }
+    }
+
+    init(session: PhoneSession, search: any PlaceSearching) {
+        self.session = session
+        self.search = search
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1" {
+            _places = State(initialValue: PlacesStore(file: URL.temporaryDirectory
+                .appending(path: "ParrotDemo-\(UUID())", directoryHint: .isDirectory).appending(path: "places.json")))
+            return
+        }
+        #endif
+        _places = State(initialValue: PlacesStore())
+    }
+
+    private var route: PlannedRoute? { session.pendingRoute ?? session.playingRoute ?? (tab == .route ? draftRoute : nil) }
+    private var wander: WanderArea? {
+        if case let .wander(area)? = session.playingAmbient { return area }
+        return tab == .wander ? draftWander : nil
+    }
+    private var house: HouseArea? {
+        if case let .house(area)? = session.playingAmbient { return area }
+        return tab == .house ? draftHouse : nil
+    }
+    private var showsJoystick: Bool {
+        session.isFaking && !session.isLocationUncertain && detent == Self.small && !typeSize.isAccessibilitySize
+            && !session.hasPlayback && session.goHomePhase == .idle && modal == nil
+    }
+
+    var body: some View {
+        PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
+                 favorites: places.favorites, current: session.current,
+                 confirmed: session.isConnected && !session.isLocationUncertain,
+                 onDrop: dropPin, onFavorite: chooseFavorite)
+            .ignoresSafeArea()
+            .overlay(alignment: .topTrailing) { mapControls.padding(.top, 8).padding(.trailing, 16) }
+            .overlay(alignment: .bottomLeading) {
+                if showsJoystick {
+                    FloatingJoystick(session: session)
+                        .padding(.leading, 16)
+                        .padding(.bottom, Self.smallHeight + 14)
+                }
+            }
+            .sensoryFeedback(.impact, trigger: pinHaptic)
+            .sheet(isPresented: $panelPresented) {
+                sheet
+                    .presentationDetents(typeSize.isAccessibilitySize ? [.medium, .large] : [Self.small, .medium, .large],
+                                         selection: $detent)
+                    .presentationDragIndicator(.visible)
+                    .presentationContentInteraction(.resizes)
+                    .presentationBackground(.regularMaterial)
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                    .interactiveDismissDisabled()
+                    .sheet(item: $modal, onDismiss: session.cancelGoHomeDialog) { modal in
+                        switch modal {
+                        case .settings: SettingsView(model: session, settings: session.settings)
+                        case .setup: NavigationStack { SetupView(model: session, showsDone: true) }
+                        case .goHome:
+                            GoHomeConfirmation(session: session)
+                                .presentationDetents([.medium, .large])
+                        }
+                    }
+            }
+            .onChange(of: showsJoystick, initial: true) { _, visible in
+                session.setJoystickActive(visible && scenePhase != .background)
+            }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                session.setBackgrounded(phase == .background)
+                session.setJoystickActive(showsJoystick && phase != .background)
+            }
+            .onChange(of: session.goHomePhase) { _, phase in
+                if phase == .planning || phase == .confirming {
+                    modal = .goHome
+                } else if (phase == .idle || phase == .driving), modal == .goHome {
+                    modal = nil
+                }
+            }
+            .onChange(of: session.current) { _, coordinate in
+                if let coordinate, session.goHomePhase == .driving || session.magnitude > 0 {
+                    center(on: coordinate, distance: 1_500)
+                }
+            }
+            .onChange(of: typeSize) { _, size in
+                if size.isAccessibilitySize, detent == Self.small { detent = .medium }
+            }
+            .onOpenURL { url in
+                guard url.isFileURL else { return }
+                PairingStore.shared.importFile(at: url)
+                if modal != .settings {
+                    session.cancelGoHomeDialog()
+                    modal = .setup
+                }
+            }
+            .task {
+                if typeSize.isAccessibilitySize { detent = .medium }
+                await configureDemo()
+                panelPresented = true
+            }
+    }
+
+    private var sheet: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 13) {
+                header
+                tabBar
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 22)
+            .padding(.bottom, 12)
+
+            switch tab {
+            case .teleport:
+                TeleportTab(session: session, places: places, search: search, pin: pin,
+                            showsDetails: detent != Self.small,
+                            onChoose: selectPlace, onSearchFocus: expandDetails)
+            case .route:
+                RouteTab(session: session, plannedRoute: $draftRoute, pin: pin?.coordinate)
+            case .wander:
+                WanderTab(session: session, area: $draftWander, pin: pin?.coordinate)
+            case .house:
+                HouseTab(session: session, area: $draftHouse, pin: pin?.coordinate)
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 3) {
+            ForEach(PhoneTab.allCases, id: \.self) { item in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { tab = item }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: item.symbol).font(.system(size: 17, weight: .semibold))
+                        Text(item.rawValue).font(.caption.weight(.semibold))
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .foregroundStyle(tab == item ? Color.accentColor : Color.secondary)
+                    .background {
+                        if tab == item {
+                            RoundedRectangle(cornerRadius: 11).fill(Color.accentColor.opacity(0.13))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.rawValue)
+                .accessibilityAddTraits(tab == item ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Location mode")
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 10) {
+                Image(systemName: "iphone.gen3")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 35, height: 35)
+                    .foregroundStyle(session.isConnected ? Color.accentColor : .orange)
+                    .background(.quaternary, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(session.isConnected ? "This iPhone is ready" : "No iPhone connected")
+                        .font(.subheadline.weight(.semibold))
+                    Text(activityDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if !session.isConnected {
+                    Button("Setup") { modal = .setup }
+                        .font(.subheadline.weight(.semibold))
+                }
+                if session.hasPlayback { playbackButtons }
+            }
+            if let message = session.message {
+                HStack(alignment: .firstTextBaseline) {
+                    Label(message, systemImage: "exclamationmark.circle.fill")
+                        .font(.footnote)
+                    Spacer(minLength: 4)
+                    Button("Dismiss message", systemImage: "xmark") { session.dismissMessage() }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                }
+                .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var playbackButtons: some View {
+        HStack(spacing: 0) {
+            switch session.state {
+            case .paused:
+                Button("Resume", systemImage: "play.fill") { Task { await session.resume() } }
+            case .playing:
+                Button("Pause", systemImage: "pause.fill") { Task { await session.pause() } }
+            default:
+                EmptyView()
+            }
+            Button("Stop", systemImage: "stop.fill") { Task { await session.stop() } }
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .font(.body)
+    }
+
+    private var activityDescription: String {
+        if session.isRestoring { return "Restoring real location…" }
+        if let destination = session.teleportDestination { return "Moving to \(destination)…" }
+        if session.goHomePhase == .driving { return "Driving home…" }
+        if session.isLocationUncertain {
+            return "This iPhone may still be using a simulated location"
+        }
+        if session.hasPlayback, let plan = session.playingAmbient {
+            let title = if case .wander = plan { "Wander" } else { "House" }
+            if case .paused = session.state { return "\(title) paused" }
+            return session.ambientActivity.map { "\(title) — \($0.description)" } ?? "\(title) starting…"
+        }
+        if session.hasPlayback, let route = session.playingRoute {
+            switch session.state {
+            case .playing:
+                return "\(route.mode.routeName) — \(session.settings.unit.format(metersPerSecond: session.sample?.speedMps ?? 0))"
+            case .paused: return "\(route.mode.routeName) paused"
+            case .finished: return "\(route.mode.routeName) finished"
+            default: break
+            }
+        }
+        return session.isFaking ? "At \(session.placeName ?? "Custom spot")" : "Using real location"
+    }
+
+    private var mapControls: some View {
+        VStack(spacing: 8) {
+            roundButton("Settings", icon: "gearshape") { modal = .settings }
+            roundButton("Go home", icon: "house") { session.requestGoHome() }
+                .disabled(!session.canGoHome)
+            roundButton("Restore real location", icon: "arrow.uturn.backward") {
+                Task { await session.restore() }
+            }
+            .disabled((!session.isFaking && !session.hasPlayback && !session.isLocationUncertain) || session.isRestoring)
+            roundButton("Center on current spot", icon: "location") {
+                center(on: session.current ?? pin?.coordinate ?? Self.initialCenter)
+            }
+        }
+    }
+
+    private func roundButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 19, weight: .semibold))
+                .frame(width: 46, height: 46)
+                .background(.regularMaterial, in: Circle())
+                .overlay { Circle().strokeBorder(.white.opacity(0.4), lineWidth: 1) }
+                .shadow(color: .black.opacity(0.13), radius: 6, y: 2)
+        }
+        .buttonStyle(MapButtonStyle())
+        .accessibilityLabel(title)
+    }
+
+    private func dropPin(_ coordinate: Coordinate) {
+        pin = PlaceResult(name: "Dropped pin", subtitle: "", coordinate: coordinate)
+        pinHaptic += 1
+        if tab == .teleport { expandDetails() }
+    }
+
+    private func expandDetails() {
+        if detent == Self.small { detent = .medium }
+    }
+
+    private func chooseFavorite(_ place: Place) {
+        tab = .teleport
+        selectPlace(PlaceResult(name: place.name, subtitle: "", coordinate: place.coordinate))
+    }
+
+    private func selectPlace(_ place: PlaceResult) {
+        pin = place
+        expandDetails()
+        center(on: place.coordinate)
+    }
+
+    private func center(on coordinate: Coordinate, distance: Double = 2_100) {
+        withAnimation(.easeInOut(duration: 0.3)) {
+            camera = .camera(MapCamera(centerCoordinate: coordinate.mapCoordinate, distance: distance))
+        }
+    }
+
+    private func configureDemo() async {
+        #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        // Hosted XCTest uses the simulated control but should start with an empty session.
+        guard environment["PARROT_DEMO"] == "1", environment["XCTestConfigurationFilePath"] == nil,
+              environment["PARROT_DEMO_SCREEN"] != nil else { return }
+        func place(_ name: String, _ latitude: Double, _ longitude: Double) -> PlaceResult {
+            PlaceResult(name: name, subtitle: "", coordinate: Coordinate(latitude: latitude, longitude: longitude))
+        }
+        let palace = place("Palace of Fine Arts", 37.8029, -122.4484)
+        let presidio = place("Presidio Tunnel Tops", 37.8010, -122.4558)
+        let crissy = place("Crissy Field", 37.8062, -122.4660)
+        let fort = place("Fort Point", 37.8106, -122.4769)
+        try? places.addFavorite(name: palace.name, coordinate: palace.coordinate)
+        try? places.addFavorite(name: presidio.name, coordinate: presidio.coordinate)
+        try? places.recordTeleport(name: fort.name, coordinate: fort.coordinate)
+        try? places.recordTeleport(name: crissy.name, coordinate: crissy.coordinate)
+        await session.teleport(to: crissy.coordinate, name: crissy.name)
+        pin = palace
+        center(on: Coordinate(latitude: 37.7992, longitude: -122.4568), distance: 6_900)
+        switch environment["PARROT_DEMO_SCREEN"] {
+        case "medium": detent = .medium
+        case "large": detent = .large
+        case "settings":
+            detent = .medium
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                modal = .settings
+            }
+        default: break
+        }
+        #endif
+    }
+}
+
+private struct MapButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isEnabled ? Color.accentColor : Color.secondary)
+            .opacity(configuration.isPressed ? 0.7 : 1)
+    }
+}
+
+private struct GoHomeConfirmation: View {
+    let session: PhoneSession
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Drive home?")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                if session.goHomePhase == .planning {
+                    ProgressView("Planning the drive…")
+                } else if session.pendingRoute != nil {
+                    Text("Parrot will drive back to where you started, \(session.homeDistanceText) away. Estimated time \(session.homeETAText).")
+                    if let note = session.homePlanNote { Text(note).font(.footnote).foregroundStyle(.secondary) }
+                }
+                Button { Task { await session.confirmGoHome() } } label: {
+                    Text("Drive home").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(session.goHomePhase != .confirming)
+                Button(role: .destructive) { Task { await session.restore() } } label: {
+                    Text("Restore now").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                Button { session.cancelGoHomeDialog() } label: {
+                    Text("Cancel").frame(maxWidth: .infinity)
+                }
+            }
+            .controlSize(.large)
+            .padding(24)
+        }
+    }
+}

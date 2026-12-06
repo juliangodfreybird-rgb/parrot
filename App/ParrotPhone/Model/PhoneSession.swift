@@ -1,0 +1,761 @@
+import Foundation
+import Observation
+import ParrotCore
+
+/// FIFO access to an async operation on the main actor. Actor isolation alone
+/// allows another call to enter while the first one is awaiting the device.
+@MainActor
+private final class PhoneCommandQueue {
+    private var occupied = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func enter() async {
+        if occupied {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            occupied = true
+        }
+    }
+
+    func leave() {
+        if waiters.isEmpty {
+            occupied = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+}
+
+/// Adapts the local developer connection to the shared player's single-phone contract.
+@MainActor
+final class PhoneLocationService: LocationService {
+    nonisolated static let udid = "this-iphone"
+
+    nonisolated let events: AsyncStream<EngineEvent>
+    private let eventContinuation: AsyncStream<EngineEvent>.Continuation
+    private let control: any PhoneLocationControl
+    private let commands = PhoneCommandQueue()
+    private let phone = PhoneSummary(udid: udid, name: "This iPhone",
+                                     iosVersion: ProcessInfo.processInfo.operatingSystemVersionString)
+    private var generation = UUID()
+    private var nextRequest = 0
+    private var binding: RouteLocationBinding?
+    private var lastRouteSession: LocationSessionID?
+    private var uncertainBindings = Set<LocationSessionID>()
+    private var heldSession: LocationSessionID?
+    private var lastCoordinate: Coordinate?
+    private var allowsResend = false
+
+    /// Hooks run under the same queue as writes, so even competing starts share
+    /// one preflight location reading and only confirmed writes update the UI.
+    var willWrite: (@MainActor () async -> Void)?
+    var didWrite: (@MainActor (Coordinate, Bool) -> Void)?
+    var didFailWrite: (@MainActor () -> Void)?
+
+    init(control: any PhoneLocationControl) {
+        self.control = control
+        (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(16))
+    }
+
+    deinit { eventContinuation.finish() }
+
+    func devices() async throws(ParrotError) -> [PhoneSummary] {
+        control.status == .ready ? [phone] : []
+    }
+
+    func readiness(udid: String) async throws(ParrotError) -> DeviceReadiness {
+        try checkPhone(udid)
+        let ready = control.status == .ready
+        return DeviceReadiness(phone: phone, paired: ready, developerModeEnabled: control.developerModeEnabled,
+                               developerToolsMounted: ready ? true : nil, tunnelAvailable: ready)
+    }
+
+    func prepareDeveloperTools(udid: String, progress: @escaping @Sendable (Double?) -> Void) async throws(ParrotError) {
+        try checkPhone(udid)
+        guard control.status == .ready else { throw Self.setupError }
+        progress(1)
+    }
+
+    func revealDeveloperModeOption(udid: String) async throws(ParrotError) {
+        try checkPhone(udid)
+        guard control.developerModeEnabled == true else { throw Self.setupError }
+    }
+
+    func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
+        try checkPhone(udid)
+        await commands.enter()
+        defer { commands.leave() }
+        try checkWrite(coordinate)
+        let session = makeID()
+        await willWrite?()
+        try checkWrite(coordinate)
+        try await submit(coordinate, session: session, route: false)
+        return session
+    }
+
+    func bindRouteLocation(udid: String) async throws(ParrotError) -> RouteLocationBinding {
+        try checkPhone(udid)
+        await commands.enter()
+        defer { commands.leave() }
+        guard !Task.isCancelled else { throw Self.cancelled }
+        guard control.status == .ready else { throw Self.setupError }
+        // The local adapter has no USB attachment. The session ID scopes this binding.
+        let result = RouteLocationBinding(session: makeID(), usbDeviceID: 0)
+        binding = result
+        lastRouteSession = nil
+        return result
+    }
+
+    func setRouteLocation(
+        _ coordinate: Coordinate, udid: String, binding: RouteLocationBinding,
+        continuing previousSession: LocationSessionID?, onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> LocationSessionID {
+        try checkPhone(udid)
+        await commands.enter()
+        defer { commands.leave() }
+        try checkWrite(coordinate)
+        guard self.binding == binding, !uncertainBindings.contains(binding.session),
+              previousSession == lastRouteSession, previousSession == nil || previousSession == heldSession else {
+            throw Self.staleRoute
+        }
+        await willWrite?()
+        // The fence can retire this binding while the location reading is pending.
+        guard self.binding == binding else { throw Self.staleRoute }
+        try checkWrite(coordinate)
+        let session = makeID()
+        onSubmit(session)
+        do {
+            try await submit(coordinate, session: session, route: true)
+            if self.binding == binding { lastRouteSession = session }
+            return session
+        } catch {
+            uncertainBindings.insert(binding.session)
+            if Self.isConnectionLoss(error) {
+                eventContinuation.yield(.sessionLost(udid: udid, session: session, reason: error.message))
+            }
+            throw error
+        }
+    }
+
+    /// Retire the binding immediately, then wait for any submitted command to
+    /// return. A failed submitted write leaves the final position unconfirmed.
+    func fenceLocationWrites(udid: String, binding: RouteLocationBinding) async -> LocationWriteFence {
+        guard udid == Self.udid else { return .locationUncertain }
+        if self.binding == binding {
+            self.binding = nil
+            lastRouteSession = nil
+        }
+        await commands.enter()
+        defer { commands.leave() }
+        return uncertainBindings.contains(binding.session) ? .locationUncertain : .settled
+    }
+
+    func clearLocation(udid: String) async throws(ParrotError) {
+        try checkPhone(udid)
+        await commands.enter()
+        defer { commands.leave() }
+        guard !Task.isCancelled else { throw Self.cancelled }
+        binding = nil
+        lastRouteSession = nil
+        allowsResend = false
+        do {
+            try await control.clear()
+        } catch {
+            throw Self.presentable(error)
+        }
+        resetConnection()
+    }
+
+    /// The coordinate is read under the write queue to avoid resending an older fix.
+    func resend() async throws {
+        await commands.enter()
+        defer { commands.leave() }
+        try Task.checkCancellation()
+        guard allowsResend, let heldSession, let lastCoordinate else { return }
+        let activeBinding = binding
+        do {
+            if activeBinding != nil {
+                try await control.setRouteLocation(lastCoordinate)
+            } else {
+                try await control.resendTick(at: lastCoordinate)
+            }
+        } catch {
+            if Self.isConnectionLoss(error) {
+                allowsResend = false
+                didFailWrite?()
+                eventContinuation.yield(.sessionLost(udid: Self.udid, session: activeBinding?.session ?? heldSession,
+                                                     reason: error.localizedDescription))
+            }
+            throw error
+        }
+    }
+
+    func reloadPairing(using control: IDevicePhoneLocationControl) async -> Bool {
+        await commands.enter()
+        defer { commands.leave() }
+        guard await control.reloadPairing() else { return false }
+        resetConnection()
+        return true
+    }
+
+    func shutdown(restoring udid: String?, deadline: ContinuousClock.Instant) async -> Bool {
+        guard let udid else { return true }
+        guard ContinuousClock.now < deadline else { return false }
+        let (results, continuation) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let restore = Task {
+            do {
+                try await clearLocation(udid: udid)
+                continuation.yield(true)
+            } catch {
+                continuation.yield(false)
+            }
+        }
+        let timeout = Task {
+            try? await ContinuousClock().sleep(until: deadline)
+            if !Task.isCancelled { continuation.yield(false) }
+        }
+        defer {
+            restore.cancel()
+            timeout.cancel()
+            continuation.finish()
+        }
+        for await result in results { return result }
+        return false
+    }
+
+    private func submit(_ coordinate: Coordinate, session: LocationSessionID, route: Bool) async throws(ParrotError) {
+        // Once submitted, finish the command even if the player cancels its delivery task.
+        let command = Task {
+            if route {
+                try await control.setRouteLocation(coordinate)
+            } else {
+                try await control.setLocation(coordinate)
+            }
+        }
+        do {
+            try await command.value
+        } catch {
+            allowsResend = false
+            didFailWrite?()
+            throw Self.presentable(error)
+        }
+        allowsResend = true
+        heldSession = session
+        lastCoordinate = coordinate
+        didWrite?(coordinate, route)
+    }
+
+    private func resetConnection() {
+        eventContinuation.yield(.engineStopped(generation: generation))
+        generation = UUID()
+        heldSession = nil
+        lastCoordinate = nil
+        allowsResend = false
+        binding = nil
+        lastRouteSession = nil
+        uncertainBindings.removeAll()
+    }
+
+    private func makeID() -> LocationSessionID {
+        nextRequest += 1
+        return LocationSessionID(generation: generation, requestID: nextRequest)
+    }
+
+    private func checkPhone(_ udid: String) throws(ParrotError) {
+        guard udid == Self.udid else {
+            throw ParrotError(code: "no_device", message: "Parrot can change the location of this iPhone only.")
+        }
+    }
+
+    private func checkWrite(_ coordinate: Coordinate) throws(ParrotError) {
+        guard !Task.isCancelled else { throw Self.cancelled }
+        guard coordinate.isValid else {
+            throw ParrotError(code: "invalid_coordinate", message: "Choose a valid latitude and longitude.")
+        }
+        guard control.status == .ready else { throw Self.setupError }
+    }
+
+    private static let setupError = ParrotError(code: "setup_required", message: "Do this from Setup on this iPhone.")
+    private static let cancelled = ParrotError(code: "cancelled", message: "The location change was cancelled.")
+    private static let staleRoute = ParrotError(code: "stale_route", message: "This route is no longer active.")
+
+    private static func isConnectionLoss(_ error: any Error) -> Bool {
+        if let error = error as? DeviceLinkError {
+            return error == .connectionLost || error == .disconnected
+        }
+        return (error as? ParrotError)?.code == "device_disconnected"
+    }
+
+    private static func presentable(_ error: any Error) -> ParrotError {
+        if let error = error as? ParrotError { return error }
+        return ParrotError(code: isConnectionLoss(error) ? "device_disconnected" : "location_command_failed",
+                           message: error.localizedDescription)
+    }
+}
+
+/// One playback session for this iPhone. Tabs supply Core plans and movement
+/// settings, and observe state, sample, and ambientActivity. Stop holds the last
+/// confirmed fix. Restore also clears simulation and the saved start spot.
+@Observable @MainActor
+final class PhoneSession {
+    enum GoHomePhase: Equatable { case idle, planning, confirming, driving }
+
+    let control: any PhoneLocationControl
+    let settings: AppSettings
+    let startSpots: StartSpotStore
+    private let service: PhoneLocationService
+    private let player: RoutePlayer
+    private let planner: any RoutePlanner
+    private let keepAlive: KeepAlive?
+    private let commands = PhoneCommandQueue()
+    private let target = PlaybackTarget.phone(udid: PhoneLocationService.udid)
+
+    private(set) var state: PlaybackState = .idle
+    private(set) var sample: MovementSample?
+    private(set) var ambientActivity: AmbientActivity?
+    private(set) var playingRoute: PlannedRoute?
+    private(set) var playingAmbient: AmbientPlan?
+    private(set) var current: Coordinate?
+    private(set) var placeName: String?
+    private(set) var teleportDestination: String?
+    private(set) var isFaking = false
+    private(set) var isLocationUncertain = false
+    private(set) var isRestoring = false
+    private(set) var message: String?
+
+    private(set) var goHomePhase: GoHomePhase = .idle
+    private(set) var pendingRoute: PlannedRoute?
+    private(set) var homePlanNote: String?
+
+    var mode: TravelMode = .walk
+    var sliderFraction = 0.5
+    private(set) var isLocked = false
+    private(set) var heading = 0.0
+    private(set) var magnitude = 0.0
+    private(set) var actualSpeed = 0.0
+
+    @ObservationIgnored private var subscriptions: [Task<Void, Never>] = []
+    @ObservationIgnored private(set) var moveTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var planTask: Task<Void, Never>?
+    @ObservationIgnored private var arrivalTask: Task<Void, Never>?
+    @ObservationIgnored private var candidateStartSpot: Coordinate?
+    @ObservationIgnored private var keepAliveID: UUID?
+    private var pendingCommands = 0
+    private var joystickActive = false
+
+    init(control: any PhoneLocationControl, startSpots: StartSpotStore, settings: AppSettings,
+         keepAlive: KeepAlive? = nil, planner: (any RoutePlanner)? = nil) {
+        self.control = control
+        self.startSpots = startSpots
+        self.settings = settings
+        self.keepAlive = keepAlive
+        let planner = planner ?? ValhallaRoutePlanner(consent: settings.consent)
+        self.planner = planner
+        let service = PhoneLocationService(control: control)
+        self.service = service
+        let player = RoutePlayer(locationService: service, planner: planner,
+                                 streetSource: OverpassStreets(consent: settings.consent))
+        self.player = player
+
+        service.willWrite = { [weak self] in
+            guard let self, !isFaking else { return }
+            candidateStartSpot = await startSpots.readForFake()
+        }
+        service.didWrite = { [weak self] coordinate, route in
+            guard let self else { return }
+            if !isFaking { startSpots.remember(candidateStartSpot) }
+            candidateStartSpot = nil
+            current = coordinate
+            isFaking = true
+            isLocationUncertain = false
+            if route { placeName = nil }
+            updateKeepAlive()
+        }
+        service.didFailWrite = { [weak self] in
+            self?.isLocationUncertain = true
+        }
+        subscriptions = [
+            Task { [weak self, player] in
+                for await _ in player.stateUpdates { await self?.syncState() }
+            },
+            Task { [weak self, player] in
+                for await sample in player.samples {
+                    guard let self, playingRoute != nil || playingAmbient != nil else { continue }
+                    self.sample = sample
+                }
+            },
+            Task { [weak self, player] in
+                for await activity in player.ambientActivity {
+                    self?.ambientActivity = activity
+                }
+            },
+            Task { [weak self, player] in
+                for await _ in player.acknowledgedFixes { await self?.checkArrival() }
+            },
+            Task { [player, service] in
+                for await event in service.events { await player.handleEngineEvent(event) }
+            }
+        ]
+    }
+
+    isolated deinit {
+        subscriptions.forEach { $0.cancel() }
+        moveTask?.cancel()
+        planTask?.cancel()
+        arrivalTask?.cancel()
+        keepAlive?.stop()
+    }
+
+    var isConnected: Bool { control.status == .ready }
+    var canGoHome: Bool {
+        isConnected && isFaking && !isLocationUncertain && startSpots.startSpot != nil && goHomePhase == .idle && pendingCommands == 0
+    }
+    var hasPlayback: Bool {
+        switch state {
+        case .playing, .paused, .finished: true
+        case .idle, .failed: false
+        }
+    }
+    var currentSpeed: Double {
+        JoystickMath.speed(mode: mode, magnitude: magnitude,
+                           sliderFraction: settings.advancedControls ? sliderFraction : nil)
+    }
+    var homeETAText: String { pendingRoute.map { formatDuration($0.expectedDuration) } ?? "" }
+    var homeDistanceText: String { pendingRoute.map { settings.unit.formatDistance(meters: $0.distanceMeters) } ?? "" }
+
+    /// Plan a route with the same consent setting that governs Town street lookups.
+    func planRoute(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
+        if settings.followRealRoads {
+            do {
+                let planned = try await planner.plan(mode: mode, waypoints: waypoints)
+                if settings.followRealRoads { return planned }
+            } catch {
+                if Task.isCancelled { throw error }
+            }
+        }
+        return try await StraightLineRoutePlanner().plan(mode: mode, waypoints: waypoints)
+    }
+
+    func start(route: PlannedRoute, settings: MovementSettings) async {
+        await start(route: route, settings: settings, drivingHome: false)
+    }
+
+    private func start(route: PlannedRoute, settings: MovementSettings, drivingHome: Bool) async {
+        await withCommand {
+            if drivingHome {
+                guard goHomePhase == .driving, pendingRoute == route else { return }
+                pendingRoute = nil
+                homePlanNote = nil
+            } else {
+                resetGoHome()
+            }
+            resetJoystick()
+            message = nil
+            sample = nil
+            playingAmbient = nil
+            playingRoute = route
+            await player.start(route: route, settings: settings, target: target)
+            await syncState()
+        }
+    }
+
+    func startAmbient(plan: AmbientPlan, settings: MovementSettings) async {
+        await withCommand {
+            resetGoHome()
+            resetJoystick()
+            message = nil
+            sample = nil
+            playingRoute = nil
+            playingAmbient = plan
+            await player.startAmbient(plan, settings: settings, target: target)
+            await syncState()
+        }
+    }
+
+    func pause() async { await withCommand { await player.pause(); await syncState() } }
+    func resume() async { await withCommand { await player.resume(); await syncState() } }
+
+    func stop() async {
+        await withCommand {
+            resetGoHome()
+            resetJoystick()
+            await stopPlayback()
+        }
+    }
+
+    @discardableResult
+    func teleport(to coordinate: Coordinate, name: String? = nil) async -> Bool {
+        await withCommand {
+            resetGoHome()
+            resetJoystick()
+            await stopPlayback()
+            guard !Task.isCancelled else { return false }
+            let destination = name ?? "Custom spot"
+            teleportDestination = destination
+            defer { teleportDestination = nil }
+            do {
+                _ = try await service.setLocation(coordinate, udid: PhoneLocationService.udid)
+                placeName = destination
+                message = nil
+                return true
+            } catch {
+                if !Task.isCancelled { message = error.localizedDescription }
+                return false
+            }
+        }
+    }
+
+    func restore() async {
+        await withCommand { await restoreLocation() }
+    }
+
+    private func restoreLocation() async {
+        resetGoHome()
+        resetJoystick()
+        isRestoring = true
+        defer {
+            isRestoring = false
+            updateKeepAlive()
+        }
+        await stopPlayback()
+        do {
+            try await service.clearLocation(udid: PhoneLocationService.udid)
+            finishRestore()
+        } catch {
+            isLocationUncertain = true
+            message = "Couldn't restore your real location. Try Restore again."
+        }
+    }
+
+    func reloadPairing(using control: IDevicePhoneLocationControl) async {
+        await withCommand {
+            guard await service.reloadPairing(using: control) else { return }
+            resetGoHome()
+            resetJoystick()
+            await stopPlayback()
+            finishRestore()
+        }
+    }
+
+    func setBackgrounded(_ backgrounded: Bool) { keepAlive?.setBackgrounded(backgrounded) }
+    func dismissMessage() { message = nil }
+
+    private func finishRestore() {
+        startSpots.clear()
+        candidateStartSpot = nil
+        isFaking = false
+        isLocationUncertain = false
+        current = nil
+        placeName = nil
+        message = nil
+        updateKeepAlive()
+    }
+
+    private func stopPlayback() async {
+        await player.stop()
+        playingRoute = nil
+        playingAmbient = nil
+        sample = nil
+        ambientActivity = nil
+        await syncState()
+    }
+
+    private func syncState() async {
+        state = await player.state
+        if case let .failed(error) = state {
+            message = error.message
+            resetGoHome()
+        }
+        updateKeepAlive()
+        await checkArrival()
+    }
+
+    private func updateKeepAlive() {
+        if isFaking || hasPlayback {
+            guard !isRestoring, let keepAlive, keepAliveID == nil else { return }
+            let id = UUID()
+            keepAliveID = id
+            keepAlive.start(resend: { [weak self] in
+                guard let self, isFaking, pendingCommands == 0 else { return }
+                try await service.resend()
+            }, interrupted: { [weak self] in
+                Task { await self?.handleKeepAliveInterruption(id) }
+            })
+        } else {
+            keepAliveID = nil
+            keepAlive?.stop()
+        }
+    }
+
+    private func handleKeepAliveInterruption(_ id: UUID) async {
+        await withCommand {
+            guard keepAliveID == id else { return }
+            keepAliveID = nil
+            await restoreLocation()
+            if !isFaking { message = KeepAlive.interruptionMessage }
+        }
+    }
+
+    private func withCommand<Result>(_ operation: () async -> Result) async -> Result {
+        pendingCommands += 1
+        await commands.enter()
+        defer {
+            commands.leave()
+            pendingCommands -= 1
+        }
+        return await operation()
+    }
+
+    // MARK: Go home
+
+    func requestGoHome() {
+        guard canGoHome else { return }
+        resetJoystick()
+        message = nil
+        goHomePhase = .planning
+        planTask = Task { [weak self] in await self?.planGoHome() }
+    }
+
+    private func planGoHome() async {
+        let endpoints: (Coordinate, Coordinate)? = await withCommand {
+            guard !Task.isCancelled, goHomePhase == .planning else { return nil }
+            await stopPlayback()
+            guard !Task.isCancelled, goHomePhase == .planning,
+                  let current, let home = startSpots.startSpot else { return nil }
+            guard current.distance(to: home) <= 300_000 else {
+                resetGoHome()
+                message = "That's too far to drive. Use Restore to go back."
+                return nil
+            }
+            return (current, home)
+        }
+        guard let (from, home) = endpoints else { return }
+        let requestedRoads = settings.followRealRoads
+        do {
+            let route = try await planRoute(mode: .drive, waypoints: [from, home])
+            guard !Task.isCancelled, goHomePhase == .planning else { return }
+            planTask = nil
+            pendingRoute = route
+            if route.source == .straightLine {
+                homePlanNote = requestedRoads && settings.followRealRoads
+                    ? "Real roads were unavailable. This is a straight-line estimate."
+                    : "This is a straight-line estimate."
+            }
+            goHomePhase = .confirming
+        } catch {
+            guard !Task.isCancelled else { return }
+            resetGoHome()
+            message = "Couldn't plan the drive. Use Restore to go back."
+        }
+    }
+
+    func cancelGoHomeDialog() {
+        guard goHomePhase == .confirming || goHomePhase == .planning else { return }
+        resetGoHome()
+    }
+
+    func confirmGoHome() async {
+        guard goHomePhase == .confirming, let route = pendingRoute else { return }
+        goHomePhase = .driving
+        let movement = MovementSettings(repeatMode: .once, gpsWobble: false, speedPercent: 100,
+                                        signal: settings.signalSetting)
+        await start(route: route, settings: movement, drivingHome: true)
+    }
+
+    private func checkArrival() async {
+        guard goHomePhase == .driving, case .finished = state, arrivalTask == nil,
+              let destination = playingRoute?.path.last else { return }
+        // Core publishes .finished before delivering the final fix. Restore only
+        // after the device has acknowledged the destination, including a zero-length drive.
+        guard await player.lastAcknowledgedFix?.coordinate == destination,
+              goHomePhase == .driving, case .finished = state, arrivalTask == nil else { return }
+        arrivalTask = Task { [weak self] in
+            guard let self else { return }
+            await withCommand {
+                guard !Task.isCancelled, goHomePhase == .driving, case .finished = state else { return }
+                arrivalTask = nil
+                await restoreLocation()
+            }
+        }
+    }
+
+    private func resetGoHome() {
+        planTask?.cancel()
+        planTask = nil
+        arrivalTask?.cancel()
+        arrivalTask = nil
+        pendingRoute = nil
+        homePlanNote = nil
+        goHomePhase = .idle
+    }
+
+    // MARK: Joystick
+
+    private var canMoveStick: Bool {
+        joystickActive && isConnected && isFaking && !isLocationUncertain && !hasPlayback && goHomePhase == .idle && pendingCommands == 0
+    }
+
+    func setJoystickActive(_ active: Bool) {
+        joystickActive = active
+        if !active { resetJoystick() }
+    }
+
+    func setStick(heading: Double, magnitude: Double) {
+        guard canMoveStick else { return }
+        self.heading = heading
+        self.magnitude = magnitude
+        if magnitude > JoystickMath.deadZone { startMoveLoop() }
+    }
+
+    func releaseStick() {
+        if !isLocked { magnitude = 0 }
+    }
+
+    func setLocked(_ on: Bool) {
+        guard canMoveStick else { return }
+        isLocked = on
+        if !on { magnitude = 0 }
+    }
+
+    func tick(dt: Double = 1) async {
+        guard !Task.isCancelled, canMoveStick, let current else { return }
+        let speed = currentSpeed
+        guard speed > 0 || actualSpeed > 0 else { resetJoystick(); return }
+        let before = actualSpeed
+        if speed > actualSpeed {
+            actualSpeed = min(speed, actualSpeed + mode.accelerationLimit * dt)
+        } else {
+            actualSpeed = max(speed, actualSpeed - mode.decelerationLimit * dt)
+        }
+        if actualSpeed < 0.05 && speed == 0 { actualSpeed = 0 }
+        let position = current.moved(meters: (before + actualSpeed) / 2 * dt, heading: heading)
+        await withCommand {
+            do {
+                _ = try await service.setLocation(position, udid: PhoneLocationService.udid)
+                placeName = nil
+            } catch {
+                if !Task.isCancelled { message = error.localizedDescription }
+                resetJoystick()
+            }
+        }
+    }
+
+    private func startMoveLoop() {
+        guard moveTask == nil else { return }
+        moveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self else { return }
+                await tick()
+            }
+        }
+    }
+
+    private func resetJoystick() {
+        moveTask?.cancel()
+        moveTask = nil
+        magnitude = 0
+        actualSpeed = 0
+        isLocked = false
+    }
+}

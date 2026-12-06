@@ -51,30 +51,19 @@ final class Suspension {
 }
 
 @MainActor
-final class SlowDriver: DriveSimulator {
-    var arrives: Bool
-    var planCalls: [Bool] = []
+final class SlowPlanner: RoutePlanner {
+    var planCalls = 0
     var planning: Suspension?
     var planWasCancelled = false
-    var playCalls = 0
 
-    init(arrives: Bool) { self.arrives = arrives }
-
-    func plan(from: Coordinate, to: Coordinate, useRoads: Bool) async -> PlannedRoute {
-        planCalls.append(useRoads)
+    func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
+        planCalls += 1
         if let planning {
             self.planning = nil
             await planning.pause()
             planWasCancelled = Task.isCancelled
         }
-        return makeRoute(from, to)
-    }
-
-    func play(route: PlannedRoute, settings: MovementSettings,
-              update: @MainActor (Coordinate) async throws -> Void) async throws {
-        playCalls += 1
-        try await update(route.path.last!)
-        if !arrives { try await Task.sleep(for: .seconds(3600)) }
+        return makeRoute(waypoints[0], waypoints[1])
     }
 }
 
@@ -86,8 +75,10 @@ final class ControlledLocation: PhoneLocationControl {
     var failClear = false
     private(set) var location: Coordinate?
     private(set) var clearCount = 0
+    private(set) var writes: [Coordinate] = []
 
     func setLocation(_ coordinate: Coordinate) async throws {
+        writes.append(coordinate)
         if let write {
             self.write = nil
             await write.pause()
@@ -124,13 +115,21 @@ func makeDefaults() -> UserDefaults {
 }
 
 @MainActor
-func makeModel(arrives: Bool = true, defaults: UserDefaults = makeDefaults(), locator: FakeLocator = FakeLocator(),
-               driver: DriveSimulator? = nil)
-    -> (PhoneModel, FakeLocator, MockPhoneLocationControl) {
+func makeSession(defaults: UserDefaults = makeDefaults(), locator: FakeLocator = FakeLocator(),
+                 planner: any RoutePlanner = SlowPlanner()) -> (PhoneSession, FakeLocator, MockPhoneLocationControl) {
     let control = MockPhoneLocationControl()
-    let m = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
-                       driver: driver ?? SlowDriver(arrives: arrives), settings: AppSettings(defaults: defaults))
-    return (m, locator, control)
+    let session = PhoneSession(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               settings: AppSettings(defaults: defaults), planner: planner)
+    return (session, locator, control)
+}
+
+@MainActor
+func waitUntil(_ condition: () -> Bool, timeout: Duration = .seconds(5)) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while !condition(), ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return condition()
 }
 
 let spot = Coordinate(latitude: 1, longitude: 2)
@@ -138,11 +137,11 @@ let spot = Coordinate(latitude: 1, longitude: 2)
 @MainActor
 @Suite struct StartSpotTests {
     @Test func noReadAtLaunch() {
-        let (_, loc, _) = makeModel()
+        let (_, loc, _) = makeSession()
         #expect(loc.reads == 0)
     }
     @Test func oneReadPerRealToFake() async {
-        let (m, loc, _) = makeModel()
+        let (m, loc, _) = makeSession()
         await m.teleport(to: spot, name: "A")
         #expect(loc.reads == 1)
         await m.teleport(to: Coordinate(latitude: 3, longitude: 4), name: "B")
@@ -153,7 +152,7 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(loc.reads == 2)
     }
     @Test func noSecondReadingWhenTheFirstReturnsNoFix() async {
-        let (model, locator, _) = makeModel()
+        let (model, locator, _) = makeSession()
         locator.result = nil
         await model.teleport(to: spot, name: nil)
         await model.teleport(to: nearby, name: nil)
@@ -165,7 +164,7 @@ let spot = Coordinate(latitude: 1, longitude: 2)
     }
 
     @Test func overlappingTeleportsShareOneReading() async {
-        let (model, locator, _) = makeModel()
+        let (model, locator, _) = makeSession()
         let reading = Suspension()
         locator.reading = reading
         let first = Task { await model.teleport(to: spot, name: nil) }
@@ -180,7 +179,7 @@ let spot = Coordinate(latitude: 1, longitude: 2)
     }
 
     @Test func clearedOnRestore() async {
-        let (m, _, control) = makeModel()
+        let (m, _, control) = makeSession()
         await m.teleport(to: spot, name: "A")
         #expect(m.startSpots.startSpot != nil)
         await m.restore()
@@ -190,13 +189,13 @@ let spot = Coordinate(latitude: 1, longitude: 2)
     }
     @Test func persisted() async {
         let d = makeDefaults()
-        let (m, _, _) = makeModel(defaults: d)
+        let (m, _, _) = makeSession(defaults: d)
         await m.teleport(to: spot, name: "A")
         let loc2 = FakeLocator()
         let reloaded = StartSpotStore(locator: loc2, defaults: d)
         #expect(reloaded.startSpot == Coordinate(latitude: 10, longitude: 20))
-        let reloadedModel = PhoneModel(control: MockPhoneLocationControl(), startSpots: reloaded,
-                                       driver: SlowDriver(arrives: true), settings: AppSettings(defaults: d))
+        let reloadedModel = PhoneSession(control: MockPhoneLocationControl(), startSpots: reloaded,
+                                       settings: AppSettings(defaults: d))
         await reloadedModel.teleport(to: nearby, name: "B")
         #expect(loc2.reads == 0)
         await reloadedModel.restore()
@@ -230,8 +229,9 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(JoystickMath.clamp(0, mode: .drive) == 5)
     }
     @Test @MainActor func tickMovesNorth() async {
-        let (m, _, control) = makeModel()
+        let (m, _, control) = makeSession()
         await m.teleport(to: spot, name: "A")
+        m.setJoystickActive(true)
         m.setStick(heading: 0, magnitude: 1)
         await m.tick(dt: 1)
         m.releaseStick()
@@ -240,8 +240,9 @@ let spot = Coordinate(latitude: 1, longitude: 2)
     }
 
     @Test @MainActor func backgroundCancelsTickLoopAndUnlocksStick() async throws {
-        let (model, _, control) = makeModel()
+        let (model, _, control) = makeSession()
         await model.teleport(to: spot, name: nil)
+        model.setJoystickActive(true)
         model.setStick(heading: 0, magnitude: 1)
         model.setLocked(true)
         let loop = try #require(model.moveTask)
@@ -259,19 +260,22 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(control.setCount == 2)
     }
 
-    @Test @MainActor func tickLoopIsCancelledWhenModelIsReleased() throws {
+    @Test @MainActor func tickLoopIsCancelledWhenSessionIsReleased() async throws {
         let loop: Task<Void, Never>
         do {
-            let model = makeModel().0
+            let model = makeSession().0
+            await model.teleport(to: spot)
+            model.setJoystickActive(true)
             model.setStick(heading: 0, magnitude: 1)
             loop = try #require(model.moveTask)
         }
-        #expect(loop.isCancelled)
+        #expect(await waitUntil { loop.isCancelled })
     }
 }
 
 /// Locations at different distances from FakeLocator's start spot at (10, 20).
 let nearby = Coordinate(latitude: 10.01, longitude: 20)       // ~1.1 km from home
+let doorstep = Coordinate(latitude: 10.0000001, longitude: 20)
 let veryNear = Coordinate(latitude: 10.0002, longitude: 20)   // ~22 m from home
 let farAway = Coordinate(latitude: 50, longitude: 20)         // thousands of km
 
@@ -283,19 +287,19 @@ enum GoHomeInterruption: CaseIterable, Sendable {
 @Suite struct GoHomeTests {
     @Test(arguments: GoHomeInterruption.allCases)
     func confirmationOpensWhilePlanningAndCanBeDismissed(_ interruption: GoHomeInterruption) async throws {
-        let driver = SlowDriver(arrives: true)
+        let planner = SlowPlanner()
         let planning = Suspension()
-        driver.planning = planning
-        let (model, _, control) = makeModel(driver: driver)
+        planner.planning = planning
+        let (model, _, control) = makeSession(planner: planner)
         await model.teleport(to: nearby, name: nil)
         model.requestGoHome()
         #expect(model.goHomePhase == .planning)
         #expect(model.pendingRoute == nil)
         let task = try #require(model.planTask)
         await planning.waitForEntry()
-        model.confirmGoHome()
+        await model.confirmGoHome()
         #expect(model.goHomePhase == .planning)
-        #expect(driver.playCalls == 0)
+        #expect(model.state == .idle)
 
         switch interruption {
         case .stopOrCancel: model.cancelGoHomeDialog()
@@ -305,9 +309,9 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         #expect(task.isCancelled)
         planning.resume()
         await task.value
-        #expect(driver.planWasCancelled)
+        #expect(planner.planWasCancelled)
         #expect(model.goHomePhase == .idle && model.pendingRoute == nil)
-        #expect(driver.playCalls == 0)
+        #expect(model.state == .idle)
         #expect(control.clearCount == (interruption == .restore ? 1 : 0))
         #expect(model.isFaking == (interruption != .restore))
         if interruption == .teleport { #expect(model.current == spot) }
@@ -319,30 +323,27 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         let locator = FakeLocator()
         let home = try #require(locator.result)
         let defaults = makeDefaults()
-        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
-                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults))
-        await model.teleport(to: nearby, name: nil)
+        let model = PhoneSession(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                                 settings: AppSettings(defaults: defaults), planner: SlowPlanner())
+        await model.teleport(to: doorstep, name: nil)
         let write = Suspension()
         control.write = write
         model.requestGoHome()
         await model.planTask?.value
-        model.confirmGoHome()
-        let drive = try #require(model.driveTask)
+        await model.confirmGoHome()
         await write.waitForEntry()
-        #expect(model.current == nearby && control.location == nearby)
+        #expect(model.current == doorstep && control.location == doorstep)
 
         let replacement = Task {
             switch interruption {
-            case .stopOrCancel: model.stopDrive()
+            case .stopOrCancel: await model.stop()
             case .restore: await model.restore()
             case .teleport: await model.teleport(to: spot, name: nil)
             }
         }
-        while model.goHomePhase == .driving { await Task.yield() }
-        #expect(drive.isCancelled)
-        #expect(control.clearCount == 0 && control.location == nearby)
+        #expect(await waitUntil { model.goHomePhase == .idle })
+        #expect(control.clearCount == 0 && control.location == doorstep)
         write.resume()
-        await drive.value
         await replacement.value
 
         let expected: Coordinate?
@@ -362,8 +363,8 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         let control = ControlledLocation()
         let locator = FakeLocator()
         let defaults = makeDefaults()
-        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
-                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults))
+        let model = PhoneSession(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                                 settings: AppSettings(defaults: defaults), planner: SlowPlanner())
 
         control.failSet = true
         await model.teleport(to: nearby, name: nil)
@@ -375,8 +376,8 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         model.requestGoHome()
         await model.planTask?.value
         control.failSet = true
-        model.confirmGoHome()
-        await model.driveTask?.value
+        await model.confirmGoHome()
+        #expect(await waitUntil { model.goHomePhase == .idle })
         #expect(control.clearCount == 0)
         #expect(model.current == nearby && model.isFaking && model.goHomePhase == .idle)
         #expect(model.message != nil)
@@ -392,20 +393,20 @@ enum GoHomeInterruption: CaseIterable, Sendable {
     }
 
     @Test func confirmRequired() async {
-        let (m, _, _) = makeModel()
+        let (m, _, _) = makeSession()
         await m.teleport(to: nearby, name: "A")
-        m.confirmGoHome()                       // without request: nothing
+        await m.confirmGoHome()                       // without request: nothing
         #expect(m.goHomePhase == .idle)
         m.requestGoHome()
         await m.planTask?.value
         #expect(m.goHomePhase == .confirming)
         m.cancelGoHomeDialog()                  // Cancel
-        m.confirmGoHome()
+        await m.confirmGoHome()
         #expect(m.goHomePhase == .idle)
         #expect(m.isFaking)
     }
     @Test func etaAndDistanceText() async {
-        let (m, _, _) = makeModel()
+        let (m, _, _) = makeSession()
         await m.teleport(to: nearby, name: "A")
         m.requestGoHome()
         await m.planTask?.value
@@ -417,7 +418,7 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         #expect(formatDuration(4000) == "1 h 7 min")
     }
     @Test func tooFarSaysUseRestore() async {
-        let (m, _, control) = makeModel()
+        let (m, _, control) = makeSession()
         await m.teleport(to: farAway, name: "A")
         m.requestGoHome()
         await m.planTask?.value
@@ -427,7 +428,7 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         #expect(control.clearCount == 0)
     }
     @Test func nearHomeStillRequiresConfirmation() async {
-        let (m, _, control) = makeModel()
+        let (m, _, control) = makeSession()
         await m.teleport(to: veryNear, name: "A")
         m.requestGoHome()
         await m.planTask?.value
@@ -439,8 +440,7 @@ enum GoHomeInterruption: CaseIterable, Sendable {
     }
     @Test func exactStartStillConfirmsAndCanFinish() async throws {
         let planner = FakePlanner()
-        let driver = RoadDriveSimulator(online: planner, tick: 0)
-        let (model, locator, control) = makeModel(driver: driver)
+        let (model, locator, control) = makeSession(planner: planner)
         model.settings.followRealRoads = false
         await model.teleport(to: try #require(locator.result), name: nil)
 
@@ -452,25 +452,25 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         #expect(control.clearCount == 0)
         #expect(await planner.calls == 0)
 
-        model.confirmGoHome()
-        await model.driveTask?.value
+        await model.confirmGoHome()
+        #expect(await waitUntil { !model.isFaking })
         #expect(control.clearCount == 1)
         #expect(!model.isFaking)
     }
 
     @Test func autoRestoreOnArrival() async {
-        let (m, _, control) = makeModel(arrives: true)
-        await m.teleport(to: nearby, name: "A")
+        let (m, _, control) = makeSession()
+        await m.teleport(to: doorstep, name: "A")
         m.requestGoHome()
         await m.planTask?.value
-        m.confirmGoHome()
-        await m.driveTask?.value
-        #expect(!m.isFaking)
+        await m.confirmGoHome()
+        #expect(m.state == .playing(.phone(udid: PhoneLocationService.udid)))
+        #expect(await waitUntil { !m.isFaking })
         #expect(m.startSpots.startSpot == nil)
         #expect(control.clearCount == 1)
     }
     @Test func noAutoRestoreWithoutArrival() async throws {
-        let (m, _, control) = makeModel(arrives: false)
+        let (m, _, control) = makeSession()
         await m.teleport(to: nearby, name: "A")
         m.requestGoHome()
         await m.planTask?.value
@@ -479,11 +479,10 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         #expect(m.isFaking && control.clearCount == 0)
         m.requestGoHome()
         await m.planTask?.value
-        m.confirmGoHome()
+        await m.confirmGoHome()
         #expect(m.goHomePhase == .driving)
-        let drive = try #require(m.driveTask)
-        m.stopDrive()
-        await drive.value
+        #expect(m.state == .playing(.phone(udid: PhoneLocationService.udid)))
+        await m.stop()
         #expect(m.goHomePhase == .idle)
         #expect(m.isFaking)
         #expect(control.clearCount == 0)
@@ -494,8 +493,8 @@ enum GoHomeInterruption: CaseIterable, Sendable {
 @MainActor
 @Suite struct RoadConsentTests {
     @Test func consentSettingPassedAndDefaultOn() async {
-        let driver = SlowDriver(arrives: true)
-        let (m, _, _) = makeModel(driver: driver)
+        let planner = SlowPlanner()
+        let (m, _, _) = makeSession(planner: planner)
         #expect(m.settings.followRealRoads)     // default on
         await m.teleport(to: nearby, name: "A")
         m.requestGoHome()
@@ -504,21 +503,23 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         m.settings.followRealRoads = false
         m.requestGoHome()
         await m.planTask?.value
-        #expect(driver.planCalls == [true, false])
+        #expect(planner.planCalls == 1)
+        #expect(m.pendingRoute?.source == .straightLine)
     }
     @Test func onlinePlannerOnlyWhenAllowed() async throws {
         let fake = FakePlanner()
-        let sim = RoadDriveSimulator(online: fake, tick: 0)
-        let r1 = try await sim.plan(from: nearby, to: veryNear, useRoads: false)
+        let (session, _, _) = makeSession(planner: fake)
+        session.settings.followRealRoads = false
+        let r1 = try await session.planRoute(mode: .drive, waypoints: [nearby, veryNear])
         #expect(await fake.calls == 0)
         #expect(r1.source == .straightLine)
-        let r2 = try await sim.plan(from: nearby, to: veryNear, useRoads: true)
+        session.settings.followRealRoads = true
+        let r2 = try await session.planRoute(mode: .drive, waypoints: [nearby, veryNear])
         #expect(await fake.calls == 1)
         #expect(r2.expectedDuration == 42)
     }
     @Test func failureShowsStraightLineEstimate() async {
-        let sim = RoadDriveSimulator(online: FailingPlanner(), tick: 0)
-        let (model, _, _) = makeModel(driver: sim)
+        let (model, _, _) = makeSession(planner: FailingPlanner())
         await model.teleport(to: nearby, name: nil)
         model.requestGoHome()
         await model.planTask?.value

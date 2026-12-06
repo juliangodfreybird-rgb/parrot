@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SetupView: View {
-    var model: PhoneModel
+    var model: PhoneSession
     var store: PairingStore = .shared
     var showsDone = false
 

@@ -1,4 +1,5 @@
 import Foundation
+import ParrotCore
 import Testing
 @testable import ParrotPhone
 
@@ -42,8 +43,8 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         let control = ControlledLocation()
         let defaults = makeDefaults()
         let locator = FakeLocator()
-        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
-                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults),
+        let model = PhoneSession(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               settings: AppSettings(defaults: defaults),
                                keepAlive: keepAlive)
 
         model.setBackgrounded(true)
@@ -63,7 +64,7 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         #expect(runtime.pendingDelay == 16)
         control.failClear = true
         await model.restore()
-        #expect(model.isFaking && runtime.stops == 1 && runtime.pendingDelay == nil)
+        #expect(model.isFaking && runtime.stops == 0 && runtime.pendingDelay == 16)
 
         control.failClear = false
         await model.restore()
@@ -83,8 +84,8 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         let control = ControlledLocation()
         let defaults = makeDefaults()
         let locator = FakeLocator()
-        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
-                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults),
+        let model = PhoneSession(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               settings: AppSettings(defaults: defaults),
                                keepAlive: keepAlive)
         await model.teleport(to: spot, name: nil)
 
@@ -96,7 +97,7 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         await write.waitForEntry()
 
         let restore = Task { await model.restore() }
-        while runtime.stops == 0 { await Task.yield() }
+        #expect(await waitUntil { model.isRestoring })
         #expect(control.clearCount == 0)
         write.resume()
         await restore.value
@@ -113,8 +114,8 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         let control = ControlledLocation()
         let defaults = makeDefaults()
         let locator = FakeLocator()
-        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
-                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults),
+        let model = PhoneSession(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               settings: AppSettings(defaults: defaults),
                                keepAlive: keepAlive)
         await model.teleport(to: spot, name: nil)
         let write = Suspension()
@@ -134,27 +135,59 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         #expect(runtime.starts == 1 && runtime.stops == 1 && locator.reads == 1)
     }
 
-    @Test func failedWriteStopsResourcesAndPreservesTheOriginalStartSpot() async {
+    @Test func failedWriteKeepsResourcesAndPreservesTheOriginalStartSpot() async {
         let runtime = TestKeepAliveRuntime()
         let keepAlive = KeepAlive(runtime: runtime)
         let control = ControlledLocation()
         let defaults = makeDefaults()
         let locator = FakeLocator()
-        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
-                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults),
+        let model = PhoneSession(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               settings: AppSettings(defaults: defaults),
                                keepAlive: keepAlive)
         await model.teleport(to: spot, name: nil)
         model.setBackgrounded(true)
 
         control.failSet = true
         await model.teleport(to: nearby, name: nil)
-        #expect(runtime.stops == 1 && runtime.wake == nil && runtime.pendingDelay == nil)
+        #expect(runtime.stops == 0 && runtime.wake != nil && runtime.pendingDelay == 16)
         #expect(model.startSpots.startSpot == locator.result && model.isFaking)
 
         control.failSet = false
         await model.teleport(to: nearby, name: nil)
-        #expect(locator.reads == 1 && runtime.starts == 2)
+        #expect(locator.reads == 1 && runtime.starts == 1)
         await model.restore()
+    }
+
+    @Test func ambientPlaybackStartsKeepAliveAndStopHoldsTheFirstFake() async {
+        let runtime = TestKeepAliveRuntime()
+        let control = ControlledLocation()
+        let defaults = makeDefaults()
+        let locator = FakeLocator()
+        let session = PhoneSession(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                                   settings: AppSettings(defaults: defaults), keepAlive: KeepAlive(runtime: runtime))
+        let house = HouseArea(outline: [
+            spot, spot.moved(meters: 10, heading: 90),
+            spot.moved(meters: 14, heading: 45), spot.moved(meters: 10, heading: 0)
+        ])
+
+        await session.startAmbient(plan: .house(house), settings: MovementSettings())
+        #expect(session.state == .playing(.phone(udid: PhoneLocationService.udid)))
+        #expect(runtime.starts == 1)
+        #expect(await waitUntil { session.isFaking && session.ambientActivity != nil })
+        #expect(locator.reads == 1 && session.startSpots.startSpot == locator.result)
+
+        await session.pause()
+        #expect(session.state == .paused(.phone(udid: PhoneLocationService.udid)))
+        await session.resume()
+        #expect(session.state == .playing(.phone(udid: PhoneLocationService.udid)))
+        await session.stop()
+        #expect(session.state == .idle && session.current == control.location && session.isFaking)
+        #expect(runtime.stops == 0 && control.clearCount == 0)
+
+        await session.teleport(to: nearby)
+        #expect(locator.reads == 1 && runtime.starts == 1)
+        await session.restore()
+        #expect(runtime.stops == 1 && control.clearCount == 1 && session.startSpots.startSpot == nil)
     }
 
     @Test func locationWakeUsesFourSecondCadenceAndIgnoresCallbacksAfterStop() async throws {

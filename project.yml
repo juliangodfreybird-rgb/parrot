@@ -68,6 +68,8 @@ targets:
     deploymentTarget: "17.4"
     sources:
       - path: App/ParrotPhone
+      - path: App/Parrot/Model/PlacesStore.swift
+      - path: App/Parrot/Views/MapOverlayGeometry.swift
     dependencies:
       - package: ParrotKit
         product: ParrotCore

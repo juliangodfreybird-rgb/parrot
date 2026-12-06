@@ -10,6 +10,7 @@ protocol PhoneLocationControl: AnyObject {
     var setupMessage: String? { get }
     var developerModeEnabled: Bool? { get }
     func setLocation(_ c: Coordinate) async throws
+    func setRouteLocation(_ c: Coordinate) async throws
     func clear() async throws
     func resendTick(at coordinate: Coordinate) async throws
     func testConnection() async -> PhoneConnectionStatus
@@ -18,6 +19,8 @@ protocol PhoneLocationControl: AnyObject {
 extension PhoneLocationControl {
     var setupMessage: String? { nil }
     var developerModeEnabled: Bool? { status == .ready ? true : nil }
+
+    func setRouteLocation(_ c: Coordinate) async throws { try await setLocation(c) }
 
     func resendTick(at coordinate: Coordinate) async throws {
         try await setLocation(coordinate)

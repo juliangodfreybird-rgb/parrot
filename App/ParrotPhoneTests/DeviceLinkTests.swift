@@ -189,14 +189,14 @@ private struct ResendClock: Sendable {
         #expect(ffi.calls.filter { $0 == .clear }.count == 1)
     }
 
-    @Test func restoreClearsThroughThePhoneModel() async throws {
+    @Test func restoreClearsThroughThePhoneSession() async throws {
         let ffi = FakeDeviceFFI()
         let control = IDevicePhoneLocationControl(link: DeviceLink(ffi: ffi), loadPairing: { pairing },
                                                   automaticallyResends: false)
         let locator = FakeLocator()
         let defaults = makeDefaults()
-        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
-                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults))
+        let model = PhoneSession(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               settings: AppSettings(defaults: defaults))
 
         #expect(await control.testConnection() == .ready)
         let deadline = ContinuousClock.now + .seconds(1)
