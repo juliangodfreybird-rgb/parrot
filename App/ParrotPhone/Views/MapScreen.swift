@@ -5,6 +5,7 @@ import SwiftUI
 struct MapScreen: View {
     @Bindable var model: PhoneModel
     let search: PlaceSearching
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var camera: MapCameraPosition = .automatic
     @State private var pin: PlaceResult?
@@ -14,7 +15,7 @@ struct MapScreen: View {
     @State private var showSetup = false
     @State private var pinHaptic = 0
     private var showHomeDialog: Binding<Bool> {
-        Binding(get: { model.goHomePhase == .confirming },
+        Binding(get: { model.goHomePhase == .planning || model.goHomePhase == .confirming },
                 set: { if !$0 { model.cancelGoHomeDialog() } })
     }
 
@@ -61,13 +62,12 @@ struct MapScreen: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
         }
-        .confirmationDialog("Drive home?", isPresented: showHomeDialog, titleVisibility: .visible) {
-            Button("Drive home") { model.confirmGoHome() }
-            Button("Restore now", role: .destructive) { Task { await model.restore() } }
-            // No .cancel role: iOS 26 hides role-cancel buttons when it shows the dialog as a floating card.
-            Button("Cancel") { model.cancelGoHomeDialog() }
-        } message: {
-            Text("Parrot will drive back to where you were when you started: \(model.homeDistanceText), about \(model.homeETAText).")
+        .sheet(isPresented: showHomeDialog) {
+            GoHomeConfirmation(model: model)
+                .presentationDetents([.medium, .large])
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            model.setJoystickActive(phase != .background)
         }
         .sheet(isPresented: $showSettings) { SettingsView(model: model, settings: model.settings, openSetup: { showSettings = false; showSetup = true }) }
         .sheet(isPresented: $showSetup) { SetupView() }
@@ -80,7 +80,7 @@ struct MapScreen: View {
             if demo == "settings" { showSettings = true; return }
             await model.teleport(to: Coordinate(latitude: 37.8199, longitude: -122.4783), name: "Golden Gate Bridge")
             camera = .camera(MapCamera(centerCoordinate: Coordinate(latitude: 37.8199, longitude: -122.4783).cl, distance: 3000))
-            if demo == "dialog" { Task { await model.requestGoHome() } }
+            if demo == "dialog" { model.requestGoHome() }
             #endif
         }
         .onChange(of: model.current) { _, c in
@@ -119,6 +119,12 @@ struct MapScreen: View {
                 }.accessibilityLabel("Settings")
             }
             statusPill
+            if let message = model.message {
+                Text(message)
+                    .font(.subheadline)
+                    .padding(10)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
         }
     }
 
@@ -154,9 +160,8 @@ struct MapScreen: View {
 
     private var sideButtons: some View {
         VStack(spacing: 10) {
-            if model.canGoHome {
-                roundButton("house.fill", label: "Go home") { Task { await model.requestGoHome() } }
-
+            if model.canGoHome && model.goHomePhase == .idle {
+                roundButton("house.fill", label: "Go home") { model.requestGoHome() }
             }
             if model.isFaking {
                 roundButton("arrow.uturn.backward", label: "Restore real location") { Task { await model.restore() } }
@@ -169,6 +174,47 @@ struct MapScreen: View {
             Image(systemName: icon).font(.title3.weight(.semibold)).foregroundStyle(.white)
                 .frame(width: 48, height: 48).background(Color.accentColor, in: Circle()).shadow(radius: 3)
         }.accessibilityLabel(label)
+    }
+}
+
+private struct GoHomeConfirmation: View {
+    let model: PhoneModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Drive home?")
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                if model.goHomePhase == .planning {
+                    ProgressView("Planning the drive…")
+                } else if model.pendingRoute != nil {
+                    Text("Parrot will drive back to where you started, \(model.homeDistanceText) away. Estimated time \(model.homeETAText).")
+                    if let note = model.homePlanNote {
+                        Text(note).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+
+                VStack(spacing: 8) {
+                    Button { model.confirmGoHome() } label: {
+                        Text("Drive home").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.goHomePhase != .confirming)
+
+                    Button(role: .destructive) { Task { await model.restore() } } label: {
+                        Text("Restore now").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button { model.cancelGoHomeDialog() } label: {
+                        Text("Cancel").frame(maxWidth: .infinity)
+                    }
+                }
+                .controlSize(.large)
+            }
+            .padding(24)
+        }
     }
 }
 

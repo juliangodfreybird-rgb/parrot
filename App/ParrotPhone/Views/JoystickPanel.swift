@@ -21,6 +21,9 @@ struct JoystickPanel: View {
         }
         .padding(14)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .onChange(of: model.magnitude) { _, magnitude in
+            if magnitude == 0 { thumb = .zero }
+        }
     }
 
     private var controls: some View {

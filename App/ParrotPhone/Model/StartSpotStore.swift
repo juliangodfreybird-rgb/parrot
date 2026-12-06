@@ -25,12 +25,17 @@ final class StartSpotStore {
         }
     }
 
-    /// Call right before a fake begins. Reads only if currently in the real state.
-    func beginFake() async {
-        guard startSpot == nil else { return }
-        guard let c = await locator.currentLocation() else { return }
-        startSpot = c
-        defaults.set(try? JSONEncoder().encode(c), forKey: Self.key)
+    /// Read before the first fake write. A previously saved spot survives relaunch.
+    func readForFake() async -> Coordinate? {
+        if let startSpot { return startSpot }
+        return await locator.currentLocation()
+    }
+
+    /// Keep the reading once the first fake write succeeds.
+    func remember(_ coordinate: Coordinate?) {
+        guard startSpot == nil, let coordinate else { return }
+        startSpot = coordinate
+        defaults.set(try? JSONEncoder().encode(coordinate), forKey: Self.key)
     }
 
     func clear() {
@@ -44,19 +49,42 @@ final class StartSpotStore {
 final class CoreLocationOneShot: NSObject, OneShotLocator, CLLocationManagerDelegate {
     private let manager = CLLocationManager()
     private var continuation: CheckedContinuation<Coordinate?, Never>?
+    private var requestedLocation = false
 
     override init() { super.init(); manager.delegate = self }
 
     func currentLocation() async -> Coordinate? {
         guard continuation == nil else { return nil }
-        if manager.authorizationStatus == .notDetermined { manager.requestWhenInUseAuthorization() }
-        return await withCheckedContinuation { cont in
-            continuation = cont
-            manager.requestLocation()
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            if manager.authorizationStatus == .notDetermined {
+                manager.requestWhenInUseAuthorization()
+            } else {
+                handleAuthorization()
+            }
         }
     }
 
-    private func finish(_ c: Coordinate?) { continuation?.resume(returning: c); continuation = nil }
+    private func handleAuthorization() {
+        guard continuation != nil else { return }
+        switch manager.authorizationStatus {
+        case .authorizedWhenInUse, .authorizedAlways:
+            guard !requestedLocation else { return }
+            requestedLocation = true
+            manager.requestLocation()
+        case .notDetermined:
+            break
+        default:
+            finish(nil)
+        }
+    }
+
+    private func finish(_ coordinate: Coordinate?) {
+        let pending = continuation
+        continuation = nil
+        requestedLocation = false
+        pending?.resume(returning: coordinate)
+    }
 
     nonisolated func locationManager(_ m: CLLocationManager, didUpdateLocations locs: [CLLocation]) {
         let c = locs.last.map { Coordinate(latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude) }
@@ -66,11 +94,6 @@ final class CoreLocationOneShot: NSObject, OneShotLocator, CLLocationManagerDele
         Task { @MainActor in self.finish(nil) }
     }
     nonisolated func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
-        let st = m.authorizationStatus
-        Task { @MainActor in
-            if st == .authorizedWhenInUse || st == .authorizedAlways {
-                if self.continuation != nil { self.manager.requestLocation() }
-            } else if st == .denied || st == .restricted { self.finish(nil) }
-        }
+        Task { @MainActor in self.handleAuthorization() }
     }
 }
