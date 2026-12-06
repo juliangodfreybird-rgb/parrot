@@ -29,7 +29,8 @@ enum ServiceFactory {
             location = MockLocationService(tunnel: demoTunnel)
         } else {
             tunnel = TunnelManager()
-            location = EngineLocationService()
+            let engine = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/parrot_engine.py")
+            location = EngineLocationService(packagedEngine: engine)
         }
 
         // Demo mode keeps a fake tower store (no Keychain, no downloads); the

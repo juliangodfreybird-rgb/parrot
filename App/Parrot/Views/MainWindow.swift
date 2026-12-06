@@ -196,10 +196,10 @@ struct MainWindow: View {
             Label(model.connectionDescription, systemImage: "link")
             if model.connectionNeedsReconnect {
                 Button("Reconnect") {
-                    Task { await model.startConnection() }
+                    Task { await model.reconnectPhone() }
                 }
                 .controlSize(.small)
-                .disabled(model.startingConnection)
+                .disabled(model.checkingPhones)
             }
         }
     }
@@ -359,11 +359,11 @@ extension AppModel {
     var connectionDescription: String {
         if connectionNeedsReconnect { return "iPhone tunnel unavailable" }
         return switch tunnelStatus {
-        case .notInstalled: "Helper needs setup"
-        case .awaitingApproval: "Helper needs permission"
+        case .notInstalled: "Connection service needs setup"
         case .starting: "Connecting…"
-        case .running, .runningWithPasswordFallback: "Helper connected"
-        case .failed: "Helper couldn’t connect"
+        case .running: "Connection service running"
+        case .installedNotResponding: "Connection service isn’t responding"
+        case .development: "Development tunnel running"
         }
     }
 

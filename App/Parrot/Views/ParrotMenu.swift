@@ -14,9 +14,9 @@ struct ParrotMenu: View {
         Divider()
         if model.connectionNeedsReconnect {
             Button("Reconnect") {
-                Task { await model.startConnection() }
+                Task { await model.reconnectPhone() }
             }
-            .disabled(model.startingConnection)
+            .disabled(model.checkingPhones)
         }
         if model.showsRouteStop {
             Button(model.stopTitle) {

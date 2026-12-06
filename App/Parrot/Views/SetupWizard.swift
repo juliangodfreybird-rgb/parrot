@@ -28,10 +28,10 @@ struct SetupWizard: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    step(1, "Allow the connection helper", icon: "link",
+                    step(1, "Set up the iPhone connection", icon: "link",
                          complete: model.connectionReady && !model.connectionNeedsReconnect,
                          active: !model.connectionReady || model.connectionNeedsReconnect,
-                         showDetails: model.tunnelStatus == .runningWithPasswordFallback) {
+                         showDetails: model.tunnelStatus == .development || model.connectionError != nil) {
                         connectionInstructions
                     }
                     step(2, "Connect and unlock your iPhone", icon: "cable.connector",
@@ -87,35 +87,12 @@ struct SetupWizard: View {
         if model.connectionNeedsReconnect {
             Text("Parrot couldn’t reach your iPhone through the developer tunnel. Keep your iPhone unlocked and connected with a cable.")
             Button("Reconnect") {
-                Task { await model.startConnection() }
+                Task { await model.reconnectPhone() }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(model.startingConnection)
+            .disabled(model.checkingPhones)
         } else {
-            helperInstructions
-        }
-    }
-
-    @ViewBuilder
-    private var helperInstructions: some View {
-        Text("Parrot needs permission to create a secure connection to your iPhone.")
-        switch model.tunnelStatus {
-        case .notInstalled, .failed:
-            Button(model.startingConnection ? "Connecting…" : "Set up connection") {
-                Task { await model.startConnection() }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(model.startingConnection)
-        case .awaitingApproval:
-            Text("In System Settings, open General → Login Items and turn on the switch for Parrot.")
-            Button("Open System Settings", action: model.openApprovalSettings)
-                .buttonStyle(.borderedProminent)
-        case .starting:
-            ProgressView("Connecting…").controlSize(.small)
-        case .runningWithPasswordFallback:
-            Text("You’ll be asked for your Mac password once each time you open Parrot.")
-        case .running:
-            EmptyView()
+            ConnectionServiceControls(model: model, inSettings: false)
         }
     }
 
@@ -190,6 +167,73 @@ struct SetupWizard: View {
         .background {
             RoundedRectangle(cornerRadius: 10)
                 .fill(active ? Color(.accent).opacity(0.09) : Color.clear)
+        }
+    }
+}
+
+struct ConnectionServiceControls: View {
+    let model: AppModel
+    let inSettings: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let action = model.connectionAction {
+                ProgressView(action.progress).controlSize(.small)
+                if action != .uninstall {
+                    Text("Downloading and verifying Python and the connection tools can take a few minutes.")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                controls
+            }
+            if let error = model.connectionError {
+                Label(error.message, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        switch model.tunnelStatus {
+        case .notInstalled:
+            installControls
+        case .development:
+            Text("Parrot is using the tunnel you started for development.")
+            if inSettings { installControls }
+        case .running, .installedNotResponding:
+            if model.tunnelStatus == .running {
+                Label("Connection service is running", systemImage: "checkmark.circle")
+            } else {
+                Text("The connection service is installed but isn’t responding. Repair it to restart the service and give this Mac account access.")
+            }
+            if inSettings || model.tunnelStatus == .installedNotResponding {
+                HStack {
+                    Button("Repair") { Task { await model.changeConnection(.repair) } }
+                    if inSettings {
+                        Button("Uninstall connection service", role: .destructive) {
+                            Task { await model.changeConnection(.uninstall) }
+                        }
+                    }
+                }
+                .disabled(!model.canChangeConnection)
+                if model.heldLocation != nil {
+                    Text("Restore your real location before changing the connection service.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        case .starting:
+            ProgressView("Checking the connection service…").controlSize(.small)
+        }
+    }
+
+    private var installControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Parrot downloads Python and the tools it needs to connect to a trusted iPhone over USB. macOS asks for an administrator password once to install a background service that starts automatically.")
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Set up iPhone connection") { Task { await model.changeConnection(.install) } }
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.canChangeConnection)
         }
     }
 }

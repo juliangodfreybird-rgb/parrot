@@ -28,7 +28,7 @@ struct ParrotApp: App {
         .commands { ParrotCommands(model: model) }
 
         Settings {
-            ParrotSettings(route: model.route, cellTowers: cellTowers, testTowerToken: testTowerToken)
+            ParrotSettings(model: model, route: model.route, cellTowers: cellTowers, testTowerToken: testTowerToken)
         }
 
         MenuBarExtra("Parrot", systemImage: "location.circle") {

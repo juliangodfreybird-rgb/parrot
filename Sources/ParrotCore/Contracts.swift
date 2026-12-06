@@ -169,6 +169,13 @@ public protocol LocationService: AnyObject, Sendable {
     /// Restore the specified phone if needed and stop the helper within the quit deadline.
     /// Returns whether the helper completed cleanup and sent any requested restore.
     func shutdown(restoring udid: String?, deadline: ContinuousClock.Instant) async -> Bool
+
+    /// Release the current engine before its installed Python files change.
+    func resetForConnectionServiceChange() async
+}
+
+public extension LocationService {
+    func resetForConnectionServiceChange() async {}
 }
 
 // MARK: - TunnelProvider (implemented by the tunnel layer)
@@ -177,28 +184,25 @@ public protocol LocationService: AnyObject, Sendable {
 public enum TunnelStatus: Sendable, Equatable {
     /// Never set up on this Mac.
     case notInstalled
-    /// Registered, waiting for the user to allow it in System Settings > General > Login Items.
-    case awaitingApproval
-    /// Starting or restarting.
+    /// Installing, repairing or uninstalling.
     case starting
-    /// Running and reachable on 127.0.0.1:49151.
+    /// The installed daemon is responding to the current user.
     case running
-    /// Using the per-session password fallback (approve-once wasn't possible).
-    case runningWithPasswordFallback
-    case failed(ParrotError)
+    case installedNotResponding
+    /// A manually launched stock daemon is responding on 127.0.0.1:49151.
+    case development
+
+    public var isReady: Bool { self == .running || self == .development }
 }
 
 public protocol TunnelProvider: AnyObject, Sendable {
     var status: TunnelStatus { get async }
     /// Emits every status change. Single consumer (the app model).
     var statusUpdates: AsyncStream<TunnelStatus> { get }
-    /// Ensures the tunnel is running: approve-once background helper first,
-    /// falling back to a one-time-per-session admin password prompt.
+    /// Installs or repairs the service with one administrator prompt.
     func start() async throws(ParrotError)
-    /// Recheck the reachability of a helper reported as running.
+    /// Detect the installed service and the development daemon.
     func recheckHealth() async
-    /// Stops the tunnel (used on quit only when the fallback is active).
-    func stop() async
-    /// Opens System Settings at Login Items so the user can approve the helper.
-    func openApprovalSettings()
+    /// Removes the installed service with one administrator prompt.
+    func uninstall() async throws(ParrotError)
 }

@@ -7,7 +7,7 @@ final class EngineChild: Sendable {
     private let unreaped: OSAllocatedUnfairLock<pid_t?>
     private let exitSource: any DispatchSourceProcess
 
-    init(directory: URL, input: Pipe, output: Pipe, diagnostics: Pipe) throws {
+    init(python: URL, script: URL, isolated: Bool, input: Pipe, output: Pipe, diagnostics: Pipe) throws {
         let childInput = input.fileHandleForReading
         let childOutput = output.fileHandleForWriting
         let childDiagnostics = diagnostics.fileHandleForWriting
@@ -23,7 +23,7 @@ final class EngineChild: Sendable {
         try Self.check(posix_spawn_file_actions_adddup2(&actions, childInput.fileDescriptor, STDIN_FILENO))
         try Self.check(posix_spawn_file_actions_adddup2(&actions, childOutput.fileDescriptor, STDOUT_FILENO))
         try Self.check(posix_spawn_file_actions_adddup2(&actions, childDiagnostics.fileDescriptor, STDERR_FILENO))
-        try Self.check(posix_spawn_file_actions_addchdir_np(&actions, directory.path))
+        try Self.check(posix_spawn_file_actions_addchdir_np(&actions, script.deletingLastPathComponent().path))
 
         var attributes: posix_spawnattr_t?
         try Self.check(posix_spawnattr_init(&attributes))
@@ -35,9 +35,9 @@ final class EngineChild: Sendable {
         let flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK
         try Self.check(posix_spawnattr_setflags(&attributes, Int16(flags)))
 
-        let executable = directory.appendingPathComponent(".venv/bin/python").path
-        let script = directory.appendingPathComponent("parrot_engine.py").path
-        let arguments = [executable, "-u", script].map { strdup($0) }
+        let executable = python.path
+        let options = isolated ? ["-I", "-B", "-u"] : ["-u"]
+        let arguments = ([executable] + options + [script.path]).map { strdup($0) }
         let environment = ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)") }
         defer {
             arguments.forEach { free($0) }

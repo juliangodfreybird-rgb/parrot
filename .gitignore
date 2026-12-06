@@ -1,4 +1,5 @@
 .venv/
+/engine/.venv
 .build/
 __pycache__/
 .swiftpm/
