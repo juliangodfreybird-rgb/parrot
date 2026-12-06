@@ -5,6 +5,8 @@ public struct MovementSimulator: Sendable {
     private static let step = 1.0 / Double(stepsPerSecond)
     private static let stopWobbleTaper = 16.0
     private static let bendWobbleBlend = 12.0
+    /// Maximum radial drift in metres for a fresh walking fix, including signal amplification.
+    private static let walkingWobbleLimit = 8.5
 
     private struct Creep {
         let endDistance: Double
@@ -426,6 +428,10 @@ public struct MovementSimulator: Sendable {
         let multiplier = signal.wobbleMultiplier
         let east = noise.east * multiplier
         let north = noise.north * multiplier
+        if mode == .walk {
+            let scale = min(1, Self.walkingWobbleLimit / hypot(east, north))
+            return MovementGeodesy.offset(from: onPath, east: east * scale, north: north * scale)
+        }
         guard mode == .drive else { return MovementGeodesy.offset(from: onPath, east: east, north: north) }
         guard let edge else {
             let scale = min(1, 3 / hypot(east, north))

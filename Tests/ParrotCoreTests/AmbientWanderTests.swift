@@ -219,13 +219,11 @@ struct AmbientWanderTests {
         return builder.build()
     }
 
-    /// Distance of a point from the one allowed connector (center to street start) or the street.
-    private func offAllowedPaths(_ p: Coordinate) -> Double {
-        min(distance(p, from: wanderPoint(0, 0), to: wanderPoint(60, 0)).0,
-            distance(p, from: wanderPoint(60, 0), to: wanderPoint(60, 250)).0)
+    private func offRealStreet(_ p: Coordinate) -> Double {
+        distance(p, from: wanderPoint(60, 0), to: wanderPoint(60, 250)).0
     }
 
-    @Test func delayedStreetsHoldStillThenWalkOnRealStreetsWithOneConnector() throws {
+    @Test func delayedStreetsHoldStillThenStartDirectlyOnTheStreet() throws {
         let source = try town(seed: 5)
         source.holdForStreets()
         for _ in 0..<40 {
@@ -235,9 +233,14 @@ struct AmbientWanderTests {
         }
         #expect(source.activity?.kind == .planning)
         source.useStreets(realStreet())
+        #expect(source.isAwaitingStreets)
+        #expect(source.activity?.kind == .planning)
+        let first = source.advance(by: 1)
+        #expect(MovementGeodesy.distance(from: first.reported, to: wanderPoint(60, 0)) < 0.01)
+        #expect(!source.isAwaitingStreets)
         var maxOff = 0.0
         for _ in 0..<120 {
-            maxOff = max(maxOff, offAllowedPaths(source.advance(by: 1).onPath))
+            maxOff = max(maxOff, offRealStreet(source.advance(by: 1).onPath))
         }
         #expect(maxOff < 2)
         #expect(source.activity?.kind == .moving)
@@ -253,7 +256,7 @@ struct AmbientWanderTests {
         other.connect(a, b)
         source.useStreets(other.build())
         var maxOff = 0.0
-        for _ in 0..<400 { maxOff = max(maxOff, offAllowedPaths(source.advance(by: 1).onPath)) }
+        for _ in 0..<400 { maxOff = max(maxOff, offRealStreet(source.advance(by: 1).onPath)) }
         #expect(maxOff < 2)
     }
 
@@ -264,7 +267,7 @@ struct AmbientWanderTests {
         for _ in 0..<30 { _ = source.advance(by: 1) }
         var maxOff = 0.0
         for _ in 0..<300 {
-            maxOff = max(maxOff, offAllowedPaths(source.advance(by: 1).onPath))
+            maxOff = max(maxOff, offRealStreet(source.advance(by: 1).onPath))
         }
         #expect(maxOff < 2)
     }
@@ -392,7 +395,7 @@ struct AmbientWanderTests {
             let activity = try #require(source.activity)
             let reportedOffset = trails.map { distance(sample.reported, from: $0[0], to: $0[1]).0 }.min()!
             let trueOffset = trails.map { distance(sample.onPath, from: $0[0], to: $0[1]).0 }.min()!
-            #expect(reportedOffset < 10.5)
+            #expect(reportedOffset < 8.6)
             #expect(trueOffset < 0.06)
             walkedVertical = walkedVertical || distance(sample.onPath, from: trails[0][0], to: trails[0][1]).0 > 40
             walkedHorizontal = walkedHorizontal || distance(sample.onPath, from: trails[1][0], to: trails[1][1]).0 > 40

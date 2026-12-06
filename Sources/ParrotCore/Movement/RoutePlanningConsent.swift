@@ -84,6 +84,7 @@ private final class RoadResponseReader: RejectRedirects, URLSessionDataDelegate,
         var continuation: ResultContinuation?
         var headers: URLResponse?
         var body = Data()
+        var oversized = false
 
         mutating func takeContinuation() -> ResultContinuation? {
             defer { continuation = nil }
@@ -106,9 +107,8 @@ private final class RoadResponseReader: RejectRedirects, URLSessionDataDelegate,
         let declaredLength = (headers as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length")
             .flatMap(Int64.init) ?? headers.expectedContentLength
         if let byteLimit, declaredLength > Int64(byteLimit) {
-            let continuation = response.withLock { $0.takeContinuation() }
+            response.withLock { $0.oversized = true }
             completionHandler(.cancel)
-            continuation?.resume(throwing: URLError(.dataLengthExceedsMaximum))
             return
         }
         response.withLock { $0.headers = headers }
@@ -116,29 +116,30 @@ private final class RoadResponseReader: RejectRedirects, URLSessionDataDelegate,
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let continuation = response.withLock { response -> ResultContinuation? in
-            guard response.continuation != nil else { return nil }
+        let oversized = response.withLock { response -> Bool in
+            guard response.continuation != nil, !response.oversized else { return false }
             if let byteLimit, data.count >= byteLimit - response.body.count {
                 response.body = Data()
-                return response.takeContinuation()
+                response.oversized = true
+                return true
             }
             response.body.append(data)
-            return nil
+            return false
         }
-        if let continuation {
-            dataTask.cancel()
-            continuation.resume(throwing: URLError(.dataLengthExceedsMaximum))
-        }
+        if oversized { dataTask.cancel() }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        let (continuation, headers, body) = response.withLock { response in
-            let result = (response.takeContinuation(), response.headers, response.body)
+        // Keep the caller waiting for URLSession to finish even after a size rejection.
+        let (continuation, headers, body, oversized) = response.withLock { response in
+            let result = (response.takeContinuation(), response.headers, response.body, response.oversized)
             response.body = Data()
             return result
         }
         guard let continuation else { return }
-        if let error {
+        if oversized {
+            continuation.resume(throwing: URLError(.dataLengthExceedsMaximum))
+        } else if let error {
             continuation.resume(throwing: error)
         } else if let headers {
             continuation.resume(returning: (body, headers))

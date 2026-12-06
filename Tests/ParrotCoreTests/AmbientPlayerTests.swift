@@ -112,6 +112,49 @@ struct AmbientPlayerTests {
         #expect(await player.state == .idle)
     }
 
+    @Test func phoneTownWaitsThroughKeepAlivesAndFirstWritesTheExactStreetSnap() async throws {
+        let service = MovementLocationFake(holdFirst: true)
+        let transport = StreetTransportFake(blocking: true)
+        defer { Task { await transport.releaseAll() } }
+        defer { Task { await service.releaseFirst() } }
+        let now = TestNow()
+        let (ticks, clock) = manualPhoneClock()
+        let player = RoutePlayer(locationService: service, seed: 6,
+                                 streetSource: RoutePlanningConsent.streetTestConsent().source(transport.load),
+                                 realNow: now.now, phoneClock: clock) { _ in }
+        let center = wanderPoint(30, -45)
+        let plan = AmbientPlan.wander(WanderArea(center: center, radiusMeters: 150))
+        await player.startAmbient(plan, settings: .init(gpsWobble: true, signal: .manual(.one)),
+                                  target: .phone(udid: "phone"))
+        var driver = ticks.makeAsyncIterator()
+        let tick = try #require(await driver.next())
+        try await waitUntil { await transport.active == 1 }
+        for _ in 0..<2 {
+            now.advance(.seconds(61))
+            try await drive(tick, ticks: 3)
+            #expect(await service.calls.isEmpty)
+        }
+        var samples = player.samples.makeAsyncIterator()
+        #expect(await samples.next()?.reported == center)
+        await transport.releaseAll()
+        try await waitUntil { await !player.isStreetLookupInFlight }
+        #expect(await service.calls.isEmpty)
+        _ = await tick()
+        try await waitUntil { await service.calls.count == 1 }
+        let first = try #require(await service.calls.first)
+        #expect(MovementGeodesy.distance(from: first.coordinate, to: wanderPoint(30, 0)) < 0.01)
+        try await drive(tick, ticks: 3)
+        #expect(await samples.next()?.onPath == first.coordinate)
+        #expect(await service.calls.count == 1)
+        await service.releaseFirst()
+        try await waitUntil { await player.lastAcknowledgedFix != nil }
+        _ = await tick()
+        let moving = try #require(await samples.next())
+        #expect(moving.distanceCoveredMeters > 0)
+        #expect(MovementGeodesy.distance(from: moving.onPath, to: center) > 44)
+        await player.stop()
+    }
+
     @Test func phoneHouseRunsThroughTheSamePathWithoutAPlanner() async throws {
         let service = MovementLocationFake()
         let player = RoutePlayer(locationService: service, seed: 3)
@@ -158,6 +201,15 @@ struct AmbientPlayerTests {
         }
     }
 
+    private func manualPhoneClock() -> (AsyncStream<@Sendable () async -> Bool>, RoutePlayer.PlaybackClock) {
+        let (ticks, continuation) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        return (ticks, { tick in
+            continuation.yield(tick)
+            // The phone delivery task stays alive while the test advances ticks.
+            try? await Task.sleep(for: .seconds(30))
+        })
+    }
+
     @Test func streetRequestsAreRateLimitedInRealTimeAcrossSessions() async throws {
         let transport = StreetTransportFake()
         let source = RoutePlanningConsent.streetTestConsent().source(transport.load)
@@ -191,14 +243,14 @@ struct AmbientPlayerTests {
         await player.stop()
     }
 
-    @Test func aHungStreetRequestNeverMovesAndEventuallyFailsCleanly() async throws {
+    @Test func aHungStreetRequestKeepsItsSlotAcrossTimeoutAndRestart() async throws {
         let transport = StreetTransportFake(blocking: true)
         defer { Task { await transport.releaseAll() } }
         let source = RoutePlanningConsent.streetTestConsent().source(transport.load)
         let now = TestNow()
         let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6, streetSource: source,
-                                 realNow: now.now, plannerTimeout: .milliseconds(150)) { clock.yield($0) }
+                                 realNow: now.now, plannerTimeout: .milliseconds(250)) { clock.yield($0) }
         let plan = AmbientPlan.wander(WanderArea(center: wanderCenter, radiusMeters: 150))
         let target = PlaybackTarget.preview(timeScale: 100)
         var driver = ticks.makeAsyncIterator()
@@ -206,25 +258,60 @@ struct AmbientPlayerTests {
         let tick = try #require(await driver.next())
         var samples = player.samples.makeAsyncIterator()
         try await waitUntil { await transport.active == 1 }
-        try await Task.sleep(for: .milliseconds(300))
-        try await drive(tick, ticks: 10)
-        // Timed out but still holding: never walks a made-up grid and never overlaps requests.
+        now.advance(.seconds(60))
+        try await waitUntil {
+            _ = await tick()
+            return await player.state == .failed(RoutePlayer.streetsUnavailable)
+        }
         #expect((await samples.next()?.distanceCoveredMeters ?? 0) < 1)
         #expect(await transport.requests.count == 1)
-        // Past timeout + gap the stale hold is abandoned and the single retry goes out.
-        now.advance(.seconds(21))
+        #expect(await transport.active == 1)
+
+        await player.startAmbient(plan, settings: .init(gpsWobble: false), target: target)
+        _ = try #require(await driver.next())
+        #expect(await player.state == .playing(target))
+        // The restarted session has a deadline even when no further ticks run.
+        try await waitUntil { await player.state == .failed(RoutePlayer.streetsUnavailable) }
+        #expect(await transport.requests.count == 1)
+        #expect(await transport.maxActive == 1)
+
+        await transport.releaseAll()
+        try await waitUntil { await !player.isStreetLookupInFlight }
+        #expect(await transport.cancellations == 1)
+        await player.startAmbient(plan, settings: .init(gpsWobble: false), target: target)
+        let recovered = try #require(await driver.next())
+        try await waitUntil { await transport.requests.count == 2 }
+        await transport.releaseAll()
+        try await waitUntil { await !player.isStreetLookupInFlight }
+        try await drive(recovered, ticks: 4)
+        #expect((await samples.next()?.distanceCoveredMeters ?? 0) > 1)
+        #expect(await transport.maxActive == 1)
+        await player.stop()
+    }
+
+    @Test func revokingConsentAfterStreetFetchBeforeAdoptionPreventsTheFirstPhoneWrite() async throws {
+        let service = MovementLocationFake()
+        let transport = StreetTransportFake()
+        let consent = RoutePlanningConsent.streetTestConsent()
+        let (ticks, clock) = manualPhoneClock()
+        let player = RoutePlayer(locationService: service, seed: 6, streetSource: consent.source(transport.load),
+                                 phoneClock: clock) { _ in }
+        let plan = AmbientPlan.wander(WanderArea(center: wanderPoint(30, -45), radiusMeters: 150))
+        let target = PlaybackTarget.phone(udid: "phone")
+        await player.startAmbient(plan, settings: .init(), target: target)
+        var driver = ticks.makeAsyncIterator()
+        let tick = try #require(await driver.next())
         try await waitUntil {
-            _ = await tick()
-            return await transport.requests.count == 2
+            guard await transport.requests.count == 1 else { return false }
+            return await !player.isStreetLookupInFlight
         }
-        try await waitUntil {
-            _ = await tick()
-            if case .failed = await player.state { return true }
-            return false
-        }
-        guard case let .failed(error) = await player.state else { return }
-        #expect(error.code == "wander_streets_unavailable")
-        #expect(await transport.requests.count == 2)
+        #expect(await player.state == .playing(target))
+        consent.setAllowed(false)
+        #expect(await tick() == false)
+        #expect(await player.state == .failed(RoutePlayer.streetsNeedRoads))
+        await player.stop()
+        #expect(await service.calls.isEmpty)
+        #expect(await service.clearCount == 0)
     }
 
     @Test func consentOffOrRevokedBeforeTheGateOpensStaysOfflineAndStops() async throws {
@@ -279,7 +366,8 @@ struct AmbientPlayerTests {
         #expect(await transport.requests.isEmpty)
     }
 
-    @Test func aFetchThatFailsTwiceStopsTheSessionWithZeroMovement() async throws {
+    @Test func aFetchThatFailsTwiceStopsPhoneTownWithoutAnyLocationWrites() async throws {
+        let service = MovementLocationFake()
         let transport = StreetTransportFake()
         let source = RoutePlanningConsent.streetTestConsent().source { request in
             let (fixture, _) = try await transport.load(request)
@@ -287,11 +375,11 @@ struct AmbientPlayerTests {
             return (fixture, failure)
         }
         let now = TestNow()
-        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
-        let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6,
-                                 streetSource: source, realNow: now.now) { clock.yield($0) }
+        let (ticks, clock) = manualPhoneClock()
+        let player = RoutePlayer(locationService: service, seed: 6, streetSource: source,
+                                 realNow: now.now, phoneClock: clock) { _ in }
         let plan = AmbientPlan.wander(WanderArea(center: wanderCenter, radiusMeters: 150))
-        await player.startAmbient(plan, settings: .init(gpsWobble: false), target: .preview(timeScale: 200))
+        await player.startAmbient(plan, settings: .init(), target: .phone(udid: "phone"))
         var driver = ticks.makeAsyncIterator()
         let tick = try #require(await driver.next())
         var samples = player.samples.makeAsyncIterator()
@@ -300,7 +388,8 @@ struct AmbientPlayerTests {
         try await drive(tick, ticks: 6)
         #expect(await transport.requests.count == 1)
         #expect((await samples.next()?.distanceCoveredMeters ?? 0) < 1)
-        now.advance(.seconds(20))
+        #expect(await service.calls.isEmpty)
+        now.advance(.seconds(61))
         try await waitUntil {
             _ = await tick()
             return await transport.requests.count == 2
@@ -310,10 +399,12 @@ struct AmbientPlayerTests {
             if case .failed = await player.state { return true }
             return false
         }
-        guard case let .failed(error) = await player.state else { return }
-        #expect(error.message == "Couldn't load the streets here — try again in a minute.")
+        #expect(await player.state == .failed(RoutePlayer.streetsUnavailable))
         #expect(await transport.requests.count == 2)
         #expect(await transport.maxActive == 1)
+        await player.stop()
+        #expect(await service.calls.isEmpty)
+        #expect(await service.clearCount == 0)
     }
 
     @Test func parkNeverRequestsStreetsEvenWithConsent() async throws {

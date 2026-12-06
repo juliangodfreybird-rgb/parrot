@@ -72,8 +72,6 @@ public actor RoutePlayer: RoutePlaying {
     /// Town needs real streets: one retry after the gap, then the session fails.
     private var streetAttempts = 0
     private var streetToken: UUID?
-    private var plannerWorkToken: UUID?
-    private var plannerWorkStarted: Duration?
     static let streetsUnavailable = ParrotError(
         code: "wander_streets_unavailable",
         message: "Couldn't load the streets here — try again in a minute.")
@@ -89,7 +87,8 @@ public actor RoutePlayer: RoutePlaying {
     private let activityContinuation: AsyncStream<AmbientActivity?>.Continuation
     private var ambient: (any AmbientSource)?
     private var planDeadlineTask: Task<Void, Never>?
-    private var plannerWork: Task<Void, Never>?
+    private var plannerWork: (token: UUID, task: Task<Void, Never>)?
+    var isStreetLookupInFlight: Bool { plannerWork != nil }
     private var lastActivity: AmbientActivity?
     private var ambientStart: Date?
     private let sampleContinuation: AsyncStream<MovementSample>.Continuation
@@ -170,7 +169,7 @@ public actor RoutePlayer: RoutePlaying {
         delivery.revokeOutstanding()
         driver?.cancel()
         planDeadlineTask?.cancel()
-        plannerWork?.cancel()
+        plannerWork?.task.cancel()
         activityContinuation.finish()
         sampleContinuation.finish()
         stateContinuation.finish()
@@ -277,7 +276,6 @@ public actor RoutePlayer: RoutePlaying {
             requestedStreets = false
             streetAttempts = 0
             streetToken = nil
-            plannerWorkStarted = nil
             if let lookup = newStreetLookup, lookup.isAllowed() { (newAmbient as? WanderSource)?.holdForStreets() }
         }
         holdTicks = 0
@@ -288,6 +286,7 @@ public actor RoutePlayer: RoutePlaying {
             afterAmbientAdvance(id: id)
         }
 
+        guard generation == id else { return }
         switch target {
         case .preview:
             driver = Task { [weak self, previewClock] in
@@ -502,7 +501,10 @@ public actor RoutePlayer: RoutePlaying {
             if case .sending = delivery { writeInFlight = true } else { writeInFlight = false }
             sample = simulator?.advancePhoneTick(writeInFlight: writeInFlight, lastFix: lastWrittenReport?.coordinate)
         } else {
-            sample = advanceSimulation(by: seconds)
+            // A pause can discard a queued fix. Keep the snap until the first write is acknowledged.
+            let waitingForTownStartFix = phoneFixes != nil && lastWrittenReport == nil
+                && (ambient as? WanderSource)?.hasAdoptedStreets == true
+            sample = advanceSimulation(by: waitingForTownStartFix ? 0 : seconds)
         }
         guard let sample else { return false }
         sampleContinuation.yield(sample)
@@ -510,7 +512,8 @@ public actor RoutePlayer: RoutePlaying {
         if sample.finished && !holding {
             updateState(.finished(target))
         }
-        guard let phoneFixes else { return true }
+        // A loading Town sample is only a map marker. It must never enter phone delivery.
+        guard let phoneFixes, (ambient as? WanderSource)?.isAwaitingStreets != true else { return true }
 
         let recovered = heldLastTick && !sample.lagging
         heldLastTick = sample.lagging
@@ -654,7 +657,11 @@ public actor RoutePlayer: RoutePlaying {
                 cancelRoadPlanning()
                 if self.ambient == nil { return nil }
             }
-            return ambient.advance(by: seconds)
+            let sample = ambient.advance(by: seconds)
+            if streetLookup != nil, (ambient as? WanderSource)?.hasAdoptedStreets == true {
+                streetLookup = nil
+            }
+            return sample
         }
         return simulator?.advance(by: seconds)
     }
@@ -671,7 +678,7 @@ public actor RoutePlayer: RoutePlaying {
         planDeadlineTask?.cancel()
         planDeadlineTask = nil
         // The worker keeps its slot until it actually returns.
-        plannerWork?.cancel()
+        plannerWork?.task.cancel()
         // Town never walks without real streets; once walking, nothing changes.
         if generation != nil, let wander = ambient as? WanderSource, wander.isAwaitingStreets {
             failPlayback(Self.streetsNeedRoads)
@@ -703,21 +710,17 @@ public actor RoutePlayer: RoutePlaying {
         })
     }
 
-    /// Publishes the status line and dispatches at most one town request per session.
+    /// Publishes the status line and dispatches the town request or its single retry.
     private func afterAmbientAdvance(id: UUID) {
         guard let ambient else { return }
         publishActivity(ambient.activity)
         guard !requestedStreets, let lookup = streetLookup,
               let request = (ambient as? WanderSource)?.request, lookup.isAllowed() else { return }
-        let now = realNow()
-        if plannerWork != nil {
-            // A hung earlier request must not keep "Loading streets…" forever.
-            guard let started = plannerWorkStarted, now - started >= plannerTimeout + Self.minimumPlannerGap
-            else { return }
-            plannerWork?.cancel()
-            plannerWork = nil
-            plannerWorkToken = nil
+        if isStreetLookupInFlight {
+            waitForPlannerSlot(id: id)
+            return
         }
+        let now = realNow()
         if let last = lastPlannerRequest, now - last < Self.minimumPlannerGap {
             // Rate-limited: keep holding at the start ("Loading streets…") and retry on a
             // later tick once the gap has passed.
@@ -727,10 +730,8 @@ public actor RoutePlayer: RoutePlaying {
         requestedStreets = true
         streetAttempts += 1
         lastPlannerRequest = now
-        plannerWorkStarted = now
         let token = UUID()
         streetToken = token
-        plannerWorkToken = token
         let deadline = ContinuousClock.now + plannerTimeout
         planDeadlineTask = Task { [weak self] in
             do {
@@ -741,29 +742,55 @@ public actor RoutePlayer: RoutePlaying {
             await self?.streetLookupTimedOut(id: id, token: token)
         }
         // An uncooperative fetch must never block movement or let another request overlap.
-        plannerWork = Task.detached { [weak self] in
+        let task = Task.detached { [weak self] in
             let result = await lookup.fetch(request)
             await self?.streetLookupReturned(Task.isCancelled ? nil : result, id: id, token: token)
         }
+        plannerWork = (token, task)
+    }
+
+    private func waitForPlannerSlot(id: UUID) {
+        guard planDeadlineTask == nil else { return }
+        let deadline = ContinuousClock.now + plannerTimeout
+        planDeadlineTask = Task { [weak self] in
+            do {
+                try await ContinuousClock().sleep(until: deadline)
+            } catch {
+                return
+            }
+            await self?.plannerSlotTimedOut(id: id)
+        }
+    }
+
+    private func plannerSlotTimedOut(id: UUID) {
+        guard !Task.isCancelled, generation == id, streetToken == nil, isStreetLookupInFlight else { return }
+        guard streetLookup?.isAllowed() == true else {
+            cancelRoadPlanning()
+            return
+        }
+        failPlayback(Self.streetsUnavailable)
     }
 
     private func streetLookupTimedOut(id: UUID, token: UUID) {
         guard generation == id, streetToken == token else { return }
         streetToken = nil
         planDeadlineTask = nil
-        plannerWork?.cancel()
+        plannerWork?.task.cancel()
+        guard streetLookup?.isAllowed() == true else {
+            cancelRoadPlanning()
+            return
+        }
         streetFetchFailed()
+        if generation == id, isStreetLookupInFlight { waitForPlannerSlot(id: id) }
     }
 
     private func streetLookupReturned(_ graph: StreetGraph?, id: UUID, token: UUID) {
-        if plannerWorkToken == token {
-            plannerWork = nil
-            plannerWorkToken = nil
-        }
-        guard generation == id, streetToken == token else { return }
-        streetToken = nil
+        guard plannerWork?.token == token else { return }
+        plannerWork = nil
         planDeadlineTask?.cancel()
         planDeadlineTask = nil
+        guard generation == id, streetToken == token else { return }
+        streetToken = nil
         guard streetLookup?.isAllowed() == true else {
             cancelRoadPlanning()
             return
@@ -785,7 +812,7 @@ public actor RoutePlayer: RoutePlaying {
         switch plan {
         case let .wander(area):
             // An old request may still be awaiting this estimator.
-            guard plannerWork == nil else { return nil }
+            guard !isStreetLookupInFlight else { return nil }
             spot = area.center
             mode = area.mode == .drive ? .walk : area.mode
         case let .house(area):
