@@ -1,3 +1,4 @@
+#if os(macOS)
 import CryptoKit
 import Darwin
 import Foundation
@@ -156,3 +157,4 @@ enum TunnelHealth {
         return false
     }
 }
+#endif

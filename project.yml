@@ -41,7 +41,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.parrot.Parrot
-        PRODUCT_NAME: Parrot
+        PRODUCT_NAME: ParrotPhone
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Parrot
         MARKETING_VERSION: "1.0"
@@ -59,3 +59,50 @@ targets:
           STRIP_STYLE: all
           DEPLOYMENT_POSTPROCESSING: YES
           SWIFT_COMPILATION_MODE: wholemodule
+
+  ParrotPhone:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: App/ParrotPhone
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.parrot.ParrotPhone
+        PRODUCT_NAME: ParrotPhone
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_ALLOWED: NO
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Parrot
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: Parrot reads your real location once, right before it starts faking, so it can take you back there later.
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+
+  ParrotPhoneTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: App/ParrotPhoneTests
+    dependencies:
+      - target: ParrotPhone
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.parrot.ParrotPhoneTests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+
+schemes:
+  ParrotPhone:
+    build:
+      targets:
+        ParrotPhone: all
+    test:
+      targets: [ParrotPhoneTests]

@@ -1,28 +1,7 @@
+#if os(macOS)
 import Darwin
 import Foundation
 
-public enum EngineClientError: LocalizedError, Sendable {
-    case couldNotStart(String)
-    case stopped
-    case timeout(EngineCommand)
-    case invalidResponse
-    case busy
-
-    public var errorDescription: String? {
-        switch self {
-        case .couldNotStart(let path):
-            "Could not start the Parrot helper. Check that the Python environment and parrot_engine.py are in \(path)."
-        case .stopped:
-            "The Parrot helper stopped. Try again."
-        case .timeout:
-            "The Parrot helper took too long to respond. Try again."
-        case .invalidResponse:
-            "The Parrot helper sent an invalid response. Try again."
-        case .busy:
-            "The Parrot helper is busy. Try again in a moment."
-        }
-    }
-}
 
 /// Owns the helper and pairs responses with requests from the same process.
 public actor EngineClient {
@@ -590,3 +569,4 @@ public actor EngineClient {
         }
     }
 }
+#endif

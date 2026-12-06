@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Foundation
 import os
@@ -116,3 +117,4 @@ final class EngineChild: Sendable {
         if result != 0 { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
     }
 }
+#endif

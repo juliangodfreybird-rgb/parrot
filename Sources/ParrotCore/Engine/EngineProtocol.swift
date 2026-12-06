@@ -187,3 +187,26 @@ private extension KeyedDecodingContainer {
         return try decodeNil(forKey: key)
     }
 }
+
+public enum EngineClientError: LocalizedError, Sendable {
+    case couldNotStart(String)
+    case stopped
+    case timeout(EngineCommand)
+    case invalidResponse
+    case busy
+
+    public var errorDescription: String? {
+        switch self {
+        case .couldNotStart(let path):
+            "Could not start the Parrot helper. Check that the Python environment and parrot_engine.py are in \(path)."
+        case .stopped:
+            "The Parrot helper stopped. Try again."
+        case .timeout:
+            "The Parrot helper took too long to respond. Try again."
+        case .invalidResponse:
+            "The Parrot helper sent an invalid response. Try again."
+        case .busy:
+            "The Parrot helper is busy. Try again in a moment."
+        }
+    }
+}

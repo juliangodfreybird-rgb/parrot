@@ -31,6 +31,7 @@ protocol RevocableRouteWriting: LocationService {
     ) async throws(ParrotError) -> LocationSessionID?
 }
 
+#if os(macOS)
 public final class EngineLocationService: RouteWriteReconciling, RevocableRouteBinding, RevocableRouteWriting {
     private let client: EngineClient
 
@@ -219,3 +220,4 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
         }
     }
 }
+#endif

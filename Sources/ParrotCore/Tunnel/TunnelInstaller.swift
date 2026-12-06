@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Foundation
 
@@ -95,3 +96,4 @@ enum TunnelInstaller {
         if let result { throw result }
     }
 }
+#endif

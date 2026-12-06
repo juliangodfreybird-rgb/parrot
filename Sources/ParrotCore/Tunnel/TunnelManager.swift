@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 public actor TunnelManager: TunnelProvider {
@@ -73,3 +74,4 @@ public actor TunnelManager: TunnelProvider {
         updates.yield(value)
     }
 }
+#endif
