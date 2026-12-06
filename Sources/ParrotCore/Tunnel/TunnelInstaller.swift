@@ -1,11 +1,9 @@
-import CryptoKit
 import Darwin
 import Foundation
 
 enum TunnelInstaller {
     enum Action: String, Sendable { case install, uninstall }
 
-    private static let files = ["install-connection.sh", "tunnel_daemon.py", "requirements.lock"]
     private static let authorization = """
         on run argv
             try
@@ -16,13 +14,14 @@ enum TunnelInstaller {
             end try
         end run
         """
-    private static let stageInstaller = """
+    static let stageInstaller = """
         set -eu
         umask 077
-        action=$1
-        uid=$2
-        shift 2
-        stage=$(/usr/bin/mktemp -d /private/var/tmp/parrot-install.XXXXXX) || exit 20
+        stagingRoot=$1
+        action=$2
+        uid=$3
+        shift 3
+        stage=$(/usr/bin/mktemp -d "$stagingRoot/parrot-install.XXXXXX") || exit 20
         trap '/bin/rm -rf "$stage"' EXIT
         while [ "$#" -gt 0 ]; do
             /usr/bin/install -m 0600 "$1" "$stage/$2" || exit 20
@@ -38,14 +37,13 @@ enum TunnelInstaller {
         "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    static func command(action: Action, uid: uid_t, resources: URL) throws -> String {
+    static func command(action: Action, uid: uid_t, resources: URL) -> String {
         var arguments = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C",
-                         "/bin/sh", "-c", stageInstaller, "parrot-install", action.rawValue, String(uid)]
-        for name in action == .uninstall ? [files[0]] : files {
-            let file = resources.appendingPathComponent(name)
-            let data = try Data(contentsOf: file)
-            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            arguments += [file.path, name, digest]
+                         "/bin/sh", "-c", stageInstaller, "parrot-install", "/private/var/tmp",
+                         action.rawValue, String(uid)]
+        for (name, digest) in TunnelPayloadHashes.files {
+            if action == .uninstall, name != "install-connection.sh" { continue }
+            arguments += [resources.appendingPathComponent(name).path, name, digest]
         }
         return arguments.map(shellQuote).joined(separator: " ")
     }
@@ -71,13 +69,10 @@ enum TunnelInstaller {
     }
 
     static func run(_ action: Action) async throws(ParrotError) {
-        let command: String
-        do {
-            guard let resources = Bundle.main.resourceURL else { throw CocoaError(.fileNoSuchFile) }
-            command = try self.command(action: action, uid: getuid(), resources: resources)
-        } catch {
+        guard let resources = Bundle.main.resourceURL else {
             throw self.error(exitStatus: 0, output: "20")!
         }
+        let command = self.command(action: action, uid: getuid(), resources: resources)
         let result = await withCheckedContinuation { (continuation: CheckedContinuation<ParrotError?, Never>) in
             let process = Process()
             let output = Pipe()

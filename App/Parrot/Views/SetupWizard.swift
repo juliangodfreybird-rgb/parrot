@@ -85,7 +85,7 @@ struct SetupWizard: View {
     @ViewBuilder
     private var connectionInstructions: some View {
         if model.connectionNeedsReconnect {
-            Text("Parrot couldn’t reach your iPhone through the developer tunnel. Keep your iPhone unlocked and connected with a cable.")
+            Text("Parrot couldn’t reach your iPhone. Keep it unlocked and connected with a cable.")
             Button("Reconnect") {
                 Task { await model.reconnectPhone() }
             }
@@ -199,7 +199,7 @@ struct ConnectionServiceControls: View {
         case .notInstalled:
             installControls
         case .development:
-            Text("Parrot is using the tunnel you started for development.")
+            Text("Developer mode is using the manually started tunneld because you launched Parrot with PARROT_DEV_TUNNELD=1.")
             if inSettings { installControls }
         case .running, .installedNotResponding:
             if model.tunnelStatus == .running {
@@ -231,6 +231,11 @@ struct ConnectionServiceControls: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Parrot downloads Python and the tools it needs to connect to a trusted iPhone over USB. macOS asks for an administrator password once to install a background service that starts automatically.")
                 .fixedSize(horizontal: false, vertical: true)
+            if !inSettings {
+                Text("For development, launch Parrot with PARROT_DEV_TUNNELD=1 to use a manually started tunneld before the connection service is installed.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Button("Set up iPhone connection") { Task { await model.changeConnection(.install) } }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.canChangeConnection)

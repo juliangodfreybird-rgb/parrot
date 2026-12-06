@@ -17,12 +17,28 @@ iPhone. It also includes a developer command-line tool. The app requires macOS
    **Settings → Privacy & Security** and prepare the developer tools. Preparing
    the tools can take a few minutes and may need internet access.
 
-The connection service stays available when Parrot closes and after a Mac
-restart. To fix a service that stops responding, open **Settings → iPhone
-connection → Repair** and approve the administrator prompt. To remove it,
+The connection service starts automatically after a Mac restart. It opens iPhone
+tunnels while Parrot is running and closes them within about a minute of the last
+lease renewal. If you installed an earlier version of the service or it stops
+responding, open **Settings → iPhone connection → Repair** and approve the
+administrator prompt. To remove it,
 restore your real location first, then choose **Uninstall connection service**
 in the same pane and approve the administrator prompt. The app remains available
 for future setup. See the [service and security details](App/TunnelHelper/README.md).
+
+## Security
+
+Parrot is a user-owned app with an ad-hoc signature. Malware running as your Mac
+account could modify the app and then gain root access if you approve its
+administrator prompt. This is the same risk as with an unsigned installer. Keep
+Parrot in `/Applications` and approve the prompt only right after you click
+**Set up iPhone connection**, **Repair**, or **Uninstall connection service**
+yourself. Parrot builds the installer file hashes into its executable and checks
+the staged copies before running them with administrator privileges.
+
+The connection service runs third-party Python and packages as root. Parrot pins
+their versions and checks their downloads against SHA-256 hashes. The pins fix
+which code is installed and do not protect against bugs in that code.
 
 ## Build and run from source
 
@@ -46,9 +62,11 @@ engine/.venv/bin/python -m pip install pymobiledevice3==11.69.1
 swift build
 ```
 
-While the Parrot service is absent, the app and CLI can discover a manually
-started stock tunneld at `127.0.0.1:49151` for development. Stop a manually
-started tunnel before testing the installed service with a phone. Set
+While the Parrot service is absent, the app and CLI can use a manually started
+stock tunneld at `127.0.0.1:49151` when launched with `PARROT_DEV_TUNNELD=1`.
+For the app, set the variable when launching `Parrot.app/Contents/MacOS/Parrot`
+from Terminal. For the CLI, prefix the command with `PARROT_DEV_TUNNELD=1`.
+Stop a manually started tunnel before testing the installed service with a phone. Set
 `PARROT_ENGINE_DIR` to use a different developer engine directory containing
 `parrot_engine.py` and `.venv/bin/python`.
 
@@ -86,5 +104,5 @@ swift run parrot-poc set 37.7749 -122.4194
    return to **Connection service is running**.
 4. In Settings, choose **Uninstall connection service** and approve once.
    Settings should return to **Set up iPhone connection**. Confirm the service
-   plist, application-support folder, and log directory described in the
-   [service README](App/TunnelHelper/README.md) are gone.
+   plist, runtime, socket and state directories, and logs are gone. The
+   application-support folder retains the root-only installer lock.

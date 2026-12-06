@@ -26,9 +26,13 @@ else
     case "$stage" in /private/var/tmp/parrot-install.*) ;; *) fail 21 "The installer must run from its protected staging folder." ;; esac
 fi
 
-check_node() {
+check_owner_and_mode() {
     [ ! -L "$1" ] && [ "$(/usr/bin/stat -f '%u' "$1")" = "$owner" ] &&
-        [ "$((0$(/usr/bin/stat -f '%Lp' "$1") & 022))" -eq 0 ] &&
+        [ "$((0$(/usr/bin/stat -f '%Lp' "$1") & 022))" -eq 0 ]
+}
+
+check_node() {
+    check_owner_and_mode "$1" &&
         [ "$(/bin/ls -lde "$1" | /usr/bin/wc -l | /usr/bin/tr -d ' ')" = 1 ]
 }
 
@@ -65,22 +69,9 @@ plist="$daemon_dir/app.parrot.tunneld.plist"
 logs="$root/Library/Logs/Parrot"
 job=system/app.parrot.tunneld
 run="$support/run"
+socket_dir="$run/$uid"
 state="$support/state"
 current="$support/runtime"
-make_dir "$support" 755
-
-# An open descriptor on this directory serializes installs and removal without a leftover lock file.
-exec 9<"$support"
-if ! /usr/bin/lockf -t 0 9; then fail 27 "Another Parrot service change is in progress."; fi
-[ "$(/usr/bin/stat -f '%i' "$support")" = "$(/usr/bin/stat -L -f '%i' /dev/fd/9)" ] ||
-    fail 27 "The service folder changed. Try again."
-if [ -z "$root" ]; then /usr/sbin/chown root:wheel "$support"; fi
-/bin/chmod 755 "$support"
-
-if [ -e "$plist" ] || [ -L "$plist" ]; then
-    [ -f "$plist" ] && check_node "$plist" || fail 21 "Unsafe Parrot launch configuration."
-fi
-if [ -e "$logs" ] || [ -L "$logs" ]; then check_dir "$logs"; fi
 
 stop_job() {
     if [ -z "$root" ] && /bin/launchctl print "$job" >/dev/null 2>&1; then
@@ -95,8 +86,32 @@ start_job() {
 }
 
 if [ "$action" = uninstall ]; then
+    # Stop even if the installer lock is busy or damaged.
     stop_job || fail 26 "macOS could not stop the connection service."
-    /bin/rm -f "$plist" && /bin/rm -rf "$logs" "$support" ||
+fi
+
+make_dir "$support" 755
+if [ -z "$root" ]; then /usr/sbin/chown root:wheel "$support"; fi
+/bin/chmod 755 "$support"
+lock="$support/.install.lock"
+# Keep this root-only inode across Uninstall so every action locks the same file.
+(set -C; : > "$lock") 2>/dev/null || :
+[ -f "$lock" ] && check_node "$lock" && [ "$(/usr/bin/stat -f '%Lp:%l' "$lock")" = 600:1 ] ||
+    fail 27 "Unsafe Parrot installer lock."
+if [ -z "$root" ]; then /usr/sbin/chown root:wheel "$lock"; fi
+exec 9<"$lock"
+if ! /usr/bin/lockf -t 2 9; then fail 27 "Another Parrot service change is in progress."; fi
+
+if [ -e "$plist" ] || [ -L "$plist" ]; then
+    [ -f "$plist" ] && check_node "$plist" || fail 21 "Unsafe Parrot launch configuration."
+fi
+if [ -e "$logs" ] || [ -L "$logs" ]; then check_dir "$logs"; fi
+
+if [ "$action" = uninstall ]; then
+    # An install ahead of us in the lock may have restarted the job.
+    stop_job || fail 26 "macOS could not stop the connection service."
+    /bin/rm -f "$plist" && /bin/rm -rf "$logs" &&
+        /usr/bin/find -P "$support" -mindepth 1 -maxdepth 1 ! -name .install.lock -exec /bin/rm -rf {} + ||
         fail 26 "macOS could not remove all connection service files."
     exit 0
 fi
@@ -114,10 +129,16 @@ elif [ -e "$current" ]; then
     fail 21 "Unexpected item at the Parrot runtime path."
 fi
 make_dir "$run" 755
+if [ ! -e "$socket_dir" ] && [ ! -L "$socket_dir" ]; then /bin/mkdir -m 700 "$socket_dir"; fi
+[ -d "$socket_dir" ] && check_owner_and_mode "$socket_dir" || fail 21 "Unsafe socket folder."
+account=$(/usr/bin/id -un "$uid") || fail 21 "The installing user no longer exists."
 make_dir "$state" 700
 make_dir "$logs" 750
-if [ -z "$root" ]; then /usr/sbin/chown root:wheel "$run" "$state" "$logs"; fi
+if [ -z "$root" ]; then /usr/sbin/chown root:wheel "$run" "$socket_dir" "$state" "$logs"; fi
 /bin/chmod 755 "$run"
+/bin/chmod 700 "$socket_dir"
+printf 'user:%s allow search\n' "$account" | /bin/chmod -E "$socket_dir" ||
+    fail 21 "Could not grant the installing user access to the connection service."
 /bin/chmod 700 "$state"
 /bin/chmod 750 "$logs"
 
@@ -255,7 +276,7 @@ cat > "$new_plist" <<PLIST
         <string>$(xml_path "$python")</string>
         <string>-I</string><string>-B</string>
         <string>$(xml_path "$runtime/tunnel_daemon.py")</string>
-        <string>$(xml_path "$run/tunnels.sock")</string>
+        <string>$(xml_path "$socket_dir/tunnels.sock")</string>
         <string>$(xml_path "$logs/tunneld.log")</string>
         <string>$uid</string>
     </array>
@@ -295,3 +316,4 @@ finished=1
 for previous in "$support"/runtime.??????; do
     [ "$previous" = "$runtime" ] || /bin/rm -rf "$previous"
 done
+/usr/bin/find -P "$run" -mindepth 1 -maxdepth 1 ! -name "$uid" -exec /bin/rm -rf {} +

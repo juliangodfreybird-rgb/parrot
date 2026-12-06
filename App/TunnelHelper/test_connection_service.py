@@ -27,6 +27,8 @@ class FakeInstallerTests(unittest.TestCase):
         self.root = Path(temporary.name) / "fake & root"
         self.root.mkdir()
         self.support = self.root / "Library/Application Support/Parrot"
+        self.lock = self.support / ".install.lock"
+        self.socket_dir = self.support / "run" / str(os.getuid())
         self.plist = self.root / "Library/LaunchDaemons/app.parrot.tunneld.plist"
         self.logs = self.root / "Library/Logs/Parrot"
 
@@ -38,13 +40,14 @@ class FakeInstallerTests(unittest.TestCase):
 
     def test_install_repair_and_uninstall(self):
         self.installer("install")
+        inode = self.lock.stat().st_ino
         first = (self.support / "runtime").resolve()
         self.assertTrue(first.is_dir())
         manifest = plistlib.loads(self.plist.read_bytes())
         self.assertEqual(manifest["Label"], "app.parrot.tunneld")
         self.assertEqual(manifest["ProgramArguments"], [
             str(first / "venv/bin/python3.14"), "-I", "-B", str(first / "tunnel_daemon.py"),
-            str(self.support / "run/tunnels.sock"), str(self.logs / "tunneld.log"), str(os.getuid()),
+            str(self.socket_dir / "tunnels.sock"), str(self.logs / "tunneld.log"), str(os.getuid()),
         ])
         self.assertEqual(manifest["EnvironmentVariables"]["HOME"], str(self.support / "state"))
         self.assertEqual(manifest["UserName"], "root")
@@ -55,24 +58,51 @@ class FakeInstallerTests(unittest.TestCase):
         self.assertEqual((first / "requirements.lock").read_bytes(), (HERE / "requirements.lock").read_bytes())
         for path, mode in [
             (self.support, 0o755), (self.support / "run", 0o755),
+            (self.socket_dir, 0o700), (self.lock, 0o600),
             (self.support / "state", 0o700), (self.logs, 0o750), (self.plist, 0o644),
             (first, 0o755), (first / "python/bin/python3.14", 0o755),
             (first / "venv/bin/python3.14", 0o755), (first / "tunnel_daemon.py", 0o644),
         ]:
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, path)
+        self.assertEqual(self.socket_dir.stat().st_uid, os.getuid())
+        access = subprocess.check_output(["/bin/ls", "-lde", self.socket_dir], text=True).splitlines()
+        self.assertEqual(access[1:], [f" 0: user:{self.socket_dir.owner()} allow search"])
         log = self.logs / "tunneld.log"
         log.write_text("a log")
-        (self.support / "run/tunnels.sock").touch()
+        legacy_socket = self.support / "run/tunnels.sock"
+        legacy_socket.touch()
         self.installer("install")
+        self.assertFalse(legacy_socket.exists())
         self.assertFalse(first.exists())
         self.assertEqual(len(list(self.support.glob("runtime.*"))), 1)
         self.assertEqual(log.read_text(), "a log")
         self.installer("uninstall")
         self.installer("uninstall")
         self.assertFalse(self.plist.exists())
-        self.assertFalse(self.support.exists())
+        self.assertEqual(list(self.support.iterdir()), [self.lock])
+        self.assertEqual(self.lock.stat().st_ino, inode)
         self.assertFalse(self.logs.exists())
         self.assertEqual(list(self.plist.parent.iterdir()), [])
+        self.installer("install")
+        self.assertEqual(self.lock.stat().st_ino, inode)
+
+    def test_install_and_uninstall_share_the_persistent_lock(self):
+        self.installer("install")
+        with subprocess.Popen(
+            ["/usr/bin/lockf", "-k", self.lock, "/bin/sh", "-c", "echo ready; exec /bin/sleep 15"],
+            stdout=subprocess.PIPE, text=True,
+        ) as lock_holder:
+            try:
+                self.assertEqual(lock_holder.stdout.readline(), "ready\n")
+                for action in ("install", "uninstall"):
+                    result = self.installer(action, check=False)
+                    self.assertEqual(result.returncode, 27, result.stderr)
+                    self.assertTrue(self.plist.exists())
+            finally:
+                lock_holder.terminate()
+                lock_holder.wait(timeout=2)
+        self.installer("uninstall")
+        self.assertFalse(self.plist.exists())
 
     def test_installer_rejects_writable_or_symlinked_parent(self):
         library = self.root / "Library"
@@ -112,34 +142,79 @@ class FakeInstallerTests(unittest.TestCase):
         )
 
 
-class SocketListingTests(unittest.TestCase):
-    def test_only_configured_uid_gets_list_even_if_peer_sends_a_command(self):
-        state = {"phone": {"tunnel-address": "fd00::7", "tunnel-port": 50001}}
-        allowed = Mock()
-        allowed.recv.side_effect = AssertionError("the daemon must not read commands")
-        daemon.reply_to_peer(allowed, 501, state, identify=lambda _: 501)
-        self.assertEqual(json.loads(allowed.sendall.call_args.args[0]), state)
-        allowed.close.assert_called_once()
-        allowed.recv.assert_not_called()
-        for uid in (0, 502):
-            denied = Mock()
-            daemon.reply_to_peer(denied, 501, state, identify=lambda _: uid)
-            denied.sendall.assert_not_called()
-            denied.close.assert_called_once()
-
-    def test_kernel_peer_credentials_and_empty_snapshot(self):
+class SocketListingTests(unittest.IsolatedAsyncioTestCase):
+    async def exchange(self, state, request, uid=os.geteuid()):
         server, client = socket.socketpair()
         with client:
             self.assertEqual(daemon.peer_uid(server), os.geteuid())
-            daemon.reply_to_peer(server, os.geteuid(), {})
-            self.assertEqual(client.recv(1024), b"{}\n")
-            self.assertEqual(client.recv(1024), b"")
+            client.setblocking(False)
+            loop = asyncio.get_running_loop()
+            if request:
+                await loop.sock_sendall(client, request)
+            await asyncio.wait_for(daemon.reply_to_peer(server, uid, state), timeout=1)
+            try:
+                return await asyncio.wait_for(loop.sock_recv(client, 1024), timeout=1)
+            except ConnectionResetError:
+                return b""
 
-    def test_credential_failure_is_closed_without_a_reply(self):
-        peer = Mock()
-        daemon.reply_to_peer(peer, 501, {}, identify=Mock(side_effect=OSError))
-        peer.sendall.assert_not_called()
-        peer.close.assert_called_once()
+    async def test_snapshot_uses_cache_and_does_not_renew_lease(self):
+        state = daemon.TunnelState()
+        self.assertEqual(await self.exchange(state, b"S"), b"{}\n")
+        state.publish("phone", {"tunnel-address": "fd00::7", "tunnel-port": 50001})
+        with patch.object(daemon.json, "dumps", side_effect=AssertionError("the snapshot must be cached")):
+            body = await self.exchange(state, b"S")
+        self.assertEqual(json.loads(body), state.endpoints)
+        self.assertFalse(state.renewed.is_set())
+
+    async def test_only_authorized_lease_request_renews(self):
+        state = daemon.TunnelState()
+        self.assertEqual(await self.exchange(state, b"L", uid=0), b"")
+        with patch.object(daemon, "peer_uid", side_effect=OSError):
+            server, client = socket.socketpair()
+            with client:
+                await daemon.reply_to_peer(server, os.geteuid(), state)
+                self.assertEqual(client.recv(1024), b"")
+        self.assertEqual(await self.exchange(state, b"?"), b"")
+        self.assertFalse(state.renewed.is_set())
+        self.assertEqual(await self.exchange(state, b"L"), b"{}\n")
+        self.assertTrue(state.renewed.is_set())
+
+    async def test_idle_peer_is_disconnected_on_timeout(self):
+        state = daemon.TunnelState()
+        with patch.object(daemon, "CONNECTION_TIMEOUT", 0.02):
+            self.assertEqual(await self.exchange(state, b""), b"")
+        self.assertFalse(state.renewed.is_set())
+
+    async def test_accept_error_recovers_and_connection_slots_are_bounded(self):
+        state = daemon.TunnelState()
+        server, client = socket.socketpair()
+        loop = asyncio.get_running_loop()
+        accepted, resumed = asyncio.Event(), asyncio.Event()
+        attempts = 0
+
+        async def accept(_):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("transient accept failure")
+            if attempts == 2:
+                accepted.set()
+                return server, None
+            resumed.set()
+            await asyncio.Future()
+
+        with client, patch.object(loop, "sock_accept", accept), patch.object(daemon, "MAX_CONNECTIONS", 1):
+            task = asyncio.create_task(daemon.accept_connections(None, os.geteuid(), state))
+            try:
+                await asyncio.wait_for(accepted.wait(), timeout=1)
+                self.assertEqual(attempts, 2)
+                client.setblocking(False)
+                await loop.sock_sendall(client, b"S")
+                self.assertEqual(await asyncio.wait_for(loop.sock_recv(client, 1024), timeout=1), b"{}\n")
+                await asyncio.wait_for(resumed.wait(), timeout=1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
@@ -156,7 +231,7 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
         proxy.create.assert_not_awaited()
 
     async def test_closed_tunnel_is_removed_from_snapshot(self):
-        endpoints = {}
+        state = daemon.TunnelState()
         waiting = asyncio.Event()
         closed = asyncio.Event()
 
@@ -167,9 +242,45 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
         tunnel = SimpleNamespace(address="fd00::7", port=50001, client=SimpleNamespace(wait_closed=wait_closed))
         with patch.object(daemon, "open_usb_tunnel", AsyncMock(return_value=tunnel)):
             device = SimpleNamespace(serial="PHONE", devid=7)
-            task = asyncio.create_task(daemon.maintain_tunnel(device, endpoints, asyncio.Lock(), None))
+            task = asyncio.create_task(daemon.maintain_tunnel(device, state, asyncio.Lock(), None))
             await asyncio.wait_for(waiting.wait(), timeout=1)
-            self.assertEqual(endpoints, {"phone": {"tunnel-address": "fd00::7", "tunnel-port": 50001}})
+            self.assertEqual(state.endpoints, {"phone": {"tunnel-address": "fd00::7", "tunnel-port": 50001}})
             closed.set()
             await asyncio.wait_for(task, timeout=1)
-            self.assertEqual(endpoints, {})
+            self.assertEqual(state.snapshot, b"{}\n")
+
+    async def test_lease_starts_usb_monitor_and_expiry_closes_tunnel(self):
+        state = daemon.TunnelState(lease_seconds=0.15)
+        loop = asyncio.get_running_loop()
+        opened, closed = asyncio.Event(), asyncio.Event()
+        scan = AsyncMock(return_value=[SimpleNamespace(serial="phone", devid=7)])
+
+        async def wait_closed():
+            opened.set()
+            await asyncio.Future()
+
+        async def open_tunnel(stack, *_):
+            stack.callback(closed.set)
+            return SimpleNamespace(address="fd00::7", port=50001, client=SimpleNamespace(wait_closed=wait_closed))
+
+        with patch.object(daemon, "open_usb_tunnel", open_tunnel):
+            task = asyncio.create_task(daemon.monitor_leases(state, (None, None, None, scan)))
+            try:
+                await asyncio.sleep(0)
+                scan.assert_not_awaited()
+                state.renew()
+                first_deadline = state.deadline
+                await asyncio.wait_for(opened.wait(), timeout=1)
+                self.assertIn("phone", state.endpoints)
+                state.lease_seconds = 60
+                state.renew()
+                await asyncio.sleep(max(0, first_deadline - loop.time()) + 0.03)
+                self.assertFalse(closed.is_set())
+                state.lease_seconds = 0.02
+                state.renew()
+                await asyncio.wait_for(closed.wait(), timeout=1)
+                self.assertEqual(state.snapshot, b"{}\n")
+                scan.assert_awaited_once_with("USB")
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

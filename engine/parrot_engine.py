@@ -58,6 +58,7 @@ TUNNELD = ("127.0.0.1", 49151)
 SERVICE_HOME = Path("/Library/Application Support/Parrot")
 SERVICE_PLIST = Path("/Library/LaunchDaemons/app.parrot.tunneld.plist")
 LISTING_LIMIT = 64 * 1024
+LEASE_RENEWAL_INTERVAL = 15
 MAX_PENDING = 32
 LOCATION_SETS = ("set_location", "set_route_location")
 WRITE_BARRIERS = ("clear_location", "fence_location_writes")
@@ -201,6 +202,14 @@ def tunnel_server_uid(peer):
     return uid.value
 
 
+def managed_service_installed():
+    return SERVICE_PLIST.exists() or (SERVICE_HOME / "runtime").exists()
+
+
+def service_socket():
+    return SERVICE_HOME / "run" / str(os.getuid()) / "tunnels.sock"
+
+
 async def managed_tunnels(path):
     try:
         async with asyncio.timeout(1):
@@ -208,18 +217,37 @@ async def managed_tunnels(path):
             try:
                 if tunnel_server_uid(writer.get_extra_info("socket")) != 0:
                     raise exc.TunneldConnectionError()
-                # Only accept a complete, bounded snapshot from a root peer.
+                writer.write(b"L")
+                await writer.drain()
                 data = await reader.readuntil(b"\n")
                 if len(data) > LISTING_LIMIT:
                     raise exc.TunneldConnectionError()
-                return json.loads(data)
+                listing = json.loads(data)
+                if not isinstance(listing, dict):
+                    raise exc.TunneldConnectionError()
+                return listing
             finally:
                 writer.close()
     except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
         raise exc.TunneldConnectionError() from error
 
 
+async def renew_tunnel_lease():
+    while True:
+        if managed_service_installed():
+            try:
+                await managed_tunnels(service_socket())
+            except exc.TunneldConnectionError:
+                pass
+            else:
+                await asyncio.sleep(LEASE_RENEWAL_INTERVAL)
+                continue
+        await asyncio.sleep(2)
+
+
 def stock_tunnels():
+    if os.environ.get("PARROT_DEV_TUNNELD") != "1":
+        raise exc.TunneldConnectionError()
     try:
         with requests.Session() as session:
             session.trust_env = False
@@ -237,17 +265,20 @@ def stock_tunnels():
         raise exc.TunneldConnectionError() from error
 
 
-async def find_tunnel(client):
-    managed = SERVICE_PLIST.exists() or (SERVICE_HOME / "runtime").exists()
-    if managed:
-        tunnels = await managed_tunnels(SERVICE_HOME / "run/tunnels.sock")
-    else:
-        tunnels = await asyncio.to_thread(stock_tunnels)
-    if not isinstance(tunnels, dict):
-        raise exc.TunneldConnectionError()
+def tunnel_entry(tunnels, udid):
+    return next((entries for key, entries in tunnels.items() if key.casefold() == udid), None)
+
+
+async def find_tunnel(client, *, wait=0):
     udid = client.identifier.casefold()
-    entries = next((entries for key, entries in tunnels.items() if key.casefold() == udid), None)
-    if managed:
+    if managed_service_installed():
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        while True:
+            entries = tunnel_entry(await managed_tunnels(service_socket()), udid)
+            if entries is not None or loop.time() >= deadline:
+                break
+            await asyncio.sleep(min(0.25, max(0, deadline - loop.time())))
         if entries is None:
             return None
         if not isinstance(entries, dict):
@@ -262,6 +293,12 @@ async def find_tunnel(client):
             raise exc.TunneldConnectionError()
         return await connect_tunnel(udid, host, port, name="Parrot USB")
 
+    if os.environ.get("PARROT_DEV_TUNNELD") != "1":
+        raise exc.TunneldConnectionError()
+    tunnels = await asyncio.to_thread(stock_tunnels)
+    if not isinstance(tunnels, dict):
+        raise exc.TunneldConnectionError()
+    entries = tunnel_entry(tunnels, udid)
     if entries is None:
         return None
     if not isinstance(entries, list):
@@ -316,7 +353,8 @@ async def ddi_mounted(provider):
 async def developer_provider(stack, client):
     if not uses_personalized_image(client):
         return client
-    rsd = await find_tunnel(client)
+    # A newly acquired lease may need to wait for the first USB tunnel.
+    rsd = await find_tunnel(client, wait=12)
     if rsd is None:
         raise exc.RSDRequiredError(client.identifier, client.product_version)
     stack.push_async_callback(rsd.close)
@@ -328,9 +366,9 @@ async def status(client):
     rsd = None
     mounted = None
     async with AsyncExitStack() as stack:
-        if needs_tunnel:
+        if needs_tunnel and client.paired:
             with suppress(exc.TunneldConnectionError):
-                rsd = await find_tunnel(client)
+                rsd = await find_tunnel(client, wait=3)
             if rsd is not None:
                 stack.push_async_callback(rsd.close)
         if client.paired:
@@ -1090,9 +1128,18 @@ async def serve(input_fd, output_fd):
         loop.remove_writer(output_fd)
 
 
+async def run(input_fd, output_fd):
+    async with asyncio.TaskGroup() as tasks:
+        lease = tasks.create_task(renew_tunnel_lease())
+        try:
+            await serve(input_fd, output_fd)
+        finally:
+            lease.cancel()
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     input_fd = sys.stdin.fileno()
     output_fd = sys.stdout.fileno()
     with redirect_stdout(sys.stderr):
-        asyncio.run(serve(input_fd, output_fd))
+        asyncio.run(run(input_fd, output_fd))

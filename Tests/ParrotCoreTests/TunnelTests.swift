@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Testing
@@ -63,6 +64,51 @@ func tunnelShellQuotingRoundTripsLiteralArguments() throws {
     process.waitUntilExit()
     #expect(process.terminationStatus == 0)
     #expect(String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) == value)
+}
+
+private func sha256(_ contents: Data) -> String {
+    SHA256.hash(data: contents).map { String(format: "%02x", $0) }.joined()
+}
+
+@Test
+func tunnelPayloadDigestsMatchTheBuildInputs() throws {
+    let resources = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appending(path: "App/TunnelHelper")
+    let files = TunnelPayloadHashes.files
+    #expect(Set(files.map(\.name)) == ["install-connection.sh", "tunnel_daemon.py", "requirements.lock"])
+    for (name, digest) in files {
+        let contents = try Data(contentsOf: resources.appending(path: name))
+        #expect(digest == sha256(contents))
+    }
+}
+
+@Test
+func tunnelStagingRejectsATamperedPayloadBeforeRunningTheInstaller() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let installer = directory.appending(path: "test-installer.sh")
+    let daemon = directory.appending(path: "test-daemon.py")
+    let installerBody = Data("exit 42\n".utf8)
+    let daemonBody = Data("# Fake daemon\n".utf8)
+    try installerBody.write(to: installer)
+    try daemonBody.write(to: daemon)
+
+    func stage() throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", TunnelInstaller.stageInstaller, "parrot-install", directory.path,
+                             "install", String(getuid()), installer.path, "install-connection.sh", sha256(installerBody),
+                             daemon.path, "tunnel_daemon.py", sha256(daemonBody)]
+        try process.run()
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+
+    #expect(try stage() == 42)
+    try Data("# Changed daemon\n".utf8).write(to: daemon)
+    #expect(try stage() == 20)
 }
 
 private actor FakeConnectionInstaller {

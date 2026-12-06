@@ -4,7 +4,7 @@ import Foundation
 enum TunnelInstallation {
     static let support = URL(fileURLWithPath: "/Library/Application Support/Parrot", isDirectory: true)
     static let plist = "/Library/LaunchDaemons/app.parrot.tunneld.plist"
-    static let socket = support.appendingPathComponent("run/tunnels.sock").path
+    static let socket = support.appendingPathComponent("run/\(getuid())/tunnels.sock").path
     static let python = support.appendingPathComponent("runtime/venv/bin/python3.14")
 
     static var isInstalled: Bool {
@@ -76,6 +76,9 @@ enum TunnelHealth {
             }
             return detect(installed: true, managed: managed, development: false)
         }
+        guard ProcessInfo.processInfo.environment["PARROT_DEV_TUNNELD"] == "1" else {
+            return .notInstalled
+        }
         return detect(installed: false, managed: false, development: await stockIsReachable())
     }
 
@@ -111,6 +114,14 @@ enum TunnelHealth {
         var uid: uid_t = 0
         var gid: gid_t = 0
         guard getpeereid(fd, &uid, &gid) == 0, uid == serverUID else { return false }
+        var noSignal: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal))) == 0 else {
+            return false
+        }
+        var request: UInt8 = 0x53 // S requests a snapshot without renewing the lease.
+        var sent: Int
+        repeat { sent = send(fd, &request, 1, 0) } while sent == -1 && errno == EINTR
+        guard sent == 1 else { return false }
 
         let deadline = ContinuousClock.now + .milliseconds(750)
         var data = Data()

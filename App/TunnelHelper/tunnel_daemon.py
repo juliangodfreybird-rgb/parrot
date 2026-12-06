@@ -1,4 +1,4 @@
-"""Maintain trusted USB tunnels and publish a read-only snapshot on a local socket."""
+"""Maintain leased USB tunnels and publish snapshots on a local socket."""
 
 import asyncio
 from contextlib import AsyncExitStack, closing, suppress
@@ -18,6 +18,9 @@ import sys
 
 LOG = logging.getLogger("parrot.tunnel")
 MAX_LISTING_BYTES = 64 * 1024
+MAX_CONNECTIONS = 8
+CONNECTION_TIMEOUT = 0.75
+LEASE_SECONDS = 60
 IPV6_BOUND_IF = 125  # Darwin netinet6/in6.h
 _getpeereid = ctypes.CDLL(None, use_errno=True).getpeereid
 _getpeereid.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32))
@@ -31,45 +34,84 @@ def peer_uid(peer):
     return uid.value
 
 
-def reply_to_peer(peer, allowed_uid, endpoints, identify=peer_uid):
-    """Send one snapshot. Peer input is never read or interpreted."""
-    with closing(peer), suppress(OSError):
-        if identify(peer) != allowed_uid:
+class TunnelState:
+    def __init__(self, lease_seconds=LEASE_SECONDS):
+        self.endpoints = {}
+        self.snapshot = b"{}\n"
+        self.renewed = asyncio.Event()
+        self.deadline = 0
+        self.lease_seconds = lease_seconds
+
+    def renew(self):
+        self.deadline = asyncio.get_running_loop().time() + self.lease_seconds
+        self.renewed.set()
+
+    def publish(self, udid, endpoint):
+        if endpoint is None:
+            if self.endpoints.pop(udid, None) is None:
+                return
+        else:
+            self.endpoints[udid] = endpoint
+        payload = json.dumps(self.endpoints, separators=(",", ":")).encode() + b"\n"
+        self.snapshot = payload if len(payload) <= MAX_LISTING_BYTES else b""
+
+
+async def reply_to_peer(peer, allowed_uid, state):
+    loop = asyncio.get_running_loop()
+    with closing(peer), suppress(OSError, TimeoutError):
+        if peer_uid(peer) != allowed_uid:
             return
-        payload = json.dumps(endpoints, separators=(",", ":")).encode() + b"\n"
-        if len(payload) <= MAX_LISTING_BYTES:
-            peer.setblocking(False)
-            peer.sendall(payload)
+        peer.setblocking(False)
+        async with asyncio.timeout(CONNECTION_TIMEOUT):
+            request = await loop.sock_recv(peer, 1)
+            if request == b"L":
+                state.renew()
+            elif request != b"S":
+                return
+            await loop.sock_sendall(peer, state.snapshot)
 
 
-async def serve(socket_path, allowed_uid, endpoints, stopping):
-    # The installer creates this root-owned directory. Only the socket node is
-    # accessible to clients, and the kernel UID check gates every reply.
+async def accept_connections(listener, allowed_uid, state):
+    loop = asyncio.get_running_loop()
+    slots = asyncio.Semaphore(MAX_CONNECTIONS)
+
+    def release_connection(task, peer):
+        if task.cancelled():
+            peer.close()  # The task may have been cancelled before it started.
+        slots.release()
+
+    async with asyncio.TaskGroup() as clients:
+        while True:
+            await slots.acquire()
+            try:
+                peer, _ = await loop.sock_accept(listener)
+            except OSError:
+                slots.release()
+                # Resource exhaustion and transient accept errors are local to the
+                # listener. Back off without interrupting USB work or lease expiry.
+                await asyncio.sleep(0.25)
+                continue
+            task = clients.create_task(reply_to_peer(peer, allowed_uid, state))
+            task.add_done_callback(lambda task, peer=peer: release_connection(task, peer))
+
+
+async def serve(socket_path, allowed_uid, state):
+    # The installer grants the configured user search access through a named
+    # ACL. Its root ownership keeps users from replacing the socket or lock.
     directory = socket_path.parent.lstat()
-    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0 or directory.st_mode & 0o022:
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != 0 or stat.S_IMODE(directory.st_mode) != 0o700:
         raise PermissionError("Unsafe tunnel socket directory")
     lock = os.open(socket_path.with_suffix(".lock"), os.O_CREAT | os.O_NOFOLLOW | os.O_RDONLY, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         socket_path.unlink(missing_ok=True)
-        loop = asyncio.get_running_loop()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.setblocking(False)
             listener.bind(str(socket_path))
             try:
                 socket_path.chmod(0o666)
-                listener.listen(16)
-
-                def accept():
-                    with suppress(BlockingIOError, ConnectionAbortedError):
-                        peer, _ = listener.accept()
-                        reply_to_peer(peer, allowed_uid, endpoints)
-
-                loop.add_reader(listener.fileno(), accept)
-                try:
-                    await stopping.wait()
-                finally:
-                    loop.remove_reader(listener.fileno())
+                listener.listen(MAX_CONNECTIONS)
+                await accept_connections(listener, allowed_uid, state)
             finally:
                 socket_path.unlink(missing_ok=True)
     finally:
@@ -200,7 +242,7 @@ async def open_usb_tunnel(stack, device, establishment_lock, api):
     return None
 
 
-async def maintain_tunnel(device, endpoints, establishment_lock, api):
+async def maintain_tunnel(device, state, establishment_lock, api):
     udid = device.serial.casefold()
     try:
         async with AsyncExitStack() as stack:
@@ -213,18 +255,18 @@ async def maintain_tunnel(device, endpoints, establishment_lock, api):
                 raise ValueError("Invalid tunnel address")
             if type(tunnel.port) is not int or not 0 < tunnel.port < 65536:
                 raise ValueError("Invalid tunnel port")
-            endpoints[udid] = {"tunnel-address": str(address), "tunnel-port": tunnel.port}
+            state.publish(udid, {"tunnel-address": str(address), "tunnel-port": tunnel.port})
             LOG.info("Opened a USB tunnel")
             try:
                 await tunnel.client.wait_closed()
             finally:
-                endpoints.pop(udid, None)
+                state.publish(udid, None)
                 LOG.info("Closed a USB tunnel")
     except Exception as error:
         LOG.debug("USB tunnel unavailable (%s)", type(error).__name__)
 
 
-async def monitor(endpoints, api):
+async def monitor(state, api):
     _, _, _, scan = api
     tasks = {}
     legacy_establishment_lock = asyncio.Lock()
@@ -238,23 +280,45 @@ async def monitor(endpoints, api):
             else:
                 for udid, (device_id, task) in list(tasks.items()):
                     if udid not in devices or devices[udid].devid != device_id:
-                        endpoints.pop(udid, None)
-                        task.cancel()
+                        state.publish(udid, None)
+                        if not task.cancelling():
+                            task.cancel()
                     if task.done():
                         tasks.pop(udid)
                 for udid, device in devices.items():
                     if udid not in tasks:
                         tasks[udid] = (
                             device.devid, asyncio.create_task(
-                                maintain_tunnel(device, endpoints, legacy_establishment_lock, api),
+                                maintain_tunnel(device, state, legacy_establishment_lock, api),
                             ),
                         )
             await asyncio.sleep(2)
     finally:
         active = [task for _, task in tasks.values()]
         for task in active:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         await asyncio.gather(*active, return_exceptions=True)
+
+
+async def monitor_leases(state, api):
+    loop = asyncio.get_running_loop()
+    while True:
+        await state.renewed.wait()
+        async with asyncio.TaskGroup() as tasks:
+            monitor_task = tasks.create_task(monitor(state, api))
+            try:
+                while loop.time() < state.deadline:
+                    state.renewed.clear()
+                    try:
+                        async with asyncio.timeout_at(state.deadline):
+                            await state.renewed.wait()
+                    except TimeoutError:
+                        # A renewal can arrive in the same tick as the timeout.
+                        pass
+                state.renewed.clear()
+            finally:
+                monitor_task.cancel()
 
 
 async def run(socket_path, allowed_uid, api):
@@ -262,13 +326,13 @@ async def run(socket_path, allowed_uid, api):
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stopping.set)
-    endpoints = {}
+    state = TunnelState()
     async with asyncio.TaskGroup() as tasks:
-        monitor_task = tasks.create_task(monitor(endpoints, api))
-        try:
-            await serve(socket_path, allowed_uid, endpoints, stopping)
-        finally:
-            monitor_task.cancel()
+        monitor_task = tasks.create_task(monitor_leases(state, api))
+        listener_task = tasks.create_task(serve(socket_path, allowed_uid, state))
+        await stopping.wait()
+        monitor_task.cancel()
+        listener_task.cancel()
 
 
 def check_runtime(paths_only=False):

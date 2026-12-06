@@ -214,7 +214,7 @@ final class AppModel {
         }
     }
 
-    func pollWhileOpen() async {
+    func pollWhileRunning() async {
         startListening()
         while !Task.isCancelled && !quitting {
             await refreshConnectionStatus()

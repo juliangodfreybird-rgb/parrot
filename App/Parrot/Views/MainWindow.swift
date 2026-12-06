@@ -110,7 +110,6 @@ struct MainWindow: View {
         }
         .frame(minWidth: 880, minHeight: 560)
         .tint(Color(.accent))
-        .task { await model.pollWhileOpen() }
         .onChange(of: setupTrigger, initial: true) { _, trigger in
             if !acceptedLocationNotice || !trigger.ready { showingSetup = true }
         }
