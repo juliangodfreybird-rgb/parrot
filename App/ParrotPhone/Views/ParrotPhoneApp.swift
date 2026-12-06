@@ -13,8 +13,8 @@ struct ParrotPhoneApp: App {
             control: Self.makeControl(environment: environment),
             startSpots: StartSpotStore(locator: demo ? DemoLocator() : CoreLocationOneShot()),
             settings: settings,
-            keepAlive: demo ? nil : KeepAlive(),
-            planner: demo ? StraightLineRoutePlanner() : nil
+            // The demo uses the real planner too (still gated by "Use real roads"), so it shows real routes.
+            keepAlive: demo ? nil : KeepAlive()
         ))
     }
 

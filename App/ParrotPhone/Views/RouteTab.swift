@@ -24,6 +24,7 @@ struct RouteTab: View {
             RouteHeader(session: session, draft: draft, settings: effectiveSettings)
                 .padding(.horizontal, 18)
             List {
+                modeSection
                 pointsSection
                 RouteSavedSection(session: session, library: library, draft: draft)
                 optionsSection
@@ -46,9 +47,10 @@ struct RouteTab: View {
         return result
     }
 
-    // MARK: Points
+    // MARK: Travel mode
 
-    private var pointsSection: some View {
+    /// Its own section above the points, so it reads as "how you travel" rather than part of the list.
+    private var modeSection: some View {
         @Bindable var draft = draft
         return Section {
             Picker("Travel mode", selection: $draft.mode) {
@@ -59,9 +61,18 @@ struct RouteTab: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(!canEdit)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets())
+        }
+    }
 
+    // MARK: Points
+
+    private var pointsSection: some View {
+        @Bindable var draft = draft
+        return Section {
             if draft.waypoints.isEmpty {
-                Text("Tap the map to add points. Add a starting point and a destination. You can add stops along the way.")
+                Text("Touch and hold the map to add points. Add a starting point and a destination. You can add stops along the way.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
