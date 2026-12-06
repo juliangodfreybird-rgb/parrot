@@ -36,7 +36,7 @@ final class WanderSource: AmbientSource {
     private var phase = Phase.waiting
     private var pending: Pending?
     private var clock = 0.0
-    private var waitingShuffle = 30.0
+    private var waitingShuffle = 150.0
     private var anchor: Coordinate
     private var lastRequestClock: Double?
     private var nextRequestID = 1
@@ -105,7 +105,7 @@ final class WanderSource: AmbientSource {
             } else if clock >= waitingShuffle {
                 // Waiting on a route (or the rate limit): keep fidgeting rather than freezing.
                 shuffle()
-                waitingShuffle = clock + random.uniform(in: 20...75)
+                waitingShuffle = clock + random.uniform(in: 150...450)
             }
         case let .moving(destination):
             if sample.finished { arrive(at: destination) }
@@ -115,7 +115,7 @@ final class WanderSource: AmbientSource {
                     startMoving()
                 } else {
                     phase = .waiting
-                    waitingShuffle = clock + random.uniform(in: 20...75)
+                    waitingShuffle = clock + random.uniform(in: 150...450)
                 }
             } else if clock >= nextShuffle {
                 shuffle()
@@ -166,7 +166,7 @@ final class WanderSource: AmbientSource {
             duration = random.uniform(in: 20...240)
         }
         anchor = motion.position
-        phase = .lingering(destination, until: clock + duration, nextShuffle: clock + random.uniform(in: 15...60))
+        phase = .lingering(destination, until: clock + duration, nextShuffle: clock + random.uniform(in: 120...400))
         pending = nil
     }
 
@@ -182,7 +182,7 @@ final class WanderSource: AmbientSource {
             break
         }
         if case let .lingering(destination, until, _) = phase {
-            phase = .lingering(destination, until: until, nextShuffle: clock + random.uniform(in: 20...75))
+            phase = .lingering(destination, until: until, nextShuffle: clock + random.uniform(in: 150...450))
         }
     }
 

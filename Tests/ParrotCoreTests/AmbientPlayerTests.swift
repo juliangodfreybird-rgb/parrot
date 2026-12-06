@@ -154,7 +154,10 @@ struct AmbientPlayerTests {
             wanderCenter, MovementGeodesy.offset(from: wanderCenter, east: 12, north: 0),
             MovementGeodesy.offset(from: wanderCenter, east: 12, north: 9), MovementGeodesy.offset(from: wanderCenter, east: 0, north: 9),
         ])), settings: .init(), target: target)
-        try await waitUntil { await service.calls.count >= 2 }
+        try await waitUntil { await service.calls.count >= 1 }
+        // Resting at home: the position does not change, so no write goes out every second.
+        try await Task.sleep(for: .milliseconds(3_500))
+        #expect(await service.calls.count == 1)
         await player.stop()
         let atStop = await service.calls.count
         try await Task.sleep(for: .milliseconds(1_200))

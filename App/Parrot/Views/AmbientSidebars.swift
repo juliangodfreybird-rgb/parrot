@@ -223,6 +223,33 @@ struct HouseSidebar: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
+                Text("Activity level").font(.subheadline.weight(.semibold))
+                HStack(spacing: 4) {
+                    ForEach(HouseArea.activityRange, id: \.self) { level in
+                        Button {
+                            ambient.setHouseActivity(level)
+                        } label: {
+                            Image(systemName: level <= ambient.houseActivityLevel ? "circle.fill" : "circle")
+                                .foregroundStyle(level <= ambient.houseActivityLevel ? Color.accentColor : Color.secondary)
+                                .frame(minWidth: 24, minHeight: 24)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Activity level \(level) of 5")
+                        .accessibilityAddTraits(level == ambient.houseActivityLevel ? .isSelected : [])
+                    }
+                }
+                Text(Self.activityCaptions[ambient.houseActivityLevel - 1])
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("At night it barely moves.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Bedroom (optional)").font(.subheadline.weight(.semibold))
                 Text("At night they stay here.")
                     .font(.callout)
@@ -258,6 +285,15 @@ struct HouseSidebar: View {
             }
         }
     }
+
+    /// Captions for activity levels 1...5.
+    static let activityCaptions = [
+        "Very calm — phone mostly left on a table",
+        "Calm",
+        "Normal",
+        "Active",
+        "Very active — up and about",
+    ]
 
     static let tooBigMessage = "That outline is too big for a house. Outline just the building (up to about 200 m across)."
 

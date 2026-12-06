@@ -188,4 +188,39 @@ struct AmbientHouseTests {
                                      settings: .init(gpsWobble: false), seed: 1, start: houseTime(hour: 12))
         _ = run(source, seconds: 600)
     }
+
+    private func distinctReports(_ samples: [MovementSample]) -> Int {
+        zip(samples, samples.dropFirst()).filter { $0.0.reported != $0.1.reported }.count
+    }
+
+    @Test func daytimeActivityRisesWithTheLevel() throws {
+        var averages: [Double] = []
+        for level in 1...5 {
+            var total = 0
+            for seed in [1, 2, 3, 4] as [UInt64] {
+                let source = try HouseSource(area: HouseArea(outline: lOutline, activityLevel: level),
+                                             settings: .init(gpsWobble: true), seed: seed, start: houseTime(hour: 12))
+                total += distinctReports(run(source, seconds: 3_600))
+            }
+            averages.append(Double(total) / 4)
+        }
+        print("House day position changes per hour by level:", averages)
+        for (a, b) in zip(averages, averages.dropFirst()) { #expect(a < b, "\(averages)") }
+        #expect(averages[0] < 40)
+    }
+
+    @Test func aHouseAtNightBarelyMoves() throws {
+        let bedroom = houseCorner(2, 2)
+        for seed in [1, 2] as [UInt64] {
+            let source = try HouseSource(area: HouseArea(outline: lOutline, bedroom: bedroom), settings: .init(gpsWobble: true),
+                                         seed: seed, start: houseTime(hour: 23))
+            let samples = run(source, seconds: 8 * 3_600, dt: 5)
+            let anchor = samples[0].onPath
+            #expect(distinctReports(samples) <= 20)
+            for sample in samples {
+                #expect(MovementGeodesy.distance(from: anchor, to: sample.reported) <= 2.5)
+                #expect(MovementGeodesy.distance(from: anchor, to: sample.onPath) <= 0.5)
+            }
+        }
+    }
 }

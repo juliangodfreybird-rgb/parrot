@@ -133,6 +133,23 @@ struct AmbientWanderTests {
         }
     }
 
+    @Test func lingeringIsMostlyStill() throws {
+        let source = try WanderSource(area: area(radius: 300), settings: .init(gpsWobble: true), seed: 3,
+                                      start: Date(timeIntervalSince1970: 1_700_000_000), hasPlanner: false)
+        var last: MovementSample?
+        var lingering = 0, changes = 0
+        for _ in 0..<7_200 {
+            let sample = source.advance(by: 1)
+            if source.activity?.kind == .lingering {
+                lingering += 1
+                if let last, last.reported != sample.reported { changes += 1 }
+            }
+            last = sample
+        }
+        #expect(lingering > 1_000)
+        #expect(Double(changes) < Double(lingering) * 0.05, "\(changes) of \(lingering)")
+    }
+
     @Test func favouritesOutsideTheCircleAreIgnored() throws {
         let outside = FavoriteSpot(coordinate: MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: 900), name: "Far", weight: 5)
         let harness = try WanderHarness(area: area(radius: 300, favorites: [outside]), seed: 4, hasPlanner: false)

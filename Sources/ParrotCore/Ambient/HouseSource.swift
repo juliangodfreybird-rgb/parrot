@@ -140,6 +140,24 @@ struct AmbientPolygon {
 final class HouseSource: AmbientSource {
     typealias Point = AmbientPolygon.Point
     static let maximumWobble = 4.0
+    static let noShuffle = Double.infinity
+
+    /// Daytime behaviour per activity level (1 very calm ... 5 very active), in seconds and metres.
+    struct DayBehaviour {
+        let refix: ClosedRange<Double>
+        let refixMeters: ClosedRange<Double>
+        let stay: ClosedRange<Double>
+    }
+
+    static func dayBehaviour(level: Int) -> DayBehaviour {
+        switch min(5, max(1, level)) {
+        case 1: DayBehaviour(refix: 120...300, refixMeters: 1...5, stay: 1_800...3_600)
+        case 2: DayBehaviour(refix: 60...180, refixMeters: 1...4, stay: 900...1_800)
+        case 3: DayBehaviour(refix: 10...30, refixMeters: 0.3...1.8, stay: 360...900)
+        case 4: DayBehaviour(refix: 5...15, refixMeters: 0.3...1.8, stay: 180...480)
+        default: DayBehaviour(refix: 5...15, refixMeters: 0.3...1.8, stay: 60...180)
+        }
+    }
     static let maximumOutsideReport = 1.5
     /// A house outline is bigger than this (metres across) or has more corners than this: refuse it.
     static let maximumOutlineSize = 200.0
@@ -158,6 +176,7 @@ final class HouseSource: AmbientSource {
     private let nodes: [Point]
     private let bedroom: Point?
     private let longitude: Double
+    private let day: DayBehaviour
     private let start: Date
     private var random: SplitMix64
     private var motion: AmbientMotion
@@ -199,9 +218,12 @@ final class HouseSource: AmbientSource {
         }
         self.bedroom = bed
         let night = bed != nil && Self.isNight(at: start, longitude: origin.longitude)
+        let day = Self.dayBehaviour(level: area.activityLevel)
+        self.day = day
+        let firstStay = random.uniform(in: day.stay.lowerBound...((day.stay.lowerBound + day.stay.upperBound) / 2))
         let begin = night ? (bed ?? pole) : pole
         motion = AmbientMotion(mode: .walk, at: plane.coordinate(begin), settings: settings, seed: seed ^ 0x4242, signal: signal)
-        phase = night ? .sleeping(nextShuffle: 60) : .lingering(until: 5, nextShuffle: 40)
+        phase = night ? .sleeping(nextShuffle: Self.noShuffle) : .lingering(until: firstStay, nextShuffle: Self.noShuffle)
     }
 
     // MARK: AmbientSource
@@ -223,18 +245,22 @@ final class HouseSource: AmbientSource {
         if dt.isFinite && dt > 0 { clock += dt }
         var sample = motion.advance(by: dt, clock: clock)
         let night = bedroom != nil && Self.isNight(at: now, longitude: longitude)
+        // At night: a re-fix only every 20-60 minutes, at most ~2 m, and no weak-signal extras.
+        motion.refixInterval = night ? 1_200...3_600 : day.refix
+        motion.refixMeters = night ? 0.5...2 : day.refixMeters
+        motion.weakSignalSensitive = !night
         let here = plane.local(sample.onPath)
         switch phase {
         case .sleeping(let nextShuffle):
             if !night {
-                phase = .lingering(until: clock + random.uniform(in: 5...20), nextShuffle: clock + 30)
+                phase = .lingering(until: clock + random.uniform(in: 5...20), nextShuffle: Self.noShuffle)
             } else if clock >= nextShuffle {
                 shuffle(from: here, around: bedroom ?? here, range: 0.3...1.0)
-                phase = .sleeping(nextShuffle: clock + random.uniform(in: 60...180))
+                phase = .sleeping(nextShuffle: Self.noShuffle)
             }
         case let .moving(toBed):
             if sample.finished {
-                if toBed && night { phase = .sleeping(nextShuffle: clock + random.uniform(in: 30...90)) } else { startLinger() }
+                if toBed && night { phase = .sleeping(nextShuffle: Self.noShuffle) } else { startLinger() }
             } else if night && !toBed {
                 goToBed(from: here)
             }
@@ -245,7 +271,7 @@ final class HouseSource: AmbientSource {
                 moveSomewhere(from: here)
             } else if clock >= nextShuffle {
                 shuffle(from: here, around: here, range: 0.3...1.5)
-                phase = .lingering(until: until, nextShuffle: clock + random.uniform(in: 45...150))
+                phase = .lingering(until: until, nextShuffle: Self.noShuffle)
             }
         }
         sample.finished = false
@@ -259,27 +285,21 @@ final class HouseSource: AmbientSource {
     private var now: Date { start.addingTimeInterval(clock) }
 
     private func startLinger() {
-        let roll = random.uniform()
-        let duration: Double
-        if roll < 0.08 {
-            duration = random.uniform(in: 30...60)
-        } else if roll < 0.92 {
-            duration = random.uniform(in: 60...400)
-        } else {
-            duration = random.uniform(in: 600...1_200)
-        }
-        phase = .lingering(until: clock + duration, nextShuffle: clock + random.uniform(in: 40...120))
+        // How long until the next walk to another spot depends on the activity level.
+        let skew = random.uniform()
+        let duration = day.stay.lowerBound + (day.stay.upperBound - day.stay.lowerBound) * skew * skew
+        phase = .lingering(until: clock + duration, nextShuffle: Self.noShuffle)
     }
 
     private func goToBed(from here: Point) {
         guard let bedroom else { return startLinger() }
         if AmbientPolygon.length(bedroom - here) < 0.5 {
-            phase = .sleeping(nextShuffle: clock + random.uniform(in: 30...90))
+            phase = .sleeping(nextShuffle: Self.noShuffle)
         } else if let path = route(from: here, to: bedroom) {
             go(along: path, speed: random.uniform(in: 0.5...0.9))
             phase = .moving(toBed: true)
         } else {
-            phase = .sleeping(nextShuffle: clock + 60)
+            phase = .sleeping(nextShuffle: Self.noShuffle)
         }
     }
 

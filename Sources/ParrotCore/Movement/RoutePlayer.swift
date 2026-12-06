@@ -63,6 +63,9 @@ public actor RoutePlayer: RoutePlaying {
     static let minimumPlannerGap = Duration.seconds(20)
     private var lastPlannerRequest: Duration?
     private var planSerial = 0
+    /// Ambient sessions only write when the reported point changes (plus a slow keep-alive).
+    static let ambientKeepAlive = Duration.seconds(60)
+    private var lastWrittenReport: (coordinate: Coordinate, at: Duration)?
     private let activityContinuation: AsyncStream<AmbientActivity?>.Continuation
     private var ambient: (any AmbientSource)?
     private var planTask: Task<Void, Never>?
@@ -189,6 +192,7 @@ public actor RoutePlayer: RoutePlaying {
         let id = UUID()
         generation = id
         lastAcknowledgedFix = nil
+        lastWrittenReport = nil
         switch content {
         case let .route(route):
             simulator = MovementSimulator(route: route, settings: settings, seed: seed)
@@ -386,7 +390,11 @@ public actor RoutePlayer: RoutePlaying {
         let recovered = heldLastTick && !sample.lagging
         heldLastTick = sample.lagging
         if holding && !sample.lagging { holdTicks += 1 }
-        let shouldReport = !holding || recovered || holdTicks.isMultiple(of: 2)
+        var shouldReport = !holding || recovered || holdTicks.isMultiple(of: 2)
+        if ambient != nil, let last = lastWrittenReport, last.coordinate == sample.reported,
+           realNow() - last.at < Self.ambientKeepAlive {
+            shouldReport = false
+        }
         if let fix = delivery.offer(sample.reported, lagging: sample.lagging, shouldReport: shouldReport) {
             phoneFixes.yield(fix)
         }
@@ -424,6 +432,7 @@ public actor RoutePlayer: RoutePlaying {
         if case let .success(session?) = result {
             let fix = AcknowledgedRouteFix(coordinate: coordinate, udid: udid, session: session)
             publishFix(fix)
+            if generation == id { lastWrittenReport = (coordinate, realNow()) }
         }
         guard generation == id else {
             // A disconnect event can precede the failed reply for the same write.

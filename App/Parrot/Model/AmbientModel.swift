@@ -49,6 +49,8 @@ final class AmbientModel {
     private(set) var houseOutline: [Coordinate] = [] { didSet { saveHouse() } }
     var bedroom: Coordinate? { didSet { saveHouse() } }
     var houseTool: HouseTool = .outline
+    /// 1 (very calm) ... 5 (very active). Night is always near-still.
+    private(set) var houseActivityLevel: Int = 3 { didSet { saveHouse() } }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -63,6 +65,8 @@ final class AmbientModel {
            let area = try? JSONDecoder().decode(HouseArea.self, from: data) {
             houseOutline = area.outline.filter(\.isValid)
             bedroom = area.bedroom.flatMap { $0.isValid ? $0 : nil }
+            houseActivityLevel = min(HouseArea.activityRange.upperBound,
+                                     max(HouseArea.activityRange.lowerBound, area.activityLevel))
         }
         isLoading = false
     }
@@ -157,6 +161,10 @@ final class AmbientModel {
 
     func removeBedroom() { bedroom = nil }
 
+    func setHouseActivity(_ level: Int) {
+        houseActivityLevel = min(HouseArea.activityRange.upperBound, max(HouseArea.activityRange.lowerBound, level))
+    }
+
     static let maxHouseCorners = 64
     static let maxHouseSpanMeters = 200.0
 
@@ -183,7 +191,7 @@ final class AmbientModel {
 
     var houseArea: HouseArea? {
         guard houseOutlineIsValid else { return nil }
-        return HouseArea(outline: houseOutline, bedroom: bedroom)
+        return HouseArea(outline: houseOutline, bedroom: bedroom, activityLevel: houseActivityLevel)
     }
 
     func plan(for kind: AmbientKind) -> AmbientPlan? {
@@ -219,12 +227,12 @@ final class AmbientModel {
 
     private func saveHouse() {
         guard !isLoading else { return }
-        guard !houseOutline.isEmpty || bedroom != nil else {
+        guard !houseOutline.isEmpty || bedroom != nil || houseActivityLevel != 3 else {
             defaults.set(nil, forKey: Key.house)
             return
         }
         // HouseArea tolerates fewer than 3 corners on disk so a half-drawn outline is kept.
-        let area = HouseArea(outline: houseOutline, bedroom: bedroom)
+        let area = HouseArea(outline: houseOutline, bedroom: bedroom, activityLevel: houseActivityLevel)
         if let data = try? JSONEncoder().encode(area) { defaults.set(data, forKey: Key.house) }
     }
 }

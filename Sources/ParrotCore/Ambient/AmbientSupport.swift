@@ -54,11 +54,20 @@ struct AmbientMotion {
     /// Signal for stretches that have no estimate of their own (shuffles, holds, straight hops).
     private var baseSignal: SignalLevel?
     private var holding = true
+    /// While stationary the reported point is held constant, with a rare small GPS re-fix.
+    private var rng: SplitMix64
+    private var held: Coordinate?
+    private var nextRefix = 0.0
+    var refixInterval: ClosedRange<Double> = 60...300
+    var refixMeters: ClosedRange<Double> = 1...5
+    /// Weak signal makes re-fixes a little bigger and more frequent (off at night).
+    var weakSignalSensitive = true
 
     init(mode: TravelMode, at position: Coordinate, settings: MovementSettings, seed: UInt64,
          signal: SignalLevel? = nil) {
         self.mode = mode
         baseSignal = signal
+        rng = SplitMix64(state: seed ^ 0x5245_4649_5800_0001)
         userSettings = settings
         self.position = position
         simulator = AmbientMotion.holdSimulator(
@@ -97,8 +106,27 @@ struct AmbientMotion {
         lastSimDistance = sample.distanceCoveredMeters
         sample.distanceCoveredMeters += distanceBase
         sample.elapsed = clock
+        if sample.finished { rest(&sample, clock: clock) } else { held = nil }
         lastSample = sample
         return sample
+    }
+
+    /// Resting: the reported position stays exactly the same, apart from a rare re-fix that
+    /// jumps it a few metres (a bit bigger and more often at weak signal).
+    private mutating func rest(_ sample: inout MovementSample, clock: Double) {
+        let weak = weakSignalSensitive && sample.signalLevel <= .two
+        func interval(_ rng: inout SplitMix64, _ range: ClosedRange<Double>) -> Double {
+            rng.uniform(in: range) * (weak ? 0.6 : 1)
+        }
+        if held == nil {
+            held = sample.reported
+            nextRefix = clock + interval(&rng, refixInterval)
+        } else if userSettings.gpsWobble, clock >= nextRefix {
+            let meters = min(refixMeters.upperBound * (weak ? 1.3 : 1), rng.uniform(in: refixMeters) * (weak ? 1.3 : 1))
+            held = MovementGeodesy.destination(from: sample.onPath, bearing: rng.uniform(in: 0...360), distance: meters)
+            nextRefix = clock + interval(&rng, refixInterval)
+        }
+        if let held { sample.reported = held }
     }
 
     private mutating func begin(_ next: MovementSimulator, factor: Double, holding: Bool) {

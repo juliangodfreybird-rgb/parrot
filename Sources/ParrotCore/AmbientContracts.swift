@@ -53,10 +53,26 @@ public struct HouseArea: Codable, Sendable, Equatable {
     /// Optional bedroom: at night (about 23:00–07:00 local time at the house)
     /// the person stays here.
     public var bedroom: Coordinate?
+    /// How lively the person is during the day, 1 (very calm, phone mostly left
+    /// on a table) ... 5 (very active, up and about). Night is always near-still.
+    public var activityLevel: Int
 
-    public init(outline: [Coordinate], bedroom: Coordinate? = nil) {
+    public static let activityRange: ClosedRange<Int> = 1...5
+
+    public init(outline: [Coordinate], bedroom: Coordinate? = nil, activityLevel: Int = 3) {
         self.outline = outline
         self.bedroom = bedroom
+        self.activityLevel = activityLevel
+    }
+
+    private enum CodingKeys: String, CodingKey { case outline, bedroom, activityLevel }
+
+    // Tolerant decoding so House setups saved before activityLevel existed still load.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        outline = try c.decode([Coordinate].self, forKey: .outline)
+        bedroom = try c.decodeIfPresent(Coordinate.self, forKey: .bedroom)
+        activityLevel = try c.decodeIfPresent(Int.self, forKey: .activityLevel) ?? 3
     }
 }
 

@@ -547,6 +547,42 @@ import Testing
         #expect(!ambient.houseOutlineIsValid)
     }
 
+    @Test func houseActivityLevelPersistsClampsAndFeedsThePlan() throws {
+        let defaults = MemoryDefaults()
+        let ambient = AmbientModel(defaults: defaults)
+        #expect(ambient.houseActivityLevel == 3)
+        for (lat, lon) in [(0.0, 0.0), (0.0, 0.001), (0.001, 0.001), (0.001, 0.0)] {
+            ambient.houseClick(MapPin(coordinate: Coordinate(latitude: lat, longitude: lon), name: "Dropped pin"))
+        }
+        ambient.setHouseActivity(5)
+        #expect(ambient.houseArea?.activityLevel == 5)
+        #expect(ambient.plan(for: .house) == .house(HouseArea(outline: ambient.houseOutline, activityLevel: 5)))
+        ambient.setHouseActivity(9)
+        #expect(ambient.houseActivityLevel == HouseArea.activityRange.upperBound)
+        ambient.setHouseActivity(0)
+        #expect(ambient.houseActivityLevel == HouseArea.activityRange.lowerBound)
+        ambient.setHouseActivity(4)
+
+        let reloaded = AmbientModel(defaults: defaults)
+        #expect(reloaded.houseActivityLevel == 4)
+        #expect(reloaded.houseArea?.activityLevel == 4)
+    }
+
+    @Test func houseSetupSavedBeforeActivityLevelLoadsAsNormal() throws {
+        let defaults = MemoryDefaults()
+        let square = [Coordinate(latitude: 0, longitude: 0), Coordinate(latitude: 0, longitude: 0.001),
+                      Coordinate(latitude: 0.001, longitude: 0.001), Coordinate(latitude: 0.001, longitude: 0)]
+        let data = try JSONEncoder().encode(HouseArea(outline: square))
+        var object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["activityLevel"] = nil
+        defaults.set(try JSONSerialization.data(withJSONObject: object), forKey: "ambient.house.v1")
+
+        let ambient = AmbientModel(defaults: defaults)
+        #expect(ambient.houseOutline == square)
+        #expect(ambient.houseActivityLevel == 3)
+        #expect(ambient.houseArea?.activityLevel == 3)
+    }
+
     private func waitForFence(_ service: TestLocationService) async throws {
         let deadline = ContinuousClock.now + .seconds(2)
         while await !service.fenceIsWaiting && ContinuousClock.now < deadline {
