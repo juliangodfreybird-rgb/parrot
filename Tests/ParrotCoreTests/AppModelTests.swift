@@ -16,7 +16,85 @@ import Testing
         .appendingPathComponent(".build")
         .appendingPathComponent(UUID().uuidString)
 
-    deinit { try? FileManager.default.removeItem(at: placesFile) }
+    private let libraryFile = FileManager.default.temporaryDirectory
+        .appending(path: "ParrotAppModelLibrary-\(UUID().uuidString)", directoryHint: .isDirectory)
+        .appending(path: "library.json")
+
+    deinit {
+        try? FileManager.default.removeItem(at: placesFile)
+        try? FileManager.default.removeItem(at: libraryFile.deletingLastPathComponent())
+    }
+
+    @MainActor private func tempLibrary() -> LibraryModel { LibraryModel(file: libraryFile, gpx: GPX()) }
+
+    @MainActor private func loadedAmbient(_ allowed: Bool = true) -> (AmbientModel, () -> String?) {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.loadAllowed = { allowed }
+        nonisolated(unsafe) var message: String?
+        ambient.onLoadMessage = { message = $0 }
+        return (ambient, { message })
+    }
+
+    private func square(_ side: Double, at lat: Double = 10) -> [Coordinate] {
+        let d = side / 111_320
+        return [Coordinate(latitude: lat, longitude: 20), Coordinate(latitude: lat + d, longitude: 20),
+                Coordinate(latitude: lat + d, longitude: 20 + d), Coordinate(latitude: lat, longitude: 20 + d)]
+    }
+
+    @MainActor @Test func savedLoadsAreBlockedWhenUnsafe() {
+        let (ambient, message) = loadedAmbient(false)
+        ambient.load(HouseArea(outline: square(20), bedroom: nil, activityLevel: 3))
+        #expect(ambient.houseOutline.isEmpty && message() != nil)
+        ambient.load(WanderArea(center: Coordinate(latitude: 1, longitude: 2), radiusMeters: 500,
+                                favorites: [], mode: .walk, style: .town))
+        #expect(ambient.wanderCenter == nil)
+        let model = AppModel(locationService: TestLocationService(phones: []), tunnel: TestTunnelProvider(),
+                             places: PlacesStore(file: placesFile), routeDefaults: MemoryDefaults(),
+                             library: tempLibrary())
+        #expect(model.canLoadSaved == model.route.canEdit)
+        model.route.load(mode: .walk, points: [Coordinate(latitude: 1, longitude: 2)])
+        #expect(model.route.waypoints.count == 1)
+        model.route.loadAllowed = { false }
+        model.route.load(mode: .walk, points: [])
+        #expect(model.route.waypoints.count == 1)
+    }
+
+    @MainActor @Test func savedHouseIsValidatedOnLoad() {
+        let (ambient, message) = loadedAmbient()
+        var outline = square(20)
+        outline.append(Coordinate(latitude: 999, longitude: 0))
+        let inside = Coordinate(latitude: 10 + 0.00005, longitude: 20 + 0.00005)
+        ambient.load(HouseArea(outline: outline, bedroom: inside, activityLevel: 3))
+        #expect(ambient.houseOutline.count == 4 && ambient.bedroom == inside)
+        ambient.load(HouseArea(outline: outline, bedroom: Coordinate(latitude: 50, longitude: 50), activityLevel: 3))
+        #expect(ambient.bedroom == nil)
+        ambient.load(HouseArea(outline: square(300), bedroom: nil, activityLevel: 3))
+        #expect(message() == "This saved house is too big to load (max 200 m).")
+        #expect(ambient.houseOutline.count == 4)
+        ambient.load(HouseArea(outline: Array(square(20).prefix(2)), bedroom: nil, activityLevel: 3))
+        #expect(ambient.houseOutline.count == 4)
+    }
+
+    @MainActor @Test func savedWanderIsValidatedOnLoad() {
+        let (ambient, _) = loadedAmbient()
+        let center = Coordinate(latitude: 10, longitude: 20)
+        let near = FavoriteSpot(coordinate: Coordinate(latitude: 10.001, longitude: 20), name: "near")
+        let far = FavoriteSpot(coordinate: Coordinate(latitude: 11, longitude: 20), name: "far")
+        ambient.load(WanderArea(center: center, radiusMeters: 1_000_000, favorites: [near, far],
+                                mode: .walk, style: .town))
+        #expect(ambient.wanderRadius == WanderArea.radiusRange.upperBound)
+        ambient.load(WanderArea(center: center, radiusMeters: 1, favorites: [near, far], mode: .walk, style: .town))
+        #expect(ambient.wanderRadius == WanderArea.radiusRange.lowerBound)
+        #expect(ambient.favorites.isEmpty)
+        ambient.load(WanderArea(center: center, radiusMeters: 500, favorites: [near, far], mode: .walk, style: .town))
+        #expect(ambient.favorites.map(\.name) == ["near"])
+        let tooClose = [[Coordinate(latitude: 10, longitude: 20), Coordinate(latitude: 10.001, longitude: 20)],
+                        [Coordinate(latitude: 10, longitude: 20.00005), Coordinate(latitude: 10.001, longitude: 20.00005)]]
+        ambient.load(WanderArea(center: center, radiusMeters: 500, favorites: [], mode: .walk,
+                                style: .park(paths: tooClose)))
+        #expect(ambient.parkPathWarning != nil)
+        #expect(ambient.wanderStartHint == ambient.parkPathWarning)
+    }
 
     @Test func routePreferencesPersistAndAdvancedOffForcesAutomaticSettings() {
         let suite = "ParrotRoutePreferences-\(UUID())"
@@ -1055,7 +1133,7 @@ import Testing
         let model = AppModel(locationService: service, tunnel: tunnel, places: PlacesStore(file: placesFile),
                              routePlanner: planner, routePlayer: RoutePlayer(locationService: service, seed: 1,
                                                                             signalEstimator: startupEstimator),
-                             routeDefaults: MemoryDefaults())
+                             routeDefaults: MemoryDefaults(), library: tempLibrary())
         model.startListening()
         try await waitUntil { model.connectionReady }
         await model.checkAgain()

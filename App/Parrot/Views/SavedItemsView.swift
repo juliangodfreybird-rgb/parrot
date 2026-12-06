@@ -36,6 +36,8 @@ struct SavedItemsView: View {
     @State private var renameText = ""
     @State private var expanded = false
 
+    private var canLoad: Bool { canEdit && library.canLoad() }
+
     private var items: [SavedItem] { library.items.filter(kind.matches) }
 
     var body: some View {
@@ -49,6 +51,9 @@ struct SavedItemsView: View {
             .disabled(current == nil)
             .help("Save this \(kind.noun) so you can load it later.")
 
+            if let message = library.loadMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
             if let error = library.lastError {
                 Text(error).font(.caption).foregroundStyle(.secondary)
             }
@@ -95,8 +100,8 @@ struct SavedItemsView: View {
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
-        .disabled(!canEdit)
-        .help(canEdit ? "Load “\(item.name)”" : "Stop first to load a saved \(kind.noun).")
+        .disabled(!canLoad)
+        .help(canLoad ? "Load “\(item.name)”" : "Stop first to load a saved \(kind.noun).")
         .contextMenu {
             Button("Rename…") {
                 renameText = item.name

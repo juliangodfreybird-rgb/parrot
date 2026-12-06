@@ -30,8 +30,18 @@ final class LibraryModel {
     init(file: URL = LibraryModel.defaultFile, gpx: any GPXCoding) {
         self.file = file
         self.gpx = gpx
-        items = Self.load(file)
+        let result = Self.load(file)
+        items = result.items
+        lastError = result.error
     }
+
+    static let damagedMessage = "Your saved items file was damaged; a backup was kept and a new list started."
+
+    /// Set by `AppModel`: false while loading a saved item would be unsafe.
+    var canLoad: () -> Bool = { true }
+    /// Why the last attempt to load a saved item didn't (fully) happen; shown beside the list.
+    private(set) var loadMessage: String?
+    func reportLoad(_ message: String?) { loadMessage = message }
 
     var routes: [SavedItem] { items.filter { if case .route = $0.content { true } else { false } } }
     var wanders: [SavedItem] { items.filter { if case .wander = $0.content { true } else { false } } }
@@ -104,9 +114,10 @@ final class LibraryModel {
         Array(items.sorted { $0.createdAt > $1.createdAt }.prefix(maxItems))
     }
 
-    /// Skips entries that can't be read instead of losing the whole library.
-    private static func load(_ file: URL) -> [SavedItem] {
-        guard let data = try? Data(contentsOf: file) else { return [] }
+    /// Skips entries that can't be read instead of losing the whole library. A file that can't
+    /// be read at all is moved aside (never overwritten) and a new list is started.
+    private static func load(_ file: URL) -> (items: [SavedItem], error: String?) {
+        guard FileManager.default.fileExists(atPath: file.path) else { return ([], nil) }
         struct Lossy: Decodable {
             let item: SavedItem?
             init(from decoder: any Decoder) throws {
@@ -115,7 +126,25 @@ final class LibraryModel {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let entries = try? decoder.decode([Lossy].self, from: data) else { return [] }
-        return normalized(entries.compactMap(\.item))
+        if let data = try? Data(contentsOf: file), let entries = try? decoder.decode([Lossy].self, from: data) {
+            return (normalized(entries.compactMap(\.item)), nil)
+        }
+        moveAside(file)
+        return ([], damagedMessage)
+    }
+
+    private static func moveAside(_ file: URL) {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let base = file.lastPathComponent + ".corrupt-" + formatter.string(from: Date())
+        let directory = file.deletingLastPathComponent()
+        var target = directory.appending(path: base)
+        var n = 2
+        while FileManager.default.fileExists(atPath: target.path) {
+            target = directory.appending(path: "\(base)-\(n)")
+            n += 1
+        }
+        try? FileManager.default.moveItem(at: file, to: target)
     }
 }

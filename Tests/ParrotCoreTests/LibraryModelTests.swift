@@ -108,4 +108,31 @@ private struct FakeGPX: GPXCoding {
         let empty = LibraryModel(file: tempFile(), gpx: gpx())
         #expect(throws: GPXError.self) { try empty.routeImport(from: Data()) }
     }
+
+    @Test func damagedFileIsMovedAsideNotOverwritten() throws {
+        let file = tempFile()
+        let dir = file.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: file)
+        let library = LibraryModel(file: file, gpx: gpx())
+        #expect(library.items.isEmpty)
+        #expect(library.lastError == LibraryModel.damagedMessage)
+        var names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(names.count == 1 && names[0].hasPrefix("library.json.corrupt-"))
+        #expect(try String(contentsOf: dir.appending(path: names[0]), encoding: .utf8) == "not json")
+        // A second damaged file never overwrites the first backup.
+        try Data("again".utf8).write(to: file)
+        _ = LibraryModel(file: file, gpx: gpx())
+        names = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(names.count == 2)
+        // New list works.
+        library.add(name: "A", content: route)
+        #expect(LibraryModel(file: file, gpx: gpx()).items.count == 1)
+    }
+
+    @Test func missingFileIsNotAnError() {
+        let library = LibraryModel(file: tempFile(), gpx: gpx())
+        #expect(library.items.isEmpty && library.lastError == nil)
+    }
 }

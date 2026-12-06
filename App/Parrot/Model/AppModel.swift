@@ -126,7 +126,16 @@ final class AppModel {
                            signalEstimator: signalEstimator, defaults: routeDefaults, consent: routeConsent)
         ambient = AmbientModel(defaults: ambientDefaults ?? routeDefaults)
         lastError = places.loadError
+        let library = self.library
+        library.canLoad = { [weak self] in self?.canLoadSaved ?? false }
+        route.loadAllowed = { [weak self] in self?.showsPhoneRouteRecovery == false }
+        route.onLoadMessage = { library.reportLoad($0) }
+        ambient.loadAllowed = { [weak self] in self?.canLoadSaved ?? false }
+        ambient.onLoadMessage = { library.reportLoad($0) }
     }
+
+    /// Loading a saved route, Wander or House replaces the setup, so it must be safe to edit.
+    var canLoadSaved: Bool { route.canLoadSaved && !showsPhoneRouteRecovery }
 
     var selectedPhone: PhoneSummary? { phones.first { $0.id == selectedPhoneID } }
     var connectionReady: Bool { tunnelStatus.isReady && !startingConnection }

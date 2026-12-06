@@ -98,8 +98,13 @@ public struct GPX: GPXCoding {
 
     // MARK: Simplify
 
+    /// Upper bound on points fed to Douglas-Peucker, and on its inner-loop work.
+    static let simplifyPreDecimateLimit = 5_000
+    static let simplifyWorkBudget = 3_000_000
+
     public func simplifyForRouting(_ points: [Coordinate], maxWaypoints: Int) -> [Coordinate] {
         var pts: [Coordinate] = []
+        pts.reserveCapacity(points.count)
         for p in points where pts.last != p { pts.append(p) }
         let limit = max(2, maxWaypoints)
         if pts.count <= limit { return pts }
@@ -108,16 +113,27 @@ public struct GPX: GPXCoding {
         let lat0 = pts.map(\.latitude).reduce(0, +) / Double(pts.count)
         let mx = 111_320.0 * cos(lat0 * .pi / 180)
         let my = 110_540.0
-        let xy = pts.map { (x: $0.longitude * mx, y: $0.latitude * my) }
+        var xy = pts.map { (x: $0.longitude * mx, y: $0.latitude * my) }
 
-        // Douglas-Peucker with importance ordering (Visvalingam-like via recursion):
-        // record each point's deviation at the time it is split off, then take the top ones.
-        var importance = [Double](repeating: 0, count: pts.count)
+        // Bound the input: keep a thinned subset of indices (O(n)).
+        var idx = Array(0..<pts.count)
+        if pts.count > Self.simplifyPreDecimateLimit {
+            idx = Self.preDecimate(xy, target: Self.simplifyPreDecimateLimit)
+            xy = idx.map { xy[$0] }
+        }
+        let n = idx.count
+
+        // Iterative Douglas-Peucker with importance ordering: record each point's deviation when it
+        // is split off, then keep the top ones. A work budget bounds the worst case.
+        var importance = [Double](repeating: 0, count: n)
         importance[0] = .infinity
-        importance[pts.count - 1] = .infinity
-        var stack: [(Int, Int)] = [(0, pts.count - 1)]
+        importance[n - 1] = .infinity
+        var stack: [(Int, Int)] = [(0, n - 1)]
+        var work = 0
         while let (a, b) = stack.popLast() {
             if b - a < 2 { continue }
+            work += b - a
+            if work > Self.simplifyWorkBudget { break }
             var best = -1.0, bi = a
             let ax = xy[a].x, ay = xy[a].y, dx = xy[b].x - ax, dy = xy[b].y - ay
             let len2 = dx * dx + dy * dy
@@ -137,10 +153,59 @@ public struct GPX: GPXCoding {
             stack.append((a, bi))
             stack.append((bi, b))
         }
-        let keep = (0..<pts.count).sorted {
+        let keep = (0..<n).sorted {
             importance[$0] != importance[$1] ? importance[$0] > importance[$1] : $0 < $1
         }.prefix(limit)
-        return keep.sorted().map { pts[$0] }
+        return keep.sorted().map { pts[idx[$0]] }
+    }
+
+    /// O(n) thinning to about `target` indices: endpoints, roughly uniform-by-distance samples,
+    /// and the sharpest local turn (max chord deviation) in each window.
+    private static func preDecimate(_ xy: [(x: Double, y: Double)], target: Int) -> [Int] {
+        let n = xy.count
+        var cum = [Double](repeating: 0, count: n)
+        for i in 1..<n {
+            cum[i] = cum[i - 1] + ((xy[i].x - xy[i - 1].x) * (xy[i].x - xy[i - 1].x)
+                + (xy[i].y - xy[i - 1].y) * (xy[i].y - xy[i - 1].y)).squareRoot()
+        }
+        var chosen = Set<Int>([0, n - 1])
+        // Uniform by distance: one sample per distance bucket.
+        let samples = target / 2
+        let total = cum[n - 1]
+        if total > 0 {
+            let step = total / Double(samples)
+            var next = step
+            for i in 1..<(n - 1) where cum[i] >= next {
+                chosen.insert(i)
+                next = cum[i] + step
+            }
+        }
+        // Local turn extremes: per window, the point farthest from the window's chord.
+        let window = max(2, (n + target / 2 - 1) / (target / 2))
+        var a = 0
+        while a < n - 1 {
+            let b = min(a + window, n - 1)
+            if b - a >= 2 {
+                let dx = xy[b].x - xy[a].x, dy = xy[b].y - xy[a].y
+                let len2 = dx * dx + dy * dy
+                var best = -1.0, bi = a + 1
+                for i in (a + 1)..<b {
+                    let px = xy[i].x - xy[a].x, py = xy[i].y - xy[a].y
+                    let d: Double
+                    if len2 == 0 {
+                        d = px * px + py * py
+                    } else {
+                        let t = max(0, min(1, (px * dx + py * dy) / len2))
+                        let cx = t * dx - px, cy = t * dy - py
+                        d = cx * cx + cy * cy
+                    }
+                    if d > best { best = d; bi = i }
+                }
+                chosen.insert(bi)
+            }
+            a = b
+        }
+        return chosen.sorted()
     }
 }
 

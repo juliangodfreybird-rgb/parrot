@@ -257,8 +257,15 @@ final class RouteModel {
     }
 
     /// Replaces the waypoints (saved route or GPX import) and plans again.
+    /// Set by `AppModel` to add its own conditions (e.g. phone route recovery).
+    var loadAllowed: () -> Bool = { true }
+    var onLoadMessage: (String?) -> Void = { _ in }
+    var canLoadSaved: Bool { canEdit && !hasPhoneSession && !failedPhoneRoute && loadAllowed() }
+    static let loadBlockedMessage = "Stop the current session before loading a saved item."
+
     func load(mode newMode: TravelMode, points: [Coordinate]) {
-        guard canEdit else { return }
+        guard canLoadSaved else { onLoadMessage(Self.loadBlockedMessage); return }
+        onLoadMessage(nil)
         let valid = points.filter(\.isValid)
         waypoints = valid.enumerated().map { index, point in
             RouteWaypoint(pin: MapPin(coordinate: point, name: "Point \(index + 1)"))

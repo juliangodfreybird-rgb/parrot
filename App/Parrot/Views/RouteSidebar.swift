@@ -10,6 +10,7 @@ struct RouteSidebar: View {
 
     private var route: RouteModel { model.route }
     @State private var gpxMessage: String?
+    @State private var isImporting = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -80,8 +81,8 @@ struct RouteSidebar: View {
                 }
             }
             HStack {
-                Button("Import GPX…") { importGPX() }
-                    .disabled(!route.canEdit)
+                Button(isImporting ? "Importing…" : "Import GPX…") { importGPX() }
+                    .disabled(!route.canEdit || isImporting)
                 Button("Export GPX…") { exportGPX() }
                     .disabled(exportPoints.count < 2)
             }
@@ -103,17 +104,43 @@ struct RouteSidebar: View {
         panel.allowsMultipleSelection = false
         panel.message = "Choose a GPX file to use as a route."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let data = try? Data(contentsOf: url) else {
-            gpxMessage = "Parrot couldn’t open that file."
-            return
-        }
-        do {
-            let result = try model.library.routeImport(from: data)
-            route.load(mode: route.mode, points: result.points)
-            gpxMessage = result.notice ?? "Loaded \(result.points.count) points."
-        } catch {
-            switch error {
-            case let .invalid(message), let .tooLarge(message): gpxMessage = message
+        let maxPoints = LibraryModel.maxRoutePoints
+        let notice = LibraryModel.simplifiedNotice
+        isImporting = true
+        gpxMessage = "Importing…"
+        Task {
+            // Read, parse and simplify off the main thread; GPX is Sendable.
+            let outcome: Result<(points: [Coordinate], notice: String?), GPXError>? = await Task.detached { () -> Result<(points: [Coordinate], notice: String?), GPXError>? in
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                let gpx = GPX()
+                do throws(GPXError) {
+                    let contents = try gpx.parse(data)
+                    let track = contents.tracks.first { $0.points.contains(where: \.isValid) }
+                    var points = (track?.points ?? contents.waypoints.map(\.coordinate)).filter(\.isValid)
+                    guard points.count >= 2 else {
+                        return .failure(.invalid(message: "That GPX file needs at least two points to make a route."))
+                    }
+                    var note: String?
+                    if points.count > maxPoints {
+                        points = gpx.simplifyForRouting(points, maxWaypoints: maxPoints)
+                        note = notice
+                    }
+                    return .success((points, note))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            isImporting = false
+            switch outcome {
+            case nil:
+                gpxMessage = "Parrot couldn’t open that file."
+            case let .success(result)?:
+                route.load(mode: route.mode, points: result.points)
+                gpxMessage = result.notice ?? "Loaded \(result.points.count) points."
+            case let .failure(error)?:
+                switch error {
+                case let .invalid(message), let .tooLarge(message): gpxMessage = message
+                }
             }
         }
     }

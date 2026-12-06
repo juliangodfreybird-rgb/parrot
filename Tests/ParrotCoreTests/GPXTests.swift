@@ -96,3 +96,15 @@ private func gpx(_ body: String, version: String = "1.1", ns: String = "http://w
     let few = [pts[0], pts[0], pts[1]]
     #expect(g.simplifyForRouting(few, maxWaypoints: 10) == [pts[0], pts[1]])
 }
+
+@Test func gpxSimplifyHugeZigzagIsFast() {
+    let g = GPX()
+    let pts = (0..<200_000).map {
+        Coordinate(latitude: ($0 % 2 == 0 ? 0 : 0.001) + Double($0) * 1e-9, longitude: Double($0) * 1e-6)
+    }
+    let start = Date()
+    let out = g.simplifyForRouting(pts, maxWaypoints: 25)
+    #expect(Date().timeIntervalSince(start) < 5.0) // generous: debug build under parallel test load; O(n^2) would take minutes
+    #expect(out.count <= 25)
+    #expect(out.first == pts.first && out.last == pts.last)
+}

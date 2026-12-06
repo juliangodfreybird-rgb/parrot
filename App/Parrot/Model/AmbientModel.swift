@@ -169,6 +169,10 @@ final class AmbientModel {
             wanderEditMessage = "Favourites must be inside the circle."
             return false
         }
+        guard favorites.count < Self.maxFavorites else {
+            wanderEditMessage = "You can add up to \(Self.maxFavorites) favourites."
+            return false
+        }
         let spot = FavoriteSpot(coordinate: coordinate, name: name)
         favorites.append(spot)
         selectFavorite(spot.id)
@@ -363,12 +367,25 @@ final class AmbientModel {
                           }, mode: wanderMode, style: style)
     }
 
-    /// Replaces the whole Wander setup with a saved one.
+    /// Set by `AppModel`: false while loading a saved item would be unsafe.
+    var loadAllowed: () -> Bool = { true }
+    var onLoadMessage: (String?) -> Void = { _ in }
+    static let maxFavorites = 50
+    static let houseTooBigMessage = "This saved house is too big to load (max 200 m)."
+
+    /// Replaces the whole Wander setup with a saved one, checked like UI edits.
     func load(_ area: WanderArea) {
+        guard loadAllowed() else { onLoadMessage(RouteModel.loadBlockedMessage); return }
+        onLoadMessage(nil)
         wanderCenter = area.center.isValid ? area.center : nil
         wanderRadius = Self.clampedRadius(area.radiusMeters)
         wanderMode = area.mode == .bike ? .bike : .walk
-        favorites = area.favorites.filter(\.coordinate.isValid).map(Self.sanitized)
+        let center = wanderCenter
+        let radius = wanderRadius
+        favorites = Array(area.favorites.filter { spot in
+            guard spot.coordinate.isValid, let center else { return false }
+            return AmbientGeometry.meters(from: center, to: spot.coordinate) <= radius
+        }.prefix(Self.maxFavorites)).map(Self.sanitized)
         selectedFavoriteID = nil
         switch area.style {
         case .town:
@@ -384,10 +401,22 @@ final class AmbientModel {
         saveWander()
     }
 
-    /// Replaces the whole House setup with a saved one.
+    /// Replaces the whole House setup with a saved one, checked like UI edits.
     func load(_ area: HouseArea) {
-        houseOutline = area.outline.filter(\.isValid)
-        bedroom = area.bedroom.flatMap { $0.isValid ? $0 : nil }
+        guard loadAllowed() else { onLoadMessage(RouteModel.loadBlockedMessage); return }
+        var outline = area.outline.filter(\.isValid)
+        guard outline.count >= 3 else {
+            onLoadMessage("This saved house needs at least 3 corners.")
+            return
+        }
+        outline = Array(outline.prefix(Self.maxHouseCorners))
+        let tooBig = outline.enumerated().contains { i, a in
+            outline[(i + 1)...].contains { AmbientGeometry.meters(from: a, to: $0) > Self.maxHouseSpanMeters }
+        }
+        guard !tooBig else { onLoadMessage(Self.houseTooBigMessage); return }
+        onLoadMessage(nil)
+        houseOutline = outline
+        bedroom = area.bedroom.flatMap { $0.isValid && AmbientGeometry.contains($0, in: outline) ? $0 : nil }
         houseActivityLevel = min(HouseArea.activityRange.upperBound,
                                  max(HouseArea.activityRange.lowerBound, area.activityLevel))
         houseTool = .outline
