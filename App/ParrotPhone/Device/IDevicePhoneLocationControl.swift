@@ -31,6 +31,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
     @ObservationIgnored private var resendTask: Task<Void, Never>?
     @ObservationIgnored private var pairing: PairingFile?
     @ObservationIgnored private var current: Coordinate?
+    @ObservationIgnored private var needsRestore = false
     @ObservationIgnored private var operationInProgress = false
     @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -56,31 +57,49 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
         resendTask?.cancel()
     }
 
-    func reloadPairing() async {
-        await withOperation {
-            guard !Task.isCancelled else { return }
-            do {
-                if let file = try loadPairing() {
-                    if pairing != file || current == nil { try await open(file) }
-                } else {
-                    resetSimulation()
-                    await link.pairingUnavailable()
-                }
-            } catch is CancellationError {
-                return
-            } catch is DeviceLinkError {
-                // DeviceLink has already published the reason the connection failed.
-                return
-            } catch {
-                resetSimulation()
-                await link.pairingUnavailable(.failure(error.localizedDescription))
-            }
-        }
+    /// Returns true when changing the pairing closed an active simulation.
+    func reloadPairing() async -> Bool {
+        await withOperation { await refreshPairing() }
     }
 
     func testConnection() async -> PhoneConnectionStatus {
-        await reloadPairing()
-        return await link.status == .ready ? .ready : .notConnected
+        await withOperation {
+            if !needsRestore { _ = await refreshPairing() }
+            return await link.status == .ready ? .ready : .notConnected
+        }
+    }
+
+    private func refreshPairing() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let file: PairingFile?
+        do {
+            file = try loadPairing()
+        } catch {
+            // Keep an active connection intact if protected storage is temporarily unavailable.
+            if !needsRestore {
+                resetSimulation()
+                await link.pairingUnavailable(.failure(error.localizedDescription))
+            }
+            return false
+        }
+
+        if let file, file == pairing {
+            if needsRestore { return false }
+            if await link.status == .ready { return false }
+        }
+        let endedSimulation = needsRestore
+        if endedSimulation {
+            resetSimulation()
+            await link.disconnect()
+        }
+        if let file {
+            // DeviceLink publishes connection failures for Setup.
+            try? await open(file)
+        } else {
+            resetSimulation()
+            await link.pairingUnavailable()
+        }
+        return endedSimulation
     }
 
     func connect(pairing: PairingFile) async throws {
@@ -103,9 +122,8 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
 
     func setLocation(_ coordinate: Coordinate) async throws {
         try await withOperation {
-            try Task.checkCancellation()
-            try await withReconnect { try await link.setLocation(coordinate) }
-            current = coordinate
+            try await sendLocation(coordinate)
+            needsRestore = true
             startResending()
         }
     }
@@ -126,21 +144,39 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
                 if await link.status != .ready { throw DeviceLinkError.disconnected }
                 return
             }
-            try await withReconnect { try await link.setLocation(current) }
+            try await sendLocation(current)
+        }
+    }
+
+    private func sendLocation(_ coordinate: Coordinate) async throws {
+        do {
+            try await withReconnect { try await link.setLocation(coordinate) }
+            current = coordinate
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch DeviceLinkError.invalidCoordinate {
+            throw DeviceLinkError.invalidCoordinate
+        } catch {
+            current = nil
+            stopResending()
+            throw error
         }
     }
 
     func clear() async throws {
+        stopResending()
         try await withOperation {
-            guard current != nil else { return }
-            do {
-                try await withReconnect { try await link.clear() }
-            } catch {
-                // Closing the old DVT channel already ended the simulation after a drop.
-                guard current == nil else { throw error }
-            }
-            current = nil
             stopResending()
+            current = nil
+            guard needsRestore else { return }
+            if await link.status == .ready {
+                try await withReconnect { try await link.clear() }
+            } else {
+                guard let pairing else { throw DeviceLinkError.disconnected }
+                try await link.connect(pairing: pairing)
+                try await link.clear()
+            }
+            needsRestore = false
         }
     }
 
@@ -156,13 +192,8 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
             try await command()
         } catch DeviceLinkError.connectionLost {
             guard let pairing else { throw DeviceLinkError.connectionLost }
-            do {
-                try await link.connect(pairing: pairing)
-                try await command()
-            } catch {
-                resetSimulation()
-                throw error
-            }
+            try await link.connect(pairing: pairing)
+            try await command()
         }
     }
 
@@ -190,6 +221,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
     private func resetSimulation() {
         stopResending()
         current = nil
+        needsRestore = false
         pairing = nil
     }
 

@@ -63,7 +63,7 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         #expect(runtime.pendingDelay == 16)
         control.failClear = true
         await model.restore()
-        #expect(model.isFaking && runtime.stops == 0)
+        #expect(model.isFaking && runtime.stops == 1 && runtime.pendingDelay == nil)
 
         control.failClear = false
         await model.restore()
@@ -73,6 +73,87 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         model.setBackgrounded(false)
         await model.teleport(to: spot, name: nil)
         #expect(runtime.starts == 2 && runtime.permissions == 1)
+        await model.restore()
+    }
+
+    @Test func restoreWaitsForAnInFlightResend() async throws {
+        let runtime = TestKeepAliveRuntime()
+        var time = ContinuousClock().now
+        let keepAlive = KeepAlive(runtime: runtime, now: { time })
+        let control = ControlledLocation()
+        let defaults = makeDefaults()
+        let locator = FakeLocator()
+        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults),
+                               keepAlive: keepAlive)
+        await model.teleport(to: spot, name: nil)
+
+        let write = Suspension()
+        control.write = write
+        let wake = try #require(runtime.wake)
+        time += .seconds(4)
+        wake()
+        await write.waitForEntry()
+
+        let restore = Task { await model.restore() }
+        while runtime.stops == 0 { await Task.yield() }
+        #expect(control.clearCount == 0)
+        write.resume()
+        await restore.value
+
+        time += .seconds(4)
+        wake()
+        #expect(control.clearCount == 1 && control.location == nil && !model.isFaking)
+        #expect(runtime.wake == nil && locator.reads == 1)
+    }
+
+    @Test func interruptionClearsTheSessionAfterAnInFlightTeleport() async throws {
+        let runtime = TestKeepAliveRuntime()
+        let keepAlive = KeepAlive(runtime: runtime)
+        let control = ControlledLocation()
+        let defaults = makeDefaults()
+        let locator = FakeLocator()
+        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults),
+                               keepAlive: keepAlive)
+        await model.teleport(to: spot, name: nil)
+        let write = Suspension()
+        control.write = write
+        let teleport = Task { await model.teleport(to: nearby, name: nil) }
+        await write.waitForEntry()
+
+        let interrupt = try #require(runtime.interruption)
+        interrupt()
+        for _ in 0..<10 { await Task.yield() }
+        let deadline = ContinuousClock.now + .seconds(1)
+        write.resume()
+        await teleport.value
+        while model.isFaking, ContinuousClock.now < deadline { await Task.yield() }
+
+        #expect(control.clearCount == 1 && control.location == nil && !model.isFaking)
+        #expect(runtime.starts == 1 && runtime.stops == 1 && locator.reads == 1)
+    }
+
+    @Test func failedWriteStopsResourcesAndPreservesTheOriginalStartSpot() async {
+        let runtime = TestKeepAliveRuntime()
+        let keepAlive = KeepAlive(runtime: runtime)
+        let control = ControlledLocation()
+        let defaults = makeDefaults()
+        let locator = FakeLocator()
+        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults),
+                               keepAlive: keepAlive)
+        await model.teleport(to: spot, name: nil)
+        model.setBackgrounded(true)
+
+        control.failSet = true
+        await model.teleport(to: nearby, name: nil)
+        #expect(runtime.stops == 1 && runtime.wake == nil && runtime.pendingDelay == nil)
+        #expect(model.startSpots.startSpot == locator.result && model.isFaking)
+
+        control.failSet = false
+        await model.teleport(to: nearby, name: nil)
+        #expect(locator.reads == 1 && runtime.starts == 2)
         await model.restore()
     }
 
@@ -116,6 +197,30 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         #expect(interruptions == 1)
         #expect(runtime.stops == 1 && runtime.pendingDelay == nil)
         #expect(runtime.immediateNotifications == 1)
+    }
+
+    @Test func stalledForegroundResendStopsKeepAliveWithoutStartingAnotherWrite() async throws {
+        let runtime = TestKeepAliveRuntime()
+        var time = ContinuousClock().now
+        let keepAlive = KeepAlive(runtime: runtime, now: { time })
+        let write = Suspension()
+        var sends = 0
+        var interruptions = 0
+        keepAlive.start(resend: {
+            sends += 1
+            await write.pause()
+        }, interrupted: { interruptions += 1 })
+        let wake = try #require(runtime.wake)
+        time += .seconds(4)
+        wake()
+        await write.waitForEntry()
+
+        time += .seconds(16)
+        wake()
+        #expect(sends == 1 && interruptions == 1 && runtime.stops == 1 && runtime.wake == nil)
+        write.resume()
+        wake()
+        #expect(sends == 1 && interruptions == 1)
     }
 
     @Test func returningBeforeWatchdogCancelsItAndMissingDeadlineStopsSession() {

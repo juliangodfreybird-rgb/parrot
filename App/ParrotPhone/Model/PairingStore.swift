@@ -68,6 +68,7 @@ enum PairingStoreError: String, LocalizedError {
     case unreadable = "Parrot couldn’t open this file. Save it to Files and try importing it again."
     case invalid = "This isn’t a complete Parrot-compatible pairing file. Export it again from iloader on your Mac."
     case keychain = "Parrot couldn’t access its secure storage. Unlock this iPhone and try again."
+    case inboxCleanup = "Parrot couldn’t remove the copy of the pairing file in its Inbox. Delete the copy in Files."
 
     var errorDescription: String? { rawValue }
 }
@@ -103,15 +104,37 @@ final class PairingStore {
     }
 
     func importFile(at url: URL) {
-        do {
-            guard url.isFileURL else { throw PairingStoreError.unreadable }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard url.isFileURL else {
+            errorMessage = PairingStoreError.unreadable.localizedDescription
+            return
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
+        // iOS may deliver an app-owned Inbox copy. Remove it even if importing fails.
+        let inbox = URL.documentsDirectory.appending(path: "Inbox", directoryHint: .isDirectory)
+        defer {
+            if url.standardizedFileURL.deletingLastPathComponent().path == inbox.standardizedFileURL.path {
+                do {
+                    let type = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    if type.isRegularFile == true || type.isSymbolicLink == true {
+                        try FileManager.default.removeItem(at: url)
+                    }
+                } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
+                    // The system or the file provider has already removed the copy.
+                } catch {
+                    errorMessage = [errorMessage, PairingStoreError.inboxCleanup.rawValue].compactMap { $0 }.joined(separator: " ")
+                }
+            }
+        }
+        do {
             var coordinationError: NSError?
             var readResult: Result<Data, Error>?
             NSFileCoordinator().coordinate(readingItemAt: url, error: &coordinationError) { readableURL in
                 readResult = Result {
+                    guard try readableURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                        throw PairingStoreError.unreadable
+                    }
                     let handle = try FileHandle(forReadingFrom: readableURL)
                     defer { try? handle.close() }
                     return try handle.read(upToCount: 1_048_577) ?? Data()
@@ -121,12 +144,6 @@ final class PairingStore {
                 throw PairingStoreError.unreadable
             }
             try importData(data, filename: url.lastPathComponent)
-
-            // iOS can hand Parrot its own temporary Inbox copy when opening a shared file.
-            let inbox = URL.documentsDirectory.appending(path: "Inbox", directoryHint: .isDirectory)
-            if url.standardizedFileURL.deletingLastPathComponent().path == inbox.standardizedFileURL.path {
-                try? FileManager.default.removeItem(at: url)
-            }
         } catch {
             errorMessage = error.localizedDescription
         }

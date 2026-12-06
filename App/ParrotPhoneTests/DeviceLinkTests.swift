@@ -20,6 +20,7 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
     private let connectError: DeviceLinkError?
     private let mountError: DeviceLinkError?
     private let modeEnabled: Bool
+    private var threads: [Thread] = []
 
     init(mounted: Bool = true, modeEnabled: Bool = true, connectError: DeviceLinkError? = nil,
          mountError: DeviceLinkError? = nil, faults: [DeviceLinkError?] = [],
@@ -33,6 +34,12 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
     }
 
     var calls: [Call] { lock.withLock { history } }
+    var usesOneBackgroundThread: Bool {
+        lock.withLock {
+            guard let thread = threads.first, !thread.isMainThread else { return false }
+            return threads.allSatisfy { $0 === thread }
+        }
+    }
     var writes: [Coordinate] {
         calls.compactMap { if case .location(let point) = $0 { point } else { nil } }
     }
@@ -71,7 +78,12 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
     }
     func disconnect() { record(.close) }
 
-    private func record(_ call: Call) { lock.withLock { history.append(call) } }
+    private func record(_ call: Call) {
+        lock.withLock {
+            history.append(call)
+            threads.append(Thread.current)
+        }
+    }
 }
 
 @Suite struct DeviceLinkTests {
@@ -90,6 +102,7 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
             #expect(await secondSubscriber.next() == state)
         }
         #expect(ffi.calls == [.close, .connect(.rppairing), .developerMode, .lookup, .mount, .lookup, .open, .close])
+        #expect(ffi.usesOneBackgroundThread)
     }
 
     @Test func lockdownSkipsMountWhenImageIsPresent() async throws {
@@ -232,6 +245,43 @@ private struct ResendClock: Sendable {
         #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 2)
         #expect(ffi.writes == [first, first])
         #expect(await link.status == DeviceLinkError.connectionLost.status)
+    }
+
+    @Test func failedRestoreThrowsAndNeverResendsTheOldPoint() async throws {
+        let ffi = FakeDeviceFFI(clearFaults: [.connectionLost, .connectionLost])
+        let control = IDevicePhoneLocationControl(link: DeviceLink(ffi: ffi), automaticallyResends: false)
+        try await control.connect(pairing: pairing)
+        try await control.setLocation(first)
+
+        await #expect(throws: DeviceLinkError.connectionLost) { try await control.clear() }
+        await #expect(throws: DeviceLinkError.disconnected) { try await control.resendTick(at: first) }
+        #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 2)
+        #expect(ffi.calls.filter { $0 == .clear }.count == 2)
+        #expect(ffi.writes == [first])
+
+        try await control.clear()
+        #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 3)
+        #expect(ffi.calls.filter { $0 == .clear }.count == 3)
+        #expect(ffi.writes == [first])
+    }
+
+    @Test func testingTheConnectionDoesNotReplaceAnActivePairing() async throws {
+        @MainActor final class PairingSource { var file = pairing }
+        let ffi = FakeDeviceFFI()
+        let stored = PairingSource()
+        let control = IDevicePhoneLocationControl(link: DeviceLink(ffi: ffi), loadPairing: { stored.file },
+                                                  automaticallyResends: false)
+        #expect(await control.testConnection() == .ready)
+        try await control.setLocation(first)
+        #expect(await control.reloadPairing() == false)
+
+        stored.file = PairingFile(data: Data([2]), kind: .lockdown, udid: "replacement")
+        #expect(await control.testConnection() == .ready)
+        #expect(!ffi.calls.contains(.connect(.lockdown)))
+        #expect(await control.reloadPairing())
+        #expect(ffi.calls.contains(.connect(.lockdown)))
+        await #expect(throws: DeviceLinkError.disconnected) { try await control.resendTick(at: first) }
+        #expect(ffi.writes == [first])
     }
 
     @Test func testConnectionReadsPairingAndReportsItMissing() async {

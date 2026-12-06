@@ -28,9 +28,9 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
         let parse = pairing.data.withUnsafeBytes { bytes in
             rp_pairing_file_from_bytes(bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count), &record)
         }
+        defer { if let record { rp_pairing_file_free(record) } }
         try check(parse, otherwise: .needsPairing)
         guard let record else { throw .needsPairing }
-        defer { rp_pairing_file_free(record) }
 
         let port = try RemotePairingDiscovery(deviceID: pairing.udid).port()
         guard LoopbackEndpoint.canConnect(port: port) else { throw .needsVPN }
@@ -45,18 +45,20 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
         let parse = pairing.data.withUnsafeBytes { bytes in
             idevice_pairing_file_from_bytes(bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count), &record)
         }
+        defer { if let record { idevice_pairing_file_free(record) } }
         try check(parse, otherwise: .needsPairing)
-        guard let record else { throw .needsPairing }
+        guard let parsedRecord = record else { throw .needsPairing }
+        guard LoopbackEndpoint.canConnect(port: UInt16(LOCKDOWN_PORT)) else { throw .needsVPN }
 
-        // The provider consumes the pairing record. The tunnel retains its own transport.
+        // In idevice 0.1.68, the provider consumes the pairing record only on success.
         var provider: OpaquePointer?
         let result = LoopbackEndpoint.withAddress(port: UInt16(LOCKDOWN_PORT)) { address, _ in
-            idevice_tcp_provider_new(address, record, "Parrot", &provider)
+            idevice_tcp_provider_new(address, parsedRecord, "Parrot", &provider)
         }
+        if result == nil { record = nil }
         defer { if let provider { idevice_provider_free(provider) } }
         try check(result, otherwise: .needsPairing)
         guard let provider else { throw .needsPairing }
-        guard LoopbackEndpoint.canConnect(port: UInt16(LOCKDOWN_PORT)) else { throw .needsVPN }
         try check(tunnel_create_usb(provider, &adapter, &handshake),
                   otherwise: .failure("Parrot couldn’t open the iPhone’s developer tunnel. Check the pairing file and try again."))
     }
@@ -120,12 +122,12 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
 
     private func uniqueChipID() throws(DeviceLinkError) -> UInt64 {
         var lockdown: OpaquePointer?
-        try check(lockdownd_connect_rsd(adapter, handshake, &lockdown), otherwise: .imageUnavailable)
         defer { if let lockdown { lockdownd_client_free(lockdown) } }
+        try check(lockdownd_connect_rsd(adapter, handshake, &lockdown), otherwise: .imageUnavailable)
         var value: plist_t?
+        defer { if let value { plist_free(value) } }
         try check(lockdownd_get_value(lockdown, "UniqueChipID", nil, &value), otherwise: .imageUnavailable)
         guard let value else { throw .imageUnavailable }
-        defer { plist_free(value) }
         var chipID: UInt64 = 0
         plist_get_uint_val(value, &chipID)
         guard chipID != 0 else { throw .imageUnavailable }
@@ -165,7 +167,10 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
         if let remoteServer { remote_server_free(remoteServer) }
         if let imageMounter { image_mounter_free(imageMounter) }
         if let handshake { rsd_handshake_free(handshake) }
-        if let adapter, let error = adapter_close(adapter) { idevice_error_free(error) }
+        if let adapter {
+            if let error = adapter_close(adapter) { idevice_error_free(error) }
+            adapter_free(adapter)
+        }
         simulation = nil
         remoteServer = nil
         imageMounter = nil

@@ -37,6 +37,7 @@ final class PhoneModel {
     private var pendingLocationChanges = 0
     private var locationOperationInProgress = false
     private var locationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var keepAliveSession: UUID?
 
     init(control: PhoneLocationControl, startSpots: StartSpotStore, driver: DriveSimulator,
          settings: AppSettings, keepAlive: KeepAlive? = nil) {
@@ -74,7 +75,7 @@ final class PhoneModel {
         } catch is CancellationError {
             return
         } catch {
-            message = "Couldn't change location."
+            message = (error as? DeviceLinkError)?.localizedDescription ?? "Couldn't change location."
         }
     }
 
@@ -82,49 +83,56 @@ final class PhoneModel {
         try Task.checkCancellation()
         let startSpot = isFaking ? nil : await startSpots.readForFake()
         try Task.checkCancellation()
-        try await control.setLocation(coordinate)
+        try await writePosition(coordinate)
         startSpots.remember(startSpot)
-        current = coordinate
         placeName = name ?? "Custom spot"
         isFaking = true
         message = nil
-        keepAlive?.start(resend: { [weak self] in
+        guard let keepAlive, keepAliveSession == nil else { return }
+        let session = UUID()
+        keepAliveSession = session
+        keepAlive.start(resend: { [weak self] in
             try await self?.resendTick()
         }, interrupted: { [weak self] in
-            Task { [weak self] in await self?.handleKeepAliveInterruption() }
+            Task { [weak self] in await self?.handleKeepAliveInterruption(session: session) }
         })
     }
 
     func restore() async {
         interruptMovement()
+        stopKeepAlive()
         pendingLocationChanges += 1
         defer { pendingLocationChanges -= 1 }
+        await withLocationOperation { await restoreLocation() }
+    }
+
+    func reloadPairing(using control: IDevicePhoneLocationControl) async {
+        pendingLocationChanges += 1
+        defer { pendingLocationChanges -= 1 }
+        await withLocationOperation {
+            guard await control.reloadPairing() else { return }
+            interruptMovement()
+            finishRestore()
+        }
+    }
+
+    private func stopKeepAlive() {
+        keepAliveSession = nil
+        keepAlive?.stop()
+    }
+
+    private func restoreLocation() async {
+        stopKeepAlive()
         do {
-            try await withLocationOperation {
-                try await control.clear()
-                finishRestore()
-            }
+            try await control.clear()
+            finishRestore()
         } catch {
             message = "Couldn't restore your real location. Try Restore again."
         }
     }
 
-    func reloadPairing(using control: IDevicePhoneLocationControl) async {
-        interruptMovement()
-        pendingLocationChanges += 1
-        defer { pendingLocationChanges -= 1 }
-        await withLocationOperation {
-            guard !Task.isCancelled else { return }
-            if isFaking {
-                await control.disconnect()
-                finishRestore()
-            }
-            await control.reloadPairing()
-        }
-    }
-
     private func finishRestore() {
-        keepAlive?.stop()
+        stopKeepAlive()
         startSpots.clear()
         isFaking = false
         current = nil
@@ -144,10 +152,15 @@ final class PhoneModel {
         }
     }
 
-    private func handleKeepAliveInterruption() async {
-        guard isFaking, pendingLocationChanges == 0 else { return }
-        await restore()
-        if !isFaking { message = KeepAlive.interruptionMessage }
+    private func handleKeepAliveInterruption(session: UUID) async {
+        pendingLocationChanges += 1
+        defer { pendingLocationChanges -= 1 }
+        await withLocationOperation {
+            guard keepAliveSession == session else { return }
+            interruptMovement()
+            await restoreLocation()
+            if !isFaking { message = KeepAlive.interruptionMessage }
+        }
     }
 
     private func interruptMovement() {
@@ -224,7 +237,7 @@ final class PhoneModel {
             } catch is CancellationError {
                 return
             } catch {
-                message = "Couldn't change location."
+                message = (error as? DeviceLinkError)?.localizedDescription ?? "Couldn't change location."
                 resetJoystick()
             }
             if !Task.isCancelled, actualSpeed == 0, magnitude <= JoystickMath.deadZone { stopMoveLoop() }
@@ -232,8 +245,15 @@ final class PhoneModel {
     }
 
     private func writePosition(_ coordinate: Coordinate) async throws {
-        try await control.setLocation(coordinate)
-        current = coordinate
+        do {
+            try await control.setLocation(coordinate)
+            current = coordinate
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            stopKeepAlive()
+            throw error
+        }
     }
 
     private func startMoveLoop() {

@@ -26,6 +26,7 @@ final class KeepAlive {
     private var resend: (@MainActor () async throws -> Void)?
     private var interrupted: (@MainActor () -> Void)?
     private var nextTick: ContinuousClock.Instant?
+    private var resendDeadline: ContinuousClock.Instant?
     private var watchdogExpiry: ContinuousClock.Instant?
     private var isBackgrounded = false
     private var requestedNotifications = false
@@ -36,10 +37,7 @@ final class KeepAlive {
         self.now = now
     }
 
-    deinit {
-        timer?.cancel()
-        resendTask?.cancel()
-    }
+    isolated deinit { stop() }
 
     func start(resend: @escaping @MainActor () async throws -> Void, interrupted: @escaping @MainActor () -> Void) {
         guard session == nil else { return }
@@ -78,6 +76,7 @@ final class KeepAlive {
         resend = nil
         interrupted = nil
         nextTick = nil
+        resendDeadline = nil
         watchdogExpiry = nil
         runtime.cancelScheduledNotification()
         runtime.stop()
@@ -105,8 +104,13 @@ final class KeepAlive {
             interrupt(session: id, notify: false)
             return
         }
+        if let resendDeadline, now >= resendDeadline {
+            interrupt(session: id)
+            return
+        }
         guard resendTask == nil, let nextTick, now >= nextTick - .milliseconds(150), let resend else { return }
         self.nextTick = now.advanced(by: interval)
+        resendDeadline = now.advanced(by: .seconds(Self.suspensionDelay))
         resendTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
             do {
@@ -116,6 +120,7 @@ final class KeepAlive {
             }
             guard let self, session == id else { return }
             resendTask = nil
+            resendDeadline = nil
             refreshWatchdog()
         }
     }
@@ -140,7 +145,7 @@ final class KeepAlive {
 @MainActor
 private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocationManagerDelegate, UNUserNotificationCenterDelegate {
     private let notifications = UNUserNotificationCenter.current()
-    private let watchdogID = "parrot-faking-watchdog"
+    private var watchdogID: String?
     private var manager: CLLocationManager?
     private var player: AVAudioPlayer?
     private var audioIsActive = false
@@ -218,12 +223,29 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
         let content = UNMutableNotificationContent()
         content.body = KeepAlive.interruptionMessage
         let trigger = seconds.map { UNTimeIntervalNotificationTrigger(timeInterval: $0, repeats: false) }
-        let request = UNNotificationRequest(identifier: seconds == nil ? UUID().uuidString : watchdogID,
-                                            content: content, trigger: trigger)
-        notifications.add(request, withCompletionHandler: nil)
+        let id = UUID().uuidString
+        let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
+        guard seconds != nil else {
+            notifications.add(request, withCompletionHandler: nil)
+            return
+        }
+
+        cancelScheduledNotification()
+        watchdogID = id
+        notifications.add(request) { [weak self] error in
+            guard error == nil else { return }
+            Task { @MainActor in
+                // An add can complete after Stop or after another heartbeat replaced it.
+                if self?.watchdogID != id {
+                    UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
+                }
+            }
+        }
     }
 
     func cancelScheduledNotification() {
+        guard let watchdogID else { return }
+        self.watchdogID = nil
         notifications.removePendingNotificationRequests(withIdentifiers: [watchdogID])
     }
 

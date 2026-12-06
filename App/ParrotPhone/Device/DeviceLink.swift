@@ -103,7 +103,7 @@ actor DeviceLink {
         listeners.removeValue(forKey: id)
     }
 
-    func connect(pairing: PairingFile) async throws {
+    func connect(pairing: PairingFile) throws {
         try Task.checkCancellation()
         closeTunnel()
         publish(.disconnected)
@@ -118,7 +118,7 @@ actor DeviceLink {
         }
     }
 
-    func ensureDeveloperImageMounted() async throws {
+    func ensureDeveloperImageMounted() throws {
         guard tunnelOpen else { throw DeviceLinkError.disconnected }
         do throws(DeviceLinkError) {
             try prepareLocationSimulation()
@@ -141,13 +141,14 @@ actor DeviceLink {
         publish(.ready)
     }
 
-    func setLocation(_ coordinate: Coordinate) async throws {
+    func setLocation(_ coordinate: Coordinate) throws {
+        try Task.checkCancellation()
         guard (-90...90).contains(coordinate.latitude),
               (-180...180).contains(coordinate.longitude) else { throw DeviceLinkError.invalidCoordinate }
         try performLocationCommand { () throws(DeviceLinkError) in try ffi.setLocation(coordinate) }
     }
 
-    func clear() async throws {
+    func clear() throws {
         try performLocationCommand { () throws(DeviceLinkError) in try ffi.clear() }
     }
 
@@ -156,13 +157,8 @@ actor DeviceLink {
         do {
             try command()
         } catch {
-            switch error {
-            case .connectionLost, .needsPairing, .needsVPN, .needsDeveloperMode:
-                closeTunnel()
-                publish(error.status)
-            default:
-                break
-            }
+            closeTunnel()
+            publish(error.status)
             throw error
         }
     }

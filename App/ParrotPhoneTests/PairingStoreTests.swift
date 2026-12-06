@@ -136,6 +136,38 @@ private func simulatorHostHasKeychainAccess() -> Bool {
         #expect(try store.load() == nil)
     }
 
+    @Test func inboxCopiesAreRemovedEvenWhenValidationOrKeychainFails() throws {
+        let files = FileManager.default
+        let inbox = URL.documentsDirectory.appending(path: "Inbox", directoryHint: .isDirectory)
+        try files.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let inboxCopy = inbox.appending(path: "\(UUID()).rppairing")
+        let outsideCopy = URL.temporaryDirectory.appending(path: "\(UUID()).rppairing")
+        defer {
+            try? files.removeItem(at: inboxCopy)
+            try? files.removeItem(at: outsideCopy)
+        }
+        let keychain = MemoryPairingKeychain()
+        let store = PairingStore(keychain: keychain)
+
+        try Data("invalid".utf8).write(to: inboxCopy)
+        store.importFile(at: inboxCopy)
+        #expect(store.errorMessage == PairingStoreError.invalid.rawValue)
+        #expect(!files.fileExists(atPath: inboxCopy.path))
+
+        let valid = try encode(remote)
+        keychain.failWrites = true
+        try valid.write(to: inboxCopy)
+        store.importFile(at: inboxCopy)
+        #expect(store.errorMessage == PairingStoreError.keychain.rawValue)
+        #expect(!files.fileExists(atPath: inboxCopy.path))
+
+        keychain.failWrites = false
+        try valid.write(to: outsideCopy)
+        store.importFile(at: outsideCopy)
+        #expect(store.errorMessage == nil && keychain.item?.data == valid)
+        #expect(files.fileExists(atPath: outsideCopy.path))
+    }
+
     @Test(.enabled(if: simulatorHostHasKeychainAccess(), "The simulator host needs an application identifier entitlement."))
     func simulatorKeychainStoresRawBytesAndDeviceOnlyAccessibility() throws {
         let service = "app.parrot.tests.pairing.\(UUID().uuidString)"
