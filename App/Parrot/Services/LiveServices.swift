@@ -46,7 +46,8 @@ enum ServiceFactory {
         let estimator = LocalSignalEstimator(towers: store)
         let planner = ValhallaRoutePlanner()
         return Services(location: location, tunnel: tunnel, routePlanner: planner,
-                        routePlayer: RoutePlayer(locationService: location, planner: PrivacyGatedPlanner(roads: planner)),
+                        routePlayer: RoutePlayer(locationService: location, planner: PrivacyGatedPlanner(roads: planner),
+                                                 signalEstimator: estimator),
                         signalEstimator: estimator, cellTowers: store, testTowerToken: testTowerToken)
     }
 }

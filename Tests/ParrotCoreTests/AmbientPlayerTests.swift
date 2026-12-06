@@ -18,6 +18,45 @@ actor AmbientFakePlanner: RoutePlanner {
     }
 }
 
+/// A planner that holds every request until the test releases it, ignoring cancellation.
+actor BlockingPlanner: RoutePlanner {
+    private(set) var requests = 0
+    private(set) var active = 0
+    private(set) var maxActive = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
+        requests += 1
+        active += 1
+        maxActive = max(maxActive, active)
+        await withCheckedContinuation { waiting.append($0) }
+        active -= 1
+        return fakeRoadRoute(AmbientPlanRequest(id: 0, mode: mode, waypoints: waypoints), detour: 10)
+    }
+
+    func releaseAll() {
+        let all = waiting
+        waiting = []
+        all.forEach { $0.resume() }
+    }
+}
+
+struct FixedSignalEstimator: SignalEstimator {
+    let level: SignalLevel
+    func annotate(_ route: PlannedRoute) async -> PlannedRoute {
+        var route = route
+        route.segments = route.segments.map { var s = $0; s.signalEstimate = level; return s }
+        return route
+    }
+}
+
+final class TestNow: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Duration.zero
+    func now() -> Duration { lock.withLock { value } }
+    func advance(_ by: Duration) { lock.withLock { value += by } }
+}
+
 private actor ActivityLog {
     private(set) var values: [AmbientActivity?] = []
     func add(_ value: AmbientActivity?) { values.append(value) }
@@ -141,6 +180,91 @@ struct AmbientPlayerTests {
         // Every second is one tick; writes happen only on ticks that were not lagging.
         #expect(await service.calls.count <= ticks - lagging + 1)
         #expect(await service.maxInFlight == 1)
+    }
+
+    private func drive(_ tick: @escaping @Sendable () async -> Bool, ticks: Int) async throws {
+        for _ in 0..<ticks {
+            _ = await tick()
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    @Test func plannerRequestsAreRateLimitedInRealTimeAcrossSessions() async throws {
+        let planner = AmbientFakePlanner()
+        let now = TestNow()
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: MovementLocationFake(), planner: planner, seed: 6,
+                                 realNow: { now.now() }) { clock.yield($0) }
+        let area = WanderArea(center: wanderCenter, radiusMeters: 400, mode: .walk)
+        let target = PlaybackTarget.preview(timeScale: 20)
+        var driver = ticks.makeAsyncIterator()
+        await player.startAmbient(.wander(area), settings: .init(gpsWobble: false), target: target)
+        let first = try #require(await driver.next())
+        // Thousands of simulated seconds pass, but real time stands still: one request only.
+        try await drive(first, ticks: 600)
+        #expect(await planner.requests.count == 1)
+        // Stop/Start cannot bypass the gap.
+        await player.stop()
+        await player.startAmbient(.wander(area), settings: .init(gpsWobble: false), target: target)
+        let second = try #require(await driver.next())
+        try await drive(second, ticks: 300)
+        #expect(await planner.requests.count == 1)
+        // After 20 real seconds the next request goes out.
+        now.advance(.seconds(20))
+        try await drive(second, ticks: 50)
+        #expect(await planner.requests.count == 2)
+        await player.stop()
+    }
+
+    @Test func aCancelledPlannerRequestIsAwaitedBeforeTheNextOne() async throws {
+        let planner = BlockingPlanner()
+        let now = TestNow()
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: MovementLocationFake(), planner: planner, seed: 6,
+                                 realNow: { now.now() }) { clock.yield($0) }
+        let area = WanderArea(center: wanderCenter, radiusMeters: 400, mode: .walk)
+        let target = PlaybackTarget.preview(timeScale: 20)
+        var driver = ticks.makeAsyncIterator()
+        await player.startAmbient(.wander(area), settings: .init(gpsWobble: false), target: target)
+        let first = try #require(await driver.next())
+        try await drive(first, ticks: 20)
+        #expect(await planner.requests == 1)
+        await player.stop()
+        now.advance(.seconds(60))
+        await player.startAmbient(.wander(area), settings: .init(gpsWobble: false), target: target)
+        let second = try #require(await driver.next())
+        try await drive(second, ticks: 100)
+        #expect(await planner.requests == 1)
+        #expect(await planner.maxActive == 1)
+        // The person keeps moving about meanwhile instead of freezing.
+        await planner.releaseAll()
+        try await Task.sleep(for: .milliseconds(50))
+        try await drive(second, ticks: 100)
+        #expect(await planner.requests == 2)
+        #expect(await planner.maxActive == 1)
+        await planner.releaseAll()
+        await player.stop()
+    }
+
+    @Test func plannedWanderLegsAndHousesUseTheSignalEstimator() async throws {
+        let planner = AmbientFakePlanner()
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: MovementLocationFake(), planner: planner, seed: 6,
+                                 signalEstimator: FixedSignalEstimator(level: .one)) { clock.yield($0) }
+        let target = PlaybackTarget.preview(timeScale: 20)
+        var driver = ticks.makeAsyncIterator()
+        await player.startAmbient(.wander(WanderArea(center: wanderCenter, radiusMeters: 400, mode: .walk)),
+                                  settings: .init(gpsWobble: false, signal: .auto), target: target)
+        let tick = try #require(await driver.next())
+        var bars: Set<SignalLevel> = []
+        var samples = player.samples.makeAsyncIterator()
+        for _ in 0..<400 {
+            _ = await tick()
+            try await Task.sleep(for: .milliseconds(1))
+            if let sample = await samples.next() { bars.insert(sample.signalLevel) }
+        }
+        #expect(bars == [.one], "\(bars)")
+        await player.stop()
     }
 
     private func waitUntil(_ condition: () async -> Bool) async throws {

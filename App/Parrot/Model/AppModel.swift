@@ -392,6 +392,7 @@ final class AppModel {
         startListening()
         if case .failed = route.playbackState { await route.stop() }
         guard !quitting else { return }
+        guard !phoneMayStillBeFake else { lastError = Self.restoreBeforePreview; return }
         await route.start(target: .preview(timeScale: Double(route.previewSpeed.rawValue)))
     }
 
@@ -417,6 +418,15 @@ final class AppModel {
         await route.start(target: .phone(udid: phone.id))
     }
 
+    static let restoreBeforePreview = ParrotError(
+        code: "restore_before_preview",
+        message: "Restore your iPhone's real location first, then try Preview.")
+
+    /// True when a phone may still be showing a fake location, so Preview must wait for Restore.
+    private var phoneMayStillBeFake: Bool {
+        heldLocation != nil && (locationUncertainty != nil || route.failedPhoneRoute)
+    }
+
     func previewAmbient(_ kind: AmbientKind) async {
         guard !quitting, !spoofState.isBusy, !startingPhoneRoute, route.canBeginAmbient,
               let plan = ambient.plan(for: kind) else { return }
@@ -425,6 +435,7 @@ final class AppModel {
         guard !quitting else { return }
         await route.stop()
         guard !quitting else { return }
+        guard !phoneMayStillBeFake else { lastError = Self.restoreBeforePreview; return }
         await route.startAmbient(plan, target: .preview(timeScale: Double(route.previewSpeed.rawValue)))
     }
 

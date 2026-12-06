@@ -57,6 +57,12 @@ public actor RoutePlayer: RoutePlaying {
     private let seed: UInt64
     private let previewClock: @Sendable (@escaping @Sendable () async -> Bool) async -> Void
     private let planner: (any RoutePlanner)?
+    private let signalEstimator: (any SignalEstimator)?
+    private let realNow: @Sendable () -> Duration
+    /// Real-time minimum between Wander planner requests, kept across sessions.
+    static let minimumPlannerGap = Duration.seconds(20)
+    private var lastPlannerRequest: Duration?
+    private var planSerial = 0
     private let activityContinuation: AsyncStream<AmbientActivity?>.Continuation
     private var ambient: (any AmbientSource)?
     private var planTask: Task<Void, Never>?
@@ -81,16 +87,26 @@ public actor RoutePlayer: RoutePlaying {
     private var unreportedWriteUncertainty = false
     private var transition = UUID()
 
-    public init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil) {
-        self.init(locationService: locationService, planner: planner, seed: seed) { tick in
+    public init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
+                signalEstimator: (any SignalEstimator)? = nil) {
+        self.init(locationService: locationService, planner: planner, seed: seed,
+                  signalEstimator: signalEstimator) { tick in
             await Self.runClock(every: .milliseconds(100), tick: tick)
         }
     }
 
     init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
+         signalEstimator: (any SignalEstimator)? = nil, realNow: (@Sendable () -> Duration)? = nil,
          previewClock: @escaping @Sendable (@escaping @Sendable () async -> Bool) async -> Void) {
         self.locationService = locationService
         self.planner = planner
+        self.signalEstimator = signalEstimator
+        if let realNow {
+            self.realNow = realNow
+        } else {
+            let origin = ContinuousClock.now
+            self.realNow = { origin.duration(to: ContinuousClock.now) }
+        }
         self.seed = seed ?? UInt64.random(in: .min ... .max)
         self.previewClock = previewClock
         (samples, sampleContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -140,10 +156,12 @@ public actor RoutePlayer: RoutePlaying {
         failedPhoneRoute = nil
         var newAmbient: (any AmbientSource)?
         if case let .ambient(plan) = content {
+            let signal = await startingSignal(for: plan)
+            guard transition == operation else { return }
             do throws(ParrotError) {
                 newAmbient = try AmbientFactory.make(
                     plan: plan, settings: settings, seed: seed, start: ambientStart ?? Date(),
-                    hasPlanner: planner != nil
+                    hasPlanner: planner != nil, signal: signal
                 )
             } catch {
                 publishActivity(nil)
@@ -485,8 +503,8 @@ public actor RoutePlayer: RoutePlaying {
         generation = nil
         simulator = nil
         ambient = nil
+        // Cancelled, but kept until it ends so a new request never overlaps it.
         planTask?.cancel()
-        planTask = nil
         publishActivity(nil)
         delivery.revokeOutstanding()
         acknowledgedSession = nil
@@ -510,23 +528,51 @@ public actor RoutePlayer: RoutePlaying {
     private func afterAmbientAdvance(id: UUID) {
         guard let ambient else { return }
         publishActivity(ambient.activity)
-        guard planTask == nil, let planner, let request = ambient.takeRequest() else { return }
+        guard planTask == nil, let planner else { return }
+        // Real-time gate: the source keeps its request until the gap has passed, and the
+        // person keeps lingering meanwhile.
+        let now = realNow()
+        if let last = lastPlannerRequest, now - last < Self.minimumPlannerGap { return }
+        guard let request = ambient.takeRequest() else { return }
+        lastPlannerRequest = now
+        planSerial += 1
+        let serial = planSerial
+        let estimator = signalEstimator
         planTask = Task { [weak self] in
             let result: Result<PlannedRoute, ParrotError>
             do throws(ParrotError) {
-                result = .success(try await planner.plan(mode: request.mode, waypoints: request.waypoints))
+                var route = try await planner.plan(mode: request.mode, waypoints: request.waypoints)
+                if let estimator, !Task.isCancelled { route = await estimator.annotate(route) }
+                result = .success(route)
             } catch {
                 result = .failure(error)
             }
-            await self?.ambientPlanned(result, request: request.id, id: id)
+            await self?.ambientPlanned(result, request: request.id, id: id, serial: serial)
         }
     }
 
-    private func ambientPlanned(_ result: Result<PlannedRoute, ParrotError>, request: Int, id: UUID) {
-        guard generation == id else { return }
-        planTask = nil
-        guard !Task.isCancelled else { return }
+    private func ambientPlanned(_ result: Result<PlannedRoute, ParrotError>, request: Int, id: UUID, serial: Int) {
+        if planSerial == serial { planTask = nil }
+        guard generation == id, !Task.isCancelled else { return }
         ambient?.deliver(result, request: request)
+    }
+
+    /// The signal where an ambient session begins (a tiny route there), or nil for the default.
+    private func startingSignal(for plan: AmbientPlan) async -> SignalLevel? {
+        guard let signalEstimator else { return nil }
+        let spot: Coordinate?
+        let mode: TravelMode
+        switch plan {
+        case let .wander(area):
+            spot = area.center
+            mode = area.mode == .drive ? .walk : area.mode
+        case let .house(area):
+            spot = area.outline.first { $0.isValid }
+            mode = .walk
+        }
+        guard let spot else { return nil }
+        let tiny = AmbientRoutes.straight(mode: mode, points: [spot, spot])
+        return await signalEstimator.annotate(tiny).segments.first?.signalEstimate
     }
 
     private func updateState(_ newState: PlaybackState) {

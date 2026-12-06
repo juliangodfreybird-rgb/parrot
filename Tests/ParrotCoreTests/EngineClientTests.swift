@@ -86,9 +86,24 @@ import Testing
                 progress.withLock { $0.append(fraction) }
             }
             #expect(progress.withLock { $0 } == [nil, 0.5])
-            await client.shutdown()
-            let events = await recordedEvents(client)
-            #expect(events.contains(.sessionLost(udid: "events", session: session, reason: "Cable disconnected.")))
+            // Wait (bounded) for both events instead of assuming they arrived before shutdown.
+            let lost = EngineEvent.sessionLost(udid: "events", session: session, reason: "Cable disconnected.")
+            let wanted: [EngineEvent] = [lost, .log("Fake helper diagnostic")]
+            let collector = Task { () -> [EngineEvent] in
+                var seen: [EngineEvent] = []
+                for await event in client.events {
+                    seen.append(event)
+                    if wanted.allSatisfy({ seen.contains($0) }) { break }
+                }
+                return seen
+            }
+            let timeout = Task {
+                try? await Task.sleep(for: .seconds(10))
+                collector.cancel()
+            }
+            let events = await collector.value
+            timeout.cancel()
+            #expect(events.contains(lost))
             #expect(events.contains(.log("Fake helper diagnostic")))
         }
     }

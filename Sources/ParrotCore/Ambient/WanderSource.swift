@@ -36,12 +36,14 @@ final class WanderSource: AmbientSource {
     private var phase = Phase.waiting
     private var pending: Pending?
     private var clock = 0.0
+    private var waitingShuffle = 30.0
     private var anchor: Coordinate
     private var lastRequestClock: Double?
     private var nextRequestID = 1
     private var outbox: AmbientPlanRequest?
 
-    init(area: WanderArea, settings: MovementSettings, seed: UInt64, start: Date, hasPlanner: Bool) throws(ParrotError) {
+    init(area: WanderArea, settings: MovementSettings, seed: UInt64, start: Date, hasPlanner: Bool,
+         signal: SignalLevel? = nil) throws(ParrotError) {
         guard area.mode != .drive else {
             throw ParrotError(code: "wander_no_driving", message:
                 "Wander is for walking or biking. Choose Walk or Bike to wander around an area.")
@@ -53,14 +55,18 @@ final class WanderSource: AmbientSource {
         let range = WanderArea.radiusRange
         area.radiusMeters = area.radiusMeters.isFinite
             ? min(range.upperBound, max(range.lowerBound, area.radiusMeters)) : range.lowerBound
-        area.favorites = area.favorites.filter { $0.coordinate.isValid }
+        // Favourites outside the circle are ignored so the person never leaves the area.
+        let center = area.center, radius = area.radiusMeters
+        area.favorites = area.favorites.filter {
+            $0.coordinate.isValid && MovementGeodesy.distance(from: center, to: $0.coordinate) <= radius
+        }
         self.area = area
         self.start = start
         self.hasPlanner = hasPlanner
         legLimit = area.mode == .walk ? 1_500 : 4_000
         random = SplitMix64(state: seed ^ 0x57414E4445520001)
         anchor = area.center
-        motion = AmbientMotion(mode: area.mode, at: area.center, settings: settings, seed: seed ^ 0x1234_5678)
+        motion = AmbientMotion(mode: area.mode, at: area.center, settings: settings, seed: seed ^ 0x1234_5678, signal: signal)
     }
 
     // MARK: AmbientSource
@@ -94,12 +100,23 @@ final class WanderSource: AmbientSource {
         var sample = motion.advance(by: dt, clock: clock)
         switch phase {
         case .waiting:
-            if pending?.route != nil { startMoving() }
+            if pending?.route != nil {
+                startMoving()
+            } else if clock >= waitingShuffle {
+                // Waiting on a route (or the rate limit): keep fidgeting rather than freezing.
+                shuffle()
+                waitingShuffle = clock + random.uniform(in: 20...75)
+            }
         case let .moving(destination):
             if sample.finished { arrive(at: destination) }
         case let .lingering(_, until, nextShuffle):
             if clock >= until {
-                if pending?.route != nil { startMoving() } else { phase = .waiting }
+                if pending?.route != nil {
+                    startMoving()
+                } else {
+                    phase = .waiting
+                    waitingShuffle = clock + random.uniform(in: 20...75)
+                }
             } else if clock >= nextShuffle {
                 shuffle()
             }

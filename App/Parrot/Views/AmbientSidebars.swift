@@ -201,6 +201,13 @@ struct HouseSidebar: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if ambient.houseOutlineIsTooBig {
+                Label(Self.tooBigMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack {
                 Button {
                     ambient.undoCorner()
@@ -251,6 +258,8 @@ struct HouseSidebar: View {
             }
         }
     }
+
+    static let tooBigMessage = "That outline is too big for a house. Outline just the building (up to about 200 m across)."
 
     private var outlineHelp: String {
         switch ambient.houseOutline.count {
@@ -339,6 +348,7 @@ struct AmbientPlaybackControls: View {
             .accessibilityHint(model.phoneRouteUnavailable ?? "Start this on your iPhone.")
             if !canStart {
                 Text(kind == .wander ? "Click the map to set the middle of the area first."
+                     : model.ambient.houseOutlineIsTooBig ? HouseSidebar.tooBigMessage
                      : "Outline the house with at least 3 corners first.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

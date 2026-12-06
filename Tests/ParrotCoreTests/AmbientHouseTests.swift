@@ -165,4 +165,27 @@ struct AmbientHouseTests {
         let b = try HouseSource(area: HouseArea(outline: lOutline), settings: .init(), seed: 99, start: noon)
         #expect(run(a, seconds: 3_600) == run(b, seconds: 3_600))
     }
+
+    @Test func oversizedOrOverComplicatedOutlinesAreRefused() throws {
+        func refused(_ outline: [Coordinate]) {
+            do {
+                _ = try HouseSource(area: HouseArea(outline: outline), settings: .init(), seed: 1, start: houseTime(hour: 12))
+                Issue.record("The outline should be refused.")
+            } catch {
+                let failure = error as? ParrotError
+                #expect(failure?.code == "house_bad_outline")
+                #expect(failure?.message.contains("too big") == true)
+            }
+        }
+        refused([houseOrigin, houseCorner(300, 0), houseCorner(300, 20), houseCorner(0, 20)])
+        let many = (0..<80).map { i -> Coordinate in
+            let angle = Double(i) / 80 * 2 * .pi
+            return houseCorner(10 * cos(angle), 10 * sin(angle))
+        }
+        refused(many)
+        // A big-but-allowed house still builds and searches quickly.
+        let source = try HouseSource(area: HouseArea(outline: [houseOrigin, houseCorner(180, 0), houseCorner(180, 150), houseCorner(0, 150)]),
+                                     settings: .init(gpsWobble: false), seed: 1, start: houseTime(hour: 12))
+        _ = run(source, seconds: 600)
+    }
 }

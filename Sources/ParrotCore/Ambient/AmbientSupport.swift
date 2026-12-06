@@ -26,13 +26,15 @@ extension AmbientSource {
 
 enum AmbientFactory {
     static func make(
-        plan: AmbientPlan, settings: MovementSettings, seed: UInt64, start: Date, hasPlanner: Bool
+        plan: AmbientPlan, settings: MovementSettings, seed: UInt64, start: Date, hasPlanner: Bool,
+        signal: SignalLevel? = nil
     ) throws(ParrotError) -> any AmbientSource {
         switch plan {
         case let .wander(area):
-            try WanderSource(area: area, settings: settings, seed: seed, start: start, hasPlanner: hasPlanner)
+            try WanderSource(area: area, settings: settings, seed: seed, start: start, hasPlanner: hasPlanner,
+                              signal: signal)
         case let .house(area):
-            try HouseSource(area: area, settings: settings, seed: seed, start: start)
+            try HouseSource(area: area, settings: settings, seed: seed, start: start, signal: signal)
         }
     }
 }
@@ -49,28 +51,43 @@ struct AmbientMotion {
     private var lastSimDistance = 0.0
     private(set) var position: Coordinate
     private(set) var lastSample: MovementSample?
+    /// Signal for stretches that have no estimate of their own (shuffles, holds, straight hops).
+    private var baseSignal: SignalLevel?
+    private var holding = true
 
-    init(mode: TravelMode, at position: Coordinate, settings: MovementSettings, seed: UInt64) {
+    init(mode: TravelMode, at position: Coordinate, settings: MovementSettings, seed: UInt64,
+         signal: SignalLevel? = nil) {
         self.mode = mode
+        baseSignal = signal
         userSettings = settings
         self.position = position
-        simulator = AmbientMotion.holdSimulator(mode: mode, at: position, settings: settings, factor: 1, seed: seed)
+        simulator = AmbientMotion.holdSimulator(
+            mode: mode, at: position, settings: settings, factor: 1, seed: seed, signal: signal)
     }
 
     /// Stay where we are (finished simulator: holds with wobble and signal lag).
     mutating func hold(seed: UInt64) {
-        begin(AmbientMotion.holdSimulator(mode: mode, at: position, settings: userSettings, factor: 1, seed: seed),
-              factor: 1)
+        begin(AmbientMotion.holdSimulator(mode: mode, at: position, settings: userSettings, factor: 1, seed: seed, signal: baseSignal),
+              factor: 1, holding: true)
     }
 
     mutating func move(route: PlannedRoute, speedFactor: Double, seed: UInt64) {
         let settings = AmbientMotion.effective(userSettings, factor: speedFactor)
-        begin(MovementSimulator(route: route, settings: settings, seed: seed), factor: speedFactor)
+        var route = route
+        if let known = route.segments.last(where: { $0.signalEstimate != nil })?.signalEstimate { baseSignal = known }
+        if let baseSignal {
+            for index in route.segments.indices where route.segments[index].signalEstimate == nil {
+                route.segments[index].signalEstimate = baseSignal
+            }
+        }
+        begin(MovementSimulator(route: route, settings: settings, seed: seed), factor: speedFactor, holding: false)
     }
 
     mutating func update(settings: MovementSettings) {
         userSettings = settings
-        simulator.update(settings: AmbientMotion.effective(settings, factor: speedFactor))
+        simulator.update(settings: holding
+            ? AmbientMotion.holdSettings(settings, factor: speedFactor, signal: baseSignal)
+            : AmbientMotion.effective(settings, factor: speedFactor))
     }
 
     /// `clock` is the session's simulated seconds, which replaces the simulator's own.
@@ -84,11 +101,19 @@ struct AmbientMotion {
         return sample
     }
 
-    private mutating func begin(_ next: MovementSimulator, factor: Double) {
+    private mutating func begin(_ next: MovementSimulator, factor: Double, holding: Bool) {
+        self.holding = holding
         distanceBase += lastSimDistance
         lastSimDistance = 0
         simulator = next
         speedFactor = factor
+    }
+
+    /// A hold has no stretch to estimate from, so automatic signal uses the last known level.
+    private static func holdSettings(_ settings: MovementSettings, factor: Double, signal: SignalLevel?) -> MovementSettings {
+        var result = effective(settings, factor: factor)
+        if case .auto = result.signal, let signal { result.signal = .manual(signal) }
+        return result
     }
 
     private static func effective(_ settings: MovementSettings, factor: Double) -> MovementSettings {
@@ -101,14 +126,16 @@ struct AmbientMotion {
     }
 
     private static func holdSimulator(
-        mode: TravelMode, at position: Coordinate, settings: MovementSettings, factor: Double, seed: UInt64
+        mode: TravelMode, at position: Coordinate, settings: MovementSettings, factor: Double, seed: UInt64,
+        signal: SignalLevel?
     ) -> MovementSimulator {
         let route = PlannedRoute(
             mode: mode, waypoints: [position, position], path: [position, position],
-            segments: [RouteSegment(startIndex: 0, endIndex: 1, typicalSpeedMps: nil, roadKind: .footpath)],
+            segments: [RouteSegment(startIndex: 0, endIndex: 1, typicalSpeedMps: nil, roadKind: .footpath,
+                                    signalEstimate: signal)],
             distanceMeters: 0, expectedDuration: 0, source: .straightLine
         )
-        return MovementSimulator(route: route, settings: effective(settings, factor: factor), seed: seed)
+        return MovementSimulator(route: route, settings: holdSettings(settings, factor: factor, signal: signal), seed: seed)
     }
 }
 

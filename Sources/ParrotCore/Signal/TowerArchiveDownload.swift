@@ -116,7 +116,6 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
             guard let http = response as? HTTPURLResponse else { throw CellTowerIndex.invalidExport }
             switch http.statusCode {
             case 401, 403: throw OpenCellIDStore.badToken
-            case 404: throw OpenCellIDStore.missingArchive
             case 429: throw OpenCellIDStore.dailyLimit
             case 200:
                 let type = http.mimeType?.lowercased() ?? ""
@@ -210,8 +209,9 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
             text.contains("invalid api key") || text.contains("invalid key") {
             return OpenCellIDStore.badToken
         }
-        // Only an explicit structured code may skip an MCC; free text never does.
-        if structured ? text == "file not found" : reason.trimmingCharacters(in: .whitespacesAndNewlines) == "FILE_NOT_FOUND" { return OpenCellIDStore.missingArchive }
+        // Only an explicit structured JSON "file not found" may skip an MCC. Bare statuses,
+        // HTML/plain pages and free text never do; they fall through to the server error.
+        if structured, text == "file not found" { return OpenCellIDStore.missingArchive }
         return nil
     }
 }

@@ -203,7 +203,13 @@ struct SignalStoreTests {
         (.http(200, Data("Daily download limit reached".utf8)), "tower_daily_limit"),
         (.failure(.notConnectedToInternet), "tower_offline"),
         (.diskFull, "tower_disk_full"),
-        (.http(200, Data([0x1f, 0x8b, 0x08, 0, 0])), "tower_invalid_export")
+        (.http(200, Data([0x1f, 0x8b, 0x08, 0, 0])), "tower_invalid_export"),
+        // A bare or non-JSON 404 is not proof that one MCC is missing, so the whole country fails.
+        (.http(404, Data()), "tower_server_error"),
+        (.http(404, Data("<html><body>Not Found</body></html>".utf8)), "tower_server_error"),
+        (.json(404, #"{"status":"error","message":"Exports are being generated"}"#), "tower_server_error"),
+        (.http(404, Data("FILE_NOT_FOUND".utf8)), "tower_server_error"),
+        (.http(200, Data("FILE_NOT_FOUND".utf8)), "tower_server_error")
     ])
     fileprivate func reportsPlainEnglishErrorsWithoutLeakingTheToken(_ response: TowerStub.Response, _ code: String) async throws {
         try await withStore { store, stub, directory in
@@ -224,10 +230,9 @@ struct SignalStoreTests {
     }
 
     @Test(arguments: [
-        TowerStub.Response.http(404, Data()),
+        TowerStub.Response.json(404, #"{"status":"error","message":"FILE_NOT_FOUND"}"#),
         .json(200, #"{"status":"error","message":"FILE_NOT_FOUND"}"#),
-        .json(400, #"{"status":"error","code":"FILE_NOT_FOUND","message":"The requested archive is unavailable"}"#),
-        .http(200, Data("FILE_NOT_FOUND".utf8))
+        .json(400, #"{"status":"error","code":"FILE_NOT_FOUND","message":"The requested archive is unavailable"}"#)
     ])
     fileprivate func skipsMissingMCCAndInstallsTheRest(_ response: TowerStub.Response) async throws {
         try await withStore { store, stub, _ in
@@ -248,7 +253,7 @@ struct SignalStoreTests {
     @Test func missingEveryMCCShowsTheNoDataReason() async throws {
         try await withStore { store, stub, directory in
             try await store.setToken(stub.token)
-            stub.set(.http(404, Data()), for: "234.csv.gz")
+            stub.set(.json(404, #"{"status":"error","code":"FILE_NOT_FOUND","message":"File not found"}"#), for: "234.csv.gz")
             stub.set(.json(200, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), for: "235.csv.gz")
             do throws(ParrotError) {
                 try await store.download(countryCode: "GB") { _ in }
@@ -280,6 +285,9 @@ struct SignalStoreTests {
 
     @Test(arguments: [
         (TowerStub.Response.json(503, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), "tower_server_error"),
+        (.http(404, Data()), "tower_server_error"),
+        (.http(404, Data("<html><body>Not Found</body></html>".utf8)), "tower_server_error"),
+        (.json(404, #"{"status":"error","message":"Exports are being generated"}"#), "tower_server_error"),
         (.json(401, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), "tower_token"),
         (.json(403, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), "tower_token"),
         (.json(429, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), "tower_daily_limit"),

@@ -133,6 +133,16 @@ struct AmbientWanderTests {
         }
     }
 
+    @Test func favouritesOutsideTheCircleAreIgnored() throws {
+        let outside = FavoriteSpot(coordinate: MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: 900), name: "Far", weight: 5)
+        let harness = try WanderHarness(area: area(radius: 300, favorites: [outside]), seed: 4, hasPlanner: false)
+        harness.run(seconds: 7_200, dt: 2)
+        for sample in harness.samples {
+            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.onPath) <= 300 * 1.2)
+        }
+        #expect(!harness.activities.contains { $0.contains("Far") })
+    }
+
     @Test func straightLineAnswersAndNoPlannerBothWork() throws {
         let straight = try WanderHarness(area: area(radius: 300), seed: 2) {
             var route = AmbientRoutes.straight(mode: $0.mode, from: $0.waypoints[0], to: $0.waypoints[1])

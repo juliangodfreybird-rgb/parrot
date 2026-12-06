@@ -342,7 +342,7 @@ import Testing
         #expect(model.lastError == nil)
     }
 
-    @Test func uncertainStopAllowsPreviewAndClearsBeforeAReplacementRoute() async throws {
+    @Test func uncertainStopBlocksPreviewAndClearsBeforeAReplacementRoute() async throws {
         let (model, service, _) = try await makeModel()
         try await startRoute(model)
         try await waitForRouteWrites(1, service: service)
@@ -352,10 +352,11 @@ import Testing
         #expect(await service.clearTargets.isEmpty)
 
         await model.previewRoute()
-        #expect(model.route.playbackState == .playing(.preview(timeScale: 1)))
+        #expect(model.route.playingRoute == nil)
+        #expect(model.lastError == AppModel.restoreBeforePreview)
         #expect(model.locationUncertainty?.code == "location_uncertain")
+        #expect(model.showsPhoneRouteRecovery)
         #expect(await service.clearTargets.isEmpty)
-        await model.stopRoute()
 
         await service.failNextClear()
         await model.startPhoneRoute()
@@ -373,6 +374,30 @@ import Testing
         try await waitUntil { model.confirmedLocation?.pin.coordinate == newFix.coordinate }
         #expect(model.locationUncertainty == nil)
         await model.stopRoute()
+    }
+
+    @Test func previewWaitsForRestoreForBothRouteAndHouseWhileThePhoneMayBeFake() async throws {
+        let (model, service, _) = try await makeModel()
+        try await startRoute(model)
+        try await waitForRouteWrites(1, service: service)
+        await service.failNextFence()
+        await model.stopRoute()
+        #expect(model.locationUncertainty?.code == "location_uncertain")
+
+        for (lat, lon) in [(1.0, 2.0), (1.0, 2.001), (1.001, 2.001), (1.001, 2.0)] {
+            model.ambient.houseClick(MapPin(coordinate: Coordinate(latitude: lat, longitude: lon), name: "Dropped pin"))
+        }
+        await model.previewAmbient(.house)
+        #expect(model.route.playingAmbient == nil)
+        #expect(model.lastError?.message == "Restore your iPhone's real location first, then try Preview.")
+        #expect(model.locationUncertainty?.code == "location_uncertain")
+        #expect(model.showsPhoneRouteRecovery)
+
+        await model.previewRoute()
+        #expect(model.route.playingRoute == nil)
+        #expect(model.lastError == AppModel.restoreBeforePreview)
+        #expect(await service.routeWrites.count == 1)
+        #expect(await service.clearTargets.isEmpty)
     }
 
     @Test func quittingReportsUncertainFenceEvenAfterSendingTheRestore() async throws {
@@ -492,6 +517,34 @@ import Testing
         await model.restoreRealLocation()
         #expect(model.route.playingAmbient == nil)
         #expect(model.heldLocation == nil)
+    }
+
+    @Test func houseOutlineRejectsOutlinesTooBigForAHouse() {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        func click(_ lat: Double, _ lon: Double) {
+            ambient.houseClick(MapPin(coordinate: Coordinate(latitude: lat, longitude: lon), name: "Dropped pin"))
+        }
+
+        // About 111 m across: a normal house.
+        for (lat, lon) in [(0.0, 0.0), (0.0, 0.001), (0.001, 0.001), (0.001, 0.0)] { click(lat, lon) }
+        #expect(ambient.houseOutlineIsValid)
+        #expect(!ambient.houseOutlineIsTooBig)
+        #expect(ambient.plan(for: .house) != nil)
+
+        // About 222 m tall: too big.
+        ambient.clearHouse()
+        for (lat, lon) in [(0.0, 0.0), (0.002, 0.0), (0.002, 0.0005)] { click(lat, lon) }
+        #expect(ambient.houseOutlineIsTooBig)
+        #expect(!ambient.houseOutlineIsValid)
+        #expect(ambient.plan(for: .house) == nil)
+
+        // Corner limit: 64 tiny steps are fine, 65 are not.
+        ambient.clearHouse()
+        for i in 0..<64 { click(0.0, Double(i) * 1e-7) }
+        #expect(ambient.houseOutlineIsValid)
+        click(0.0, 65 * 1e-7)
+        #expect(ambient.houseOutlineIsTooBig)
+        #expect(!ambient.houseOutlineIsValid)
     }
 
     private func waitForFence(_ service: TestLocationService) async throws {

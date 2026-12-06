@@ -25,6 +25,7 @@ struct AmbientPlane {
 /// A simple polygon in a local metre frame, with the geometry the house needs.
 struct AmbientPolygon {
     typealias Point = SIMD2<Double>
+    static let maximumSegmentSteps = 200
     let points: [Point]
     let minimum: Point
     let maximum: Point
@@ -70,7 +71,8 @@ struct AmbientPolygon {
 
     func segmentIsInside(_ a: Point, _ b: Point) -> Bool {
         let length = Self.length(b - a)
-        let steps = max(2, Int((length / 0.2).rounded(.up)))
+        // Capped so one check is always cheap, however large the outline is.
+        let steps = min(Self.maximumSegmentSteps, max(2, Int((length / 0.2).rounded(.up))))
         for step in 0...steps {
             let p = a + (b - a) * (Double(step) / Double(steps))
             if !contains(p) && distanceToEdge(p) > 0.12 { return false }
@@ -139,6 +141,11 @@ final class HouseSource: AmbientSource {
     typealias Point = AmbientPolygon.Point
     static let maximumWobble = 4.0
     static let maximumOutsideReport = 1.5
+    /// A house outline is bigger than this (metres across) or has more corners than this: refuse it.
+    static let maximumOutlineSize = 200.0
+    static let maximumCorners = 64
+    /// Most segment checks one route search may make, so a tick can never take long.
+    static let routeCheckBudget = 600
 
     private enum Phase {
         case moving(toBed: Bool)
@@ -157,17 +164,23 @@ final class HouseSource: AmbientSource {
     private var phase: Phase
     private var clock = 0.0
 
-    init(area: HouseArea, settings: MovementSettings, seed: UInt64, start: Date) throws(ParrotError) {
+    init(area: HouseArea, settings: MovementSettings, seed: UInt64, start: Date,
+         signal: SignalLevel? = nil) throws(ParrotError) {
         let invalid = ParrotError(code: "house_bad_outline", message:
             "Draw the outline of the house with at least three corners on the map, then press Start.")
         var corners = area.outline.filter(\.isValid)
         if corners.count >= 2, corners.first == corners.last { corners.removeLast() }
         guard corners.count >= 3 else { throw invalid }
+        let tooBig = ParrotError(code: "house_bad_outline", message:
+            "That outline is too big for a house. Outline just the building (up to about 200 m across).")
+        guard corners.count <= Self.maximumCorners else { throw tooBig }
         let origin = Coordinate(latitude: corners.map(\.latitude).reduce(0, +) / Double(corners.count),
                                 longitude: corners.map(\.longitude).reduce(0, +) / Double(corners.count))
         let plane = AmbientPlane(origin: origin)
         let polygon = AmbientPolygon(corners.map(plane.local))
         guard polygon.area >= 1 else { throw invalid }
+        guard max(polygon.maximum.x - polygon.minimum.x, polygon.maximum.y - polygon.minimum.y)
+                <= Self.maximumOutlineSize else { throw tooBig }
         self.plane = plane
         self.polygon = polygon
         longitude = origin.longitude
@@ -187,7 +200,7 @@ final class HouseSource: AmbientSource {
         self.bedroom = bed
         let night = bed != nil && Self.isNight(at: start, longitude: origin.longitude)
         let begin = night ? (bed ?? pole) : pole
-        motion = AmbientMotion(mode: .walk, at: plane.coordinate(begin), settings: settings, seed: seed ^ 0x4242)
+        motion = AmbientMotion(mode: .walk, at: plane.coordinate(begin), settings: settings, seed: seed ^ 0x4242, signal: signal)
         phase = night ? .sleeping(nextShuffle: 60) : .lingering(until: 5, nextShuffle: 40)
     }
 
@@ -284,7 +297,7 @@ final class HouseSource: AmbientSource {
             }
         }
         if path == nil {
-            for _ in 0..<60 {
+            for _ in 0..<12 {
                 let target = Point(random.uniform(in: polygon.minimum.x...polygon.maximum.x),
                                    random.uniform(in: polygon.minimum.y...polygon.maximum.y))
                 if polygon.contains(target), polygon.distanceToEdge(target) >= 0.3,
@@ -323,7 +336,8 @@ final class HouseSource: AmbientSource {
         var previous = [Int?](repeating: nil, count: all.count)
         var done = [Bool](repeating: false, count: all.count)
         distance[0] = 0
-        for _ in all.indices {
+        var checks = 0
+        search: for _ in all.indices {
             var current: Int?
             for index in all.indices where !done[index] && distance[index].isFinite {
                 if current == nil || distance[index] < distance[current!] { current = index }
@@ -331,7 +345,10 @@ final class HouseSource: AmbientSource {
             guard let current else { break }
             done[current] = true
             if current == 1 { break }
-            for next in all.indices where !done[next] && polygon.segmentIsInside(all[current], all[next]) {
+            for next in all.indices where !done[next] {
+                checks += 1
+                if checks > Self.routeCheckBudget { break search }
+                guard polygon.segmentIsInside(all[current], all[next]) else { continue }
                 let candidate = distance[current] + AmbientPolygon.length(all[next] - all[current])
                 if candidate < distance[next] {
                     distance[next] = candidate

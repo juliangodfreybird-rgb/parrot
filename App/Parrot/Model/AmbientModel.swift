@@ -157,7 +157,23 @@ final class AmbientModel {
 
     func removeBedroom() { bedroom = nil }
 
-    var houseOutlineIsValid: Bool { houseOutline.count >= 3 }
+    static let maxHouseCorners = 64
+    static let maxHouseSpanMeters = 200.0
+
+    /// At least 3 corners, no more than `maxHouseCorners`, and no two corners more than
+    /// `maxHouseSpanMeters` apart (a house, not a block).
+    var houseOutlineIsValid: Bool { houseOutline.count >= 3 && !houseOutlineIsTooBig }
+
+    /// True when the outline has too many corners or spans more than `maxHouseSpanMeters`.
+    var houseOutlineIsTooBig: Bool {
+        guard houseOutline.count <= Self.maxHouseCorners else { return true }
+        for (i, a) in houseOutline.enumerated() {
+            for b in houseOutline[(i + 1)...] where AmbientGeometry.meters(from: a, to: b) > Self.maxHouseSpanMeters {
+                return true
+            }
+        }
+        return false
+    }
 
     /// True when a bedroom is set, the outline is complete, and the bedroom is outside it.
     var bedroomIsOutside: Bool {
