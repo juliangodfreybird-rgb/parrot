@@ -380,6 +380,24 @@ struct PhoneRootView: View {
             }
         default: break
         }
+        // Debug screenshots of the other tabs: PARROT_DEMO_TAB=route|wander|house
+        switch environment["PARROT_DEMO_TAB"] {
+        case "route":
+            tab = .route
+            routeDraft.add(crissy.coordinate)
+            routeDraft.add(palace.coordinate)
+        case "wander":
+            tab = .wander
+            _ = ambient.wanderClick(MapPin(coordinate: presidio.coordinate, name: presidio.name))
+        case "house":
+            tab = .house
+            ambient.clearHouse()
+            for (dLat, dLon) in [(0.0, 0.0), (0.0003, 0.0), (0.0003, 0.0004), (0.0, 0.0004)] {
+                ambient.houseClick(MapPin(coordinate: Coordinate(latitude: 37.8045 + dLat, longitude: -122.4600 + dLon),
+                                          name: "Corner"))
+            }
+        default: break
+        }
         #endif
     }
 }

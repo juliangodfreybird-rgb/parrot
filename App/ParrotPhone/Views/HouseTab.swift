@@ -24,6 +24,14 @@ struct HouseTab: View {
         return ambient.houseOutlineIsTooBig ? Self.tooBigMessage : "Outline the house with at least 3 corners first."
     }
 
+    /// What the map draws: the outline as it's being drawn (even 1-2 corners or too big),
+    /// not only a finished, valid house. Starting still requires `ambient.plan(for: .house)`.
+    private var mapPreview: HouseArea? {
+        guard !ambient.houseOutline.isEmpty || ambient.bedroom != nil else { return nil }
+        return HouseArea(outline: ambient.houseOutline, bedroom: ambient.bedroom,
+                         activityLevel: ambient.houseActivityLevel)
+    }
+
     var body: some View {
         @Bindable var ambient = ambient
         VStack(spacing: 4) {
@@ -76,9 +84,9 @@ struct HouseTab: View {
         }
         .onAppear {
             AmbientGlue.wireLoading(ambient: ambient, library: library, session: session)
-            area = ambient.houseArea
+            area = mapPreview
         }
-        .onChange(of: ambient.houseArea) { _, new in area = new }
+        .onChange(of: mapPreview) { _, new in area = new }
         .onChange(of: pin) { _, new in
             if let new { AmbientGlue.route(pin: new, kind: .house, ambient: ambient, locked: locked) }
         }
