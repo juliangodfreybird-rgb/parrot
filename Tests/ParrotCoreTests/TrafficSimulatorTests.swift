@@ -2,6 +2,33 @@ import Foundation
 import Testing
 @testable import ParrotCore
 
+struct MovementTrafficTests {
+    @Test(arguments: [0.0, 30.0])
+    func drivingRedWaitDistribution(roomBeforeLine: Double) throws {
+        let signal = MovementTraffic(control: .init(kind: .trafficSignal), endEdgeIndex: 1,
+                                     distance: 100, isMajorRoad: true,
+                                     roomBeforeLine: roomBeforeLine, roomPastLine: 10)
+        let seeds: Range<UInt64> = 0..<20_000
+        let waits = seeds.map { signal.decision(mode: .drive, seed: $0, pass: 0).wait }
+            .filter { $0 > 0 }.sorted()
+
+        let redRate = Double(waits.count) / Double(seeds.count)
+        try #require((0.60...0.64).contains(redRate))
+        let shortRate = Double(waits.filter { $0 < 18 }.count) / Double(waits.count)
+        #expect(waits[waits.count / 2] < 18)
+        #expect(shortRate >= 0.60)
+        #expect(waits.allSatisfy { (4...60).contains($0) })
+
+        if roomBeforeLine == 0 {
+            let mediumRate = Double(waits.filter { (18..<35).contains($0) }.count) / Double(waits.count)
+            let longRate = Double(waits.filter { $0 >= 35 }.count) / Double(waits.count)
+            #expect((0.63...0.67).contains(shortRate))
+            #expect((0.25...0.29).contains(mediumRate))
+            #expect((0.06...0.10).contains(longRate))
+        }
+    }
+}
+
 struct TrafficSimulatorTests {
     @Test(arguments: [TravelMode.drive, .bike])
     func signalStopsHaveTheRequestedFrequencyAndWaitDistribution(mode: TravelMode) {
@@ -10,10 +37,13 @@ struct TrafficSimulatorTests {
         let stops = timedStops(simulator: &simulator, route: route, step: 0.25)
         let rate = Double(stops.count) / Double(route.trafficControls.count)
         #expect((0.54...0.70).contains(rate))
-        let longestWait = mode == .drive ? 97.75 : 90.25
-        #expect(stops.allSatisfy { (14.75...longestWait).contains($0) })
-        #expect(stops.filter { $0 <= 60 }.count > stops.count * 3 / 4)
-        #expect(stops.contains { $0 > 60 })
+        if mode == .drive {
+            #expect(stops.allSatisfy { (3.75...60.25).contains($0) })
+        } else {
+            #expect(stops.allSatisfy { (14.75...90.25).contains($0) })
+            #expect(stops.filter { $0 <= 60 }.count > stops.count * 3 / 4)
+            #expect(stops.contains { $0 > 60 })
+        }
     }
 
     @Test func allWayStopSignsHoldBeforeTheLineAndRespectDeceleration() {
@@ -139,7 +169,8 @@ struct TrafficSimulatorTests {
     @Test func redWaitKeepsWobblingAndReplaysAcrossTickSizes() {
         let route = controlledRoute(mode: .drive, kind: .trafficSignal, count: 3, spacing: 120)
         let settings = MovementSettings(signal: .manual(.one))
-        var coarse = MovementSimulator(route: route, settings: settings, seed: 99)
+        // Sample a long red so the weak signal has time to release fresh fixes.
+        var coarse = MovementSimulator(route: route, settings: settings, seed: 34)
         var fine = coarse
         var stoppedFixes: Set<Coordinate> = []
         for _ in 0..<240 {

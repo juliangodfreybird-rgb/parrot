@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 @testable import ParrotCore
 import Testing
 @testable import ParrotAppModel
@@ -59,7 +60,7 @@ import Testing
         #expect(route.waypoints.map(\.pin) == [pin, searchResult])
         #expect(route.isPlanning)
         #expect(route.displayedRoute == nil)
-        try await waitUntil(timeout: .seconds(5)) { route.plannedRoute != nil }
+        await route.waitForPlanning()
         let original = try #require(route.plannedRoute)
         let id = try #require(route.waypoints.last?.id)
 
@@ -73,31 +74,65 @@ import Testing
         #expect(route.waypoints.map(\.pin.coordinate) == [dragged, pin.coordinate])
         #expect(route.isPlanning)
         #expect(route.displayedRoute == original)
-        try await waitUntil { route.plannedRoute != nil }
+        await route.waitForPlanning()
         #expect(route.displayedRoute?.waypoints == [dragged, pin.coordinate])
         #expect(await planner.requests == 2)
     }
 
-    @Test func routeUsesAnnotationsAndAppliesAdvancedChangesDuringPreview() async throws {
+    @Test(.timeLimit(.minutes(1))) func routeUsesAnnotationsAndAppliesAdvancedChangesDuringPreview() async throws {
         let service = TestLocationService(phones: [])
-        let player = RoutePlayer(locationService: service, seed: 1)
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: service, seed: 1, previewClock: { tick in
+            clock.yield(tick)
+        })
+        defer { clock.finish() }
         let route = RouteModel(planner: nil, player: player,
                                signalEstimator: TestSignalEstimator(), defaults: MemoryDefaults())
         route.startListening { _ in }
         route.chooseRealRoads(false)
         route.add(pin)
         route.add(MapPin(coordinate: Coordinate(latitude: 1.02, longitude: 2), name: "Destination"))
-        try await waitUntil(timeout: .seconds(5)) { route.canStart }
+        await route.waitForPlanning()
+        try #require(route.canStart)
         let planned = try #require(route.plannedRoute)
         #expect(planned.segments.allSatisfy { $0.signalEstimate == .two })
 
+        func sampleChanges() -> AsyncStream<Void> {
+            let (updates, observation) = AsyncStream<Void>.makeStream()
+            withObservationTracking { _ = route.sample } onChange: {
+                observation.yield(())
+                observation.finish()
+            }
+            return updates
+        }
+
         await route.start(target: .preview(timeScale: 20))
-        try await waitUntil { route.sample?.signalLevel == .two }
+        if route.sample == nil {
+            var updates = sampleChanges().makeAsyncIterator()
+            _ = await updates.next()
+        }
+        #expect(route.sample?.signalLevel == .two)
+        var clockTicks = ticks.makeAsyncIterator()
+        let tick = try #require(await clockTicks.next())
+
+        func advancePreview() async throws -> SignalLevel {
+            var updates = sampleChanges().makeAsyncIterator()
+            try #require(await tick())
+            _ = await updates.next()
+            return try #require(route.sample).signalLevel
+        }
+
         route.advancedControls = true
         route.setSignal(.manual(.four))
-        try await waitUntil { route.sample?.signalLevel == .four }
+        await route.waitForPlaybackSettings()
+        #expect(try await advancePreview() == .four)
         route.advancedControls = false
-        try await waitUntil { route.sample?.signalLevel == .two }
+        await route.waitForPlaybackSettings()
+        // Auto moves one bar at a time after a stable estimate and a reporting opportunity.
+        var automaticLevels: [SignalLevel] = []
+        for _ in 0..<4 { automaticLevels.append(try await advancePreview()) }
+        #expect(automaticLevels.contains(.three))
+        #expect(automaticLevels.last == .two)
         await route.shutdown()
     }
 

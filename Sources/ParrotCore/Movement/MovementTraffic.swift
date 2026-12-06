@@ -67,10 +67,16 @@ struct MovementTraffic: Sendable {
             return random.uniform() < 0.4 ? Decision(wait: 5 + 35 * random.uniform()) : Decision()
         case (.bike, .trafficSignal), (.drive, .trafficSignal):
             if random.uniform() < 0.62 {
-                let wait = random.uniform() < 0.12
-                    ? 60 + 30 * random.uniform()
-                    : 15 + 45 * pow(random.uniform(), 1.5)
-                guard mode == .drive else { return Decision(wait: wait) }
+                let band = random.uniform()
+                let progress = random.uniform()
+                guard mode == .drive else {
+                    return Decision(wait: band < 0.12 ? 60 + 30 * progress : 15 + 45 * pow(progress, 1.5))
+                }
+                let wait = switch band {
+                case ..<0.65: 4 + 14 * progress * progress
+                case ..<0.92: 18 + 17 * progress
+                default: 35 + 25 * progress
+                }
 
                 let chance = random.uniform()
                 let queueChance = (isMajorRoad ? 0.38 : 0.17) + (wait > 40 ? 0.12 : 0)
@@ -79,7 +85,8 @@ struct MovementTraffic: Sendable {
                     let setback = Double(cars) * (5.5 + 0.6 * random.uniform()) + 0.5 + 1.2 * random.uniform()
                     if setback <= roomBeforeLine {
                         let startDelay = (0..<cars).reduce(0.0) { delay, _ in delay + 1.5 + random.uniform() }
-                        return Decision(wait: wait + startDelay, stopOffset: -setback)
+                        // Leave room for the full queue start delay within the one-minute stop.
+                        return Decision(wait: min(wait, 60 - startDelay) + startDelay, stopOffset: -setback)
                     }
                 } else if chance > 0.95, roomPastLine >= 0.5 {
                     return Decision(wait: wait, stopOffset: 0.5 + (min(1, roomPastLine) - 0.5) * random.uniform())

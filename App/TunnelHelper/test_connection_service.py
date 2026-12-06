@@ -31,11 +31,64 @@ class FakeInstallerTests(unittest.TestCase):
         self.socket_dir = self.support / "run" / str(os.getuid())
         self.plist = self.root / "Library/LaunchDaemons/app.parrot.tunneld.plist"
         self.logs = self.root / "Library/Logs/Parrot"
+        self.service_calls = self.root / "service-calls"
+        self.running = self.root / "running-service"
+        self.service_command = self.root / "fake-service-control"
+        self.service_command.write_text('''#!/bin/sh
+set -eu
+running="$PARROT_INSTALL_ROOT/running-service"
+stopping="$PARROT_INSTALL_ROOT/stopping-service"
+lock="$PARROT_INSTALL_ROOT/Library/Application Support/Parrot/.install.lock"
+printf '%s\\n' "$1" >> "$PARROT_INSTALL_ROOT/service-calls"
+if /usr/bin/lockf -kn -t 0 "$lock" /usr/bin/true; then
+    exit 5
+else
+    [ "$?" = 75 ] || exit 5
+fi
+case "$1" in
+    print)
+        [ -f "$running" ] || exit 113
+        if [ -f "$stopping" ]; then
+            [ "${FAIL_STOP_CONFIRMATION:-}" != 1 ] || exit 5
+            [ -f "$PARROT_INSTALL_ROOT/Library/LaunchDaemons/app.parrot.tunneld.plist" ]
+            [ -e "$PARROT_INSTALL_ROOT/Library/Application Support/Parrot/runtime" ]
+            [ -d "$PARROT_INSTALL_ROOT/Library/Logs/Parrot" ]
+            remaining=$(/bin/cat "$stopping")
+            if [ "$remaining" = 0 ]; then
+                /bin/rm "$stopping" "$running"
+                exit 113
+            fi
+            printf '%s\\n' "$((remaining - 1))" > "$stopping"
+        fi
+        ;;
+    bootout)
+        [ "${FAIL_BOOTOUT:-}" != 1 ] || exit 5
+        if [ -n "${STOP_DELAY:-}" ]; then
+            printf '%s\\n' "$STOP_DELAY" > "$stopping"
+        else
+            /bin/rm "$running"
+        fi
+        ;;
+    enable) ;;
+    bootstrap)
+        program=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$3")
+        if [ "${PREVIOUS_PROGRAM:-}" = "$program" ] && [ ! -f "$PARROT_INSTALL_ROOT/restore-attempt" ]; then
+            /usr/bin/touch "$PARROT_INSTALL_ROOT/restore-attempt"
+            exit 5
+        fi
+        printf '%s' "$program" > "$running"
+        [ -z "${PREVIOUS_PROGRAM:-}" ] || [ "$program" = "$PREVIOUS_PROGRAM" ] || exit 5
+        ;;
+    *) exit 2 ;;
+esac
+''')
+        self.service_command.chmod(0o700)
 
-    def installer(self, action, *, check=True):
+    def installer(self, action, *, check=True, **service_options):
         return subprocess.run(
             ["/bin/sh", HERE / "install-connection.sh", action, str(os.getuid())],
-            env={"PARROT_INSTALL_ROOT": str(self.root)}, check=check, capture_output=True, text=True,
+            env={"PARROT_INSTALL_ROOT": str(self.root), "PARROT_TEST_SERVICE_COMMAND": str(self.service_command),
+                 **service_options}, check=check, capture_output=True, text=True, timeout=25,
         )
 
     def test_install_repair_and_uninstall(self):
@@ -78,6 +131,7 @@ class FakeInstallerTests(unittest.TestCase):
         self.assertEqual(log.read_text(), "a log")
         self.installer("uninstall")
         self.installer("uninstall")
+        self.assertFalse(self.running.exists())
         self.assertFalse(self.plist.exists())
         self.assertEqual(list(self.support.iterdir()), [self.lock])
         self.assertEqual(self.lock.stat().st_ino, inode)
@@ -88,6 +142,8 @@ class FakeInstallerTests(unittest.TestCase):
 
     def test_install_and_uninstall_share_the_persistent_lock(self):
         self.installer("install")
+        calls = self.service_calls.read_text()
+        program = self.running.read_text()
         with subprocess.Popen(
             ["/usr/bin/lockf", "-k", self.lock, "/bin/sh", "-c", "echo ready; exec /bin/sleep 15"],
             stdout=subprocess.PIPE, text=True,
@@ -97,12 +153,45 @@ class FakeInstallerTests(unittest.TestCase):
                 for action in ("install", "uninstall"):
                     result = self.installer(action, check=False)
                     self.assertEqual(result.returncode, 27, result.stderr)
+                    self.assertIn("service change is in progress", result.stderr)
                     self.assertTrue(self.plist.exists())
+                    self.assertEqual(self.service_calls.read_text(), calls)
+                    self.assertEqual(self.running.read_text(), program)
             finally:
                 lock_holder.terminate()
                 lock_holder.wait(timeout=2)
         self.installer("uninstall")
         self.assertFalse(self.plist.exists())
+
+    def test_uninstall_waits_for_stop_confirmation_before_removing_files(self):
+        self.installer("install")
+        self.service_calls.write_text("")
+        result = self.installer("uninstall", check=False, STOP_DELAY="2", FAIL_STOP_CONFIRMATION="1")
+        self.assertEqual(result.returncode, 26, result.stderr)
+        self.assertTrue(self.running.exists())
+        self.assertTrue(self.plist.is_file())
+        self.assertTrue((self.support / "runtime").is_dir())
+        self.assertTrue(self.logs.is_dir())
+
+        self.service_calls.write_text("")
+        self.installer("uninstall", STOP_DELAY="2")
+        self.assertEqual(self.service_calls.read_text().splitlines(), ["print", "bootout", "print", "print", "print"])
+        self.assertFalse(self.running.exists())
+        self.assertFalse(self.plist.exists())
+
+    def test_failed_repair_leaves_previous_generation_running(self):
+        self.installer("install")
+        program = self.running.read_text()
+        manifest = self.plist.read_bytes()
+        runtime = (self.support / "runtime").resolve()
+        for failure in ({"FAIL_BOOTOUT": "1"}, {"PREVIOUS_PROGRAM": program}):
+            with self.subTest(failure=failure):
+                result = self.installer("install", check=False, **failure)
+                self.assertEqual(result.returncode, 25, result.stderr)
+                self.assertEqual(self.running.read_text(), program)
+                self.assertEqual(self.plist.read_bytes(), manifest)
+                self.assertEqual((self.support / "runtime").resolve(), runtime)
+                self.assertEqual(list(self.support.glob("runtime.*")), [runtime])
 
     def test_installer_rejects_writable_or_symlinked_parent(self):
         library = self.root / "Library"
@@ -242,7 +331,7 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
         tunnel = SimpleNamespace(address="fd00::7", port=50001, client=SimpleNamespace(wait_closed=wait_closed))
         with patch.object(daemon, "open_usb_tunnel", AsyncMock(return_value=tunnel)):
             device = SimpleNamespace(serial="PHONE", devid=7)
-            task = asyncio.create_task(daemon.maintain_tunnel(device, state, asyncio.Lock(), None))
+            task = asyncio.create_task(daemon.maintain_tunnel(device, state.publish, asyncio.Lock(), None))
             await asyncio.wait_for(waiting.wait(), timeout=1)
             self.assertEqual(state.endpoints, {"phone": {"tunnel-address": "fd00::7", "tunnel-port": 50001}})
             closed.set()
@@ -282,5 +371,116 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(state.snapshot, b"{}\n")
                 scan.assert_awaited_once_with("USB")
             finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_expired_tunnel_force_closes_even_if_cleanup_ignores_cancellation(self):
+        state = daemon.TunnelState(lease_seconds=0.03)
+        device = SimpleNamespace(serial="phone", devid=7)
+        scan = AsyncMock(return_value=[device])
+        for transport_type in ("TCP", "QUIC"):
+            with self.subTest(transport=transport_type):
+                opened, forced, cancellation_seen = asyncio.Event(), asyncio.Event(), asyncio.Event()
+                release, finished = asyncio.Event(), asyncio.Event()
+
+                async def wait_closed():
+                    opened.set()
+                    try:
+                        await forced.wait()
+                    except asyncio.CancelledError:
+                        await forced.wait()
+
+                async def stalled_close():
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        cancellation_seen.set()
+                        await release.wait()
+                    finally:
+                        finished.set()
+
+                transport = SimpleNamespace(abort=Mock(side_effect=forced.set))
+                tun = SimpleNamespace(fileno=lambda: -1, close=Mock())
+                client = SimpleNamespace(wait_closed=wait_closed, tun=tun)
+                if transport_type == "TCP":
+                    client._service = SimpleNamespace(writer=SimpleNamespace(transport=transport))
+                else:
+                    client._transport = transport
+                    client._closed = asyncio.Event()
+
+                async def open_tunnel(stack, *_):
+                    stack.push_async_callback(stalled_close)
+                    return SimpleNamespace(address="fd00::7", port=50001, client=client)
+
+                with (patch.object(daemon, "open_usb_tunnel", open_tunnel),
+                      patch.object(daemon, "TEARDOWN_TIMEOUT", 0.03), self.assertLogs(daemon.LOG, "WARNING")):
+                    task = asyncio.create_task(daemon.monitor_leases(state, (None, None, None, scan)))
+                    try:
+                        state.lease_seconds = 60
+                        state.renew()
+                        await asyncio.wait_for(opened.wait(), timeout=1)
+                        state.lease_seconds = 0.02
+                        state.renew()
+                        await asyncio.wait_for(forced.wait(), timeout=1)
+                        await asyncio.wait_for(cancellation_seen.wait(), timeout=1)
+                        self.assertEqual(state.snapshot, b"{}\n")
+                        self.assertIsNone(client.tun)
+                        transport.abort.assert_called_once_with()
+                        tun.close.assert_called_once_with()
+                        if transport_type == "QUIC":
+                            self.assertTrue(client._closed.is_set())
+                        task.cancel()
+                        retired, _ = await asyncio.wait((task,), timeout=1)
+                        self.assertIn(task, retired)
+                        self.assertFalse(finished.is_set())
+                    finally:
+                        release.set()
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                    await asyncio.wait_for(finished.wait(), timeout=1)
+
+    async def test_renewed_lease_opens_a_fresh_tunnel_while_old_teardown_waits(self):
+        state = daemon.TunnelState()
+        scan = AsyncMock(return_value=[SimpleNamespace(serial="phone", devid=7)])
+        opened, reopened = asyncio.Event(), asyncio.Event()
+        closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def stalled_close():
+            closing.set()
+            await release.wait()
+            closed.set()
+
+        async def open_tunnel(stack, *_):
+            if not opened.is_set():
+                stack.push_async_callback(stalled_close)
+                signal, port = opened, 50001
+            else:
+                signal, port = reopened, 50002
+
+            async def wait_closed():
+                signal.set()
+                await asyncio.Future()
+
+            return SimpleNamespace(address="fd00::7", port=port, client=SimpleNamespace(wait_closed=wait_closed))
+
+        with patch.object(daemon, "open_usb_tunnel", open_tunnel):
+            task = asyncio.create_task(daemon.monitor_leases(state, (None, None, None, scan)))
+            try:
+                state.renew()
+                await asyncio.wait_for(opened.wait(), timeout=1)
+                state.lease_seconds = 0.02
+                state.renew()
+                await asyncio.wait_for(closing.wait(), timeout=1)
+                self.assertEqual(state.snapshot, b"{}\n")
+                state.lease_seconds = 60
+                state.renew()
+                await asyncio.wait_for(reopened.wait(), timeout=1)
+                self.assertFalse(closed.is_set())
+                self.assertEqual(state.endpoints["phone"]["tunnel-port"], 50002)
+                release.set()
+                await asyncio.wait_for(closed.wait(), timeout=1)
+                self.assertEqual(state.endpoints["phone"]["tunnel-port"], 50002)
+            finally:
+                release.set()
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)

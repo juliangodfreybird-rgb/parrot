@@ -21,6 +21,8 @@ MAX_LISTING_BYTES = 64 * 1024
 MAX_CONNECTIONS = 8
 CONNECTION_TIMEOUT = 0.75
 LEASE_SECONDS = 60
+TEARDOWN_TIMEOUT = 10
+_detached_tasks = set()
 IPV6_BOUND_IF = 125  # Darwin netinet6/in6.h
 _getpeereid = ctypes.CDLL(None, use_errno=True).getpeereid
 _getpeereid.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32))
@@ -41,10 +43,28 @@ class TunnelState:
         self.renewed = asyncio.Event()
         self.deadline = 0
         self.lease_seconds = lease_seconds
+        self.generation = 0
 
     def renew(self):
-        self.deadline = asyncio.get_running_loop().time() + self.lease_seconds
+        now = asyncio.get_running_loop().time()
+        if now >= self.deadline:
+            self.expire()
+        self.deadline = now + self.lease_seconds
         self.renewed.set()
+
+    def expire(self):
+        self.generation += 1
+        self.endpoints.clear()
+        self.snapshot = b"{}\n"
+
+    def lease_publisher(self):
+        generation = self.generation
+
+        def publish(udid, endpoint):
+            if self.generation == generation:
+                self.publish(udid, endpoint)
+
+        return publish
 
     def publish(self, udid, endpoint):
         if endpoint is None:
@@ -236,37 +256,103 @@ async def open_usb_tunnel(stack, device, establishment_lock, api):
         if version >= Version("17.4"):
             service = await proxy.create(phone)
             stack.push_async_callback(service.close)
-            return await stack.enter_async_context(service.start_tcp_tunnel())
+    if version >= Version("17.4"):
+        return await stack.enter_async_context(service.start_tcp_tunnel())
     if version >= Version("17"):
         return await open_legacy_tunnel(stack, udid, establishment_lock)
     return None
 
 
-async def maintain_tunnel(device, state, establishment_lock, api):
-    udid = device.serial.casefold()
+def cancel_detached(task):
+    def finished(task):
+        _detached_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            LOG.debug("USB tunnel cleanup failed (%s)", type(error).__name__)
+
+    _detached_tasks.add(task)
+    task.add_done_callback(finished)
+    task.cancel()
+
+
+def abort_tunnel(client):
+    # The pinned pymobiledevice3 uses a service stream for USB TCP, a qh3
+    # datagram transport for legacy QUIC, and a synchronous Darwin utun.
+    stream = getattr(getattr(client, "_service", None), "writer", None)
+    transport = stream.transport if stream is not None else getattr(client, "_transport", None)
+    if transport is not None:
+        with suppress(Exception):
+            transport.abort()
+    for name in ("_timer", "_transmit_task", "_keep_alive_task", "_sock_read_task", "_tun_read_task"):
+        handle = getattr(client, name, None)
+        if handle is not None:
+            handle.cancel()
+    quic_closed = getattr(client, "_closed", None)
+    if quic_closed is not None:
+        quic_closed.set()
+    if client.tun is not None:
+        tun, client.tun = client.tun, None
+        with suppress(OSError, ValueError):
+            asyncio.get_running_loop().remove_reader(tun.fileno())
+        tun.close()
+
+
+async def close_tunnel(stack, tunnel):
+    cleanup = asyncio.create_task(stack.aclose())
+    closed = False
     try:
-        async with AsyncExitStack() as stack:
-            async with asyncio.timeout(10):
-                tunnel = await open_usb_tunnel(stack, device, establishment_lock, api)
-            if tunnel is None:
-                return
-            address = ipaddress.IPv6Address(tunnel.address)
-            if address.is_unspecified or address.is_multicast or address.is_loopback:
-                raise ValueError("Invalid tunnel address")
-            if type(tunnel.port) is not int or not 0 < tunnel.port < 65536:
-                raise ValueError("Invalid tunnel port")
-            state.publish(udid, {"tunnel-address": str(address), "tunnel-port": tunnel.port})
-            LOG.info("Opened a USB tunnel")
+        done, _ = await asyncio.wait((cleanup,), timeout=TEARDOWN_TIMEOUT)
+        if done:
+            cleanup.result()
+            closed = True
+        else:
+            LOG.warning("USB tunnel teardown timed out")
+    except Exception as error:
+        LOG.debug("USB tunnel teardown failed (%s)", type(error).__name__)
+    finally:
+        if not cleanup.done():
+            cancel_detached(cleanup)
+        if not closed and tunnel is not None:
             try:
-                await tunnel.client.wait_closed()
-            finally:
-                state.publish(udid, None)
-                LOG.info("Closed a USB tunnel")
+                abort_tunnel(tunnel.client)
+            except Exception as error:
+                LOG.warning("Could not force-close a USB tunnel (%s)", type(error).__name__)
+
+
+async def maintain_tunnel(device, publish, establishment_lock, api):
+    udid = device.serial.casefold()
+    stack = AsyncExitStack()
+    tunnel = disconnected = None
+    try:
+        async with asyncio.timeout(10):
+            tunnel = await open_usb_tunnel(stack, device, establishment_lock, api)
+        if tunnel is None or asyncio.current_task().cancelling():
+            return
+        address = ipaddress.IPv6Address(tunnel.address)
+        if address.is_unspecified or address.is_multicast or address.is_loopback:
+            raise ValueError("Invalid tunnel address")
+        if type(tunnel.port) is not int or not 0 < tunnel.port < 65536:
+            raise ValueError("Invalid tunnel port")
+        publish(udid, {"tunnel-address": str(address), "tunnel-port": tunnel.port})
+        LOG.info("Opened a USB tunnel")
+        # Cancelling this wait must not wait for cancellation of the upstream
+        # socket reader before we can start tearing down the transport.
+        disconnected = asyncio.create_task(tunnel.client.wait_closed())
+        await asyncio.wait((disconnected,))
+        disconnected.result()
     except Exception as error:
         LOG.debug("USB tunnel unavailable (%s)", type(error).__name__)
+    finally:
+        publish(udid, None)
+        try:
+            await close_tunnel(stack, tunnel)
+        finally:
+            if disconnected is not None:
+                cancel_detached(disconnected)
+        if tunnel is not None:
+            LOG.info("Closed a USB tunnel")
 
 
-async def monitor(state, api):
+async def monitor(publish, api):
     _, _, _, scan = api
     tasks = {}
     legacy_establishment_lock = asyncio.Lock()
@@ -280,7 +366,7 @@ async def monitor(state, api):
             else:
                 for udid, (device_id, task) in list(tasks.items()):
                     if udid not in devices or devices[udid].devid != device_id:
-                        state.publish(udid, None)
+                        publish(udid, None)
                         if not task.cancelling():
                             task.cancel()
                     if task.done():
@@ -289,7 +375,7 @@ async def monitor(state, api):
                     if udid not in tasks:
                         tasks[udid] = (
                             device.devid, asyncio.create_task(
-                                maintain_tunnel(device, state, legacy_establishment_lock, api),
+                                maintain_tunnel(device, publish, legacy_establishment_lock, api),
                             ),
                         )
             await asyncio.sleep(2)
@@ -303,22 +389,33 @@ async def monitor(state, api):
 
 async def monitor_leases(state, api):
     loop = asyncio.get_running_loop()
-    while True:
-        await state.renewed.wait()
-        async with asyncio.TaskGroup() as tasks:
-            monitor_task = tasks.create_task(monitor(state, api))
-            try:
-                while loop.time() < state.deadline:
-                    state.renewed.clear()
-                    try:
-                        async with asyncio.timeout_at(state.deadline):
-                            await state.renewed.wait()
-                    except TimeoutError:
-                        # A renewal can arrive in the same tick as the timeout.
-                        pass
-                state.renewed.clear()
-            finally:
-                monitor_task.cancel()
+    cancellation = None
+    async with asyncio.TaskGroup() as tasks:
+        try:
+            while True:
+                await state.renewed.wait()
+                generation = state.generation
+                monitor_task = tasks.create_task(monitor(state.lease_publisher(), api))
+                try:
+                    while generation == state.generation:
+                        state.renewed.clear()
+                        if loop.time() >= state.deadline:
+                            break
+                        try:
+                            async with asyncio.timeout_at(state.deadline):
+                                await state.renewed.wait()
+                        except TimeoutError:
+                            # A renewal can arrive in the same tick as the timeout.
+                            pass
+                finally:
+                    if generation == state.generation:
+                        state.expire()
+                    monitor_task.cancel()
+        except asyncio.CancelledError as error:
+            # Let the group join monitors already tearing down without cancelling them again.
+            cancellation = error
+    if cancellation is not None:
+        raise cancellation
 
 
 async def run(socket_path, allowed_uid, api):

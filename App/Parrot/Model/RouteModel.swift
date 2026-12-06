@@ -51,6 +51,8 @@ final class RouteModel {
     private var planTask: Task<Void, Never>?
     private var stateTask: Task<Void, Never>?
     private var sampleTask: Task<Void, Never>?
+    @ObservationIgnored private var samplePublicationTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingSample: MovementSample?
     private var fixTask: Task<Void, Never>?
     private var ambientTask: Task<Void, Never>?
     private var onPhoneWriteUncertain: ((ParrotError) -> Void)?
@@ -104,15 +106,23 @@ final class RouteModel {
     private(set) var ambientActivity: AmbientActivity?
     private(set) var target: PlaybackTarget?
     private(set) var sample: MovementSample?
-    private var hudContext: MovementHUDContext?
-    var speedLimitSource: SpeedLimitSource? { sample.flatMap { hudContext?.speedLimitSource(for: $0) } }
-    var isStoppedAtRedLight: Bool {
-        guard let sample, let hudContext else { return false }
-        return hudContext.isStoppedAtRedLight(sample)
-    }
-    var isStoppedAtStopSign: Bool {
-        guard let sample, let hudContext else { return false }
-        return hudContext.isStoppedAtStopSign(sample)
+    @ObservationIgnored private var hudContext: MovementHUDContext?
+    private var sampleHUD: SampleHUD?
+    var speedLimitSource: SpeedLimitSource? { sampleHUD?.speedLimitSource }
+    var isStoppedAtRedLight: Bool { sampleHUD?.isStoppedAtRedLight ?? false }
+    var isStoppedAtStopSign: Bool { sampleHUD?.isStoppedAtStopSign ?? false }
+
+    private struct SampleHUD: Sendable {
+        let speedLimitSource: SpeedLimitSource?
+        let isStoppedAtRedLight: Bool
+        let isStoppedAtStopSign: Bool
+
+        @concurrent
+        static func read(_ sample: MovementSample, in context: MovementHUDContext) async -> Self {
+            Self(speedLimitSource: context.speedLimitSource(for: sample),
+                 isStoppedAtRedLight: context.isStoppedAtRedLight(sample),
+                 isStoppedAtStopSign: context.isStoppedAtStopSign(sample))
+        }
     }
     private(set) var commandInProgress = false
 
@@ -177,6 +187,10 @@ final class RouteModel {
                 await player.update(settings: latest)
             }
         }
+    }
+
+    func waitForPlaybackSettings() async {
+        await settingsTask?.value
     }
 
     func chooseRealRoads(_ enabled: Bool) {
@@ -287,6 +301,10 @@ final class RouteModel {
         }
     }
 
+    func waitForPlanning() async {
+        await planTask?.value
+    }
+
     func startListening(onPhoneWriteUncertain: ((ParrotError) -> Void)? = nil,
                         onPhoneFix: @escaping (AcknowledgedRouteFix) -> Void) {
         guard let player, stateTask == nil else { return }
@@ -305,7 +323,7 @@ final class RouteModel {
         sampleTask = Task { [weak self] in
             for await sample in player.samples {
                 guard let self, target != nil else { continue }
-                self.sample = sample
+                enqueueSample(sample)
             }
         }
         ambientTask = Task { [weak self] in
@@ -337,7 +355,7 @@ final class RouteModel {
         playingRouteUsesTowers = plannedRouteUsesTowers
         playingRoute = plannedRoute
         self.target = target
-        sample = nil
+        resetSamplePublication()
         let settings = effectiveSettings
         hudContext = MovementHUDContext(route: plannedRoute, repeatMode: settings.repeatMode)
         await perform { player in
@@ -354,7 +372,7 @@ final class RouteModel {
         playingAmbient = plan
         ambientActivity = nil
         self.target = target
-        sample = nil
+        resetSamplePublication()
         hudContext = nil
         let settings = effectiveSettings
         await perform { player in
@@ -390,6 +408,40 @@ final class RouteModel {
         sampleTask?.cancel()
         fixTask?.cancel()
         ambientTask?.cancel()
+    }
+
+    private func enqueueSample(_ sample: MovementSample) {
+        // Coalesce movement UI updates while the player continues at its own cadence.
+        pendingSample = sample
+        guard samplePublicationTask == nil else { return }
+        samplePublicationTask = Task { [weak self] in
+            while !Task.isCancelled, await self?.publishPendingSample() == true {
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                } catch { return }
+            }
+        }
+    }
+
+    private func publishPendingSample() async -> Bool {
+        guard let latest = pendingSample else {
+            samplePublicationTask = nil
+            return false
+        }
+        pendingSample = nil
+        let readout = if let hudContext { await SampleHUD.read(latest, in: hudContext) } else { nil as SampleHUD? }
+        guard !Task.isCancelled else { return false }
+        sampleHUD = readout
+        sample = latest
+        return true
+    }
+
+    private func resetSamplePublication() {
+        samplePublicationTask?.cancel()
+        samplePublicationTask = nil
+        pendingSample = nil
+        sampleHUD = nil
+        sample = nil
     }
 
     private func acceptPhoneFix(_ fix: AcknowledgedRouteFix) {
@@ -436,7 +488,7 @@ final class RouteModel {
             ambientActivity = nil
             hudContext = nil
             target = nil
-            sample = nil
+            resetSamplePublication()
         case .playing, .paused, .finished:
             break
         }

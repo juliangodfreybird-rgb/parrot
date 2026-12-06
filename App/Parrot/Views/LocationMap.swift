@@ -4,7 +4,18 @@ import ParrotCore
 
 /// What the Wander and House tabs draw on the map.
 struct AmbientMapContent {
-    var wander: WanderArea?
+    struct Wander {
+        struct Circle: Equatable {
+            let center: Coordinate
+            let radius: Double
+        }
+
+        let circle: Circle
+        let mode: TravelMode
+        let favorites: [FavoriteSpot]
+    }
+
+    var wander: Wander?
     var parkPaths: [[Coordinate]] = []
     var houseOutline: [Coordinate] = []
     var bedroom: Coordinate?
@@ -16,7 +27,7 @@ struct AmbientMapContent {
 
 struct LocationMap: View {
     let pin: MapPin?
-    let phoneLocation: PhoneLocationMarker?
+    let model: AppModel
     let waypoints: [RouteWaypoint]
     let route: PlannedRoute?
     let isPlanning: Bool
@@ -24,32 +35,28 @@ struct LocationMap: View {
     let onDragWaypoint: (RouteWaypoint.ID, Coordinate) -> Void
     let usesCellTowerData: Bool
     let travelMode: TravelMode
-    let previewPosition: Coordinate?
     var ambient: AmbientMapContent? = nil
     let destination: MapDestination?
     let onDropPin: (MapPin) -> Void
 
     @State private var camera: MapCameraPosition = .automatic
     @State private var appearance: Appearance = .standard
+    @State private var projection = MapProjection()
+    @State private var routeGeometry: RouteMapGeometry?
+    @State private var parkGeometry: [ParkMapPath] = []
+    @State private var wanderCircle: MKCircle?
+    @State private var housePolygon: MKPolygon?
+    @State private var houseLine: MKPolyline?
 
     var body: some View {
         MapReader { proxy in
             Map(position: $camera) {
-                if let route, route.path.count >= 2 {
-                    if route.segments.isEmpty {
-                        MapPolyline(coordinates: route.path.map(\.mapCoordinate))
-                            .stroke(route.mode.color.opacity(isPlanning ? 0.45 : 1), style: routeStroke)
-                    } else {
-                        ForEach(route.segments.indices, id: \.self) { index in
-                            let segment = route.segments[index]
-                            if route.path.indices.contains(segment.startIndex),
-                               route.path.indices.contains(segment.endIndex),
-                               segment.startIndex < segment.endIndex {
-                                MapPolyline(coordinates: route.path[segment.startIndex...segment.endIndex].map(\.mapCoordinate))
-                                    .stroke((segment.signalEstimate ?? .three).mapColor(for: route.mode)
-                                        .opacity(isPlanning ? 0.45 : 1), style: routeStroke)
-                            }
-                        }
+                if let routeGeometry {
+                    ForEach(routeGeometry.lines) { line in
+                        let mode = routeGeometry.mode
+                        let color = line.signal?.mapColor(for: mode) ?? mode.color
+                        MapPolyline(line.polyline)
+                            .stroke(color.opacity(isPlanning ? 0.45 : 1), style: routeStroke)
                     }
                 }
                 ForEach(Array(waypoints.enumerated()), id: \.element.id) { index, waypoint in
@@ -63,45 +70,7 @@ struct LocationMap: View {
                     Marker(pin.name, systemImage: "mappin", coordinate: pin.coordinate.mapCoordinate)
                         .tint(Color(.accent))
                 }
-                if let phoneLocation {
-                    let title = phoneLocation.isConfirmed ? "Current iPhone location" : "Last confirmed iPhone location"
-                    Annotation(title, coordinate: phoneLocation.pin.coordinate.mapCoordinate, anchor: .center) {
-                        Image(systemName: phoneLocation.isConfirmed ? "iphone.gen3" : "clock")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(phoneLocation.isConfirmed ? Color.white : Color.orange)
-                            .frame(width: 28, height: 28)
-                            .background(phoneLocation.isConfirmed ? AnyShapeStyle(.indigo) : AnyShapeStyle(.regularMaterial),
-                                        in: Circle())
-                            .overlay {
-                                Circle().strokeBorder(phoneLocation.isConfirmed ? Color.white : Color.orange, lineWidth: 2)
-                            }
-                            .overlay(alignment: .bottom) {
-                                if !phoneLocation.isConfirmed {
-                                    Text(title)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 3)
-                                        .background(.regularMaterial, in: Capsule())
-                                        .fixedSize()
-                                        .alignmentGuide(.bottom) { $0[.top] - 4 }
-                                }
-                            }
-                            .shadow(radius: 2, y: 1)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("\(title) at \(phoneLocation.pin.name)")
-                    }
-                }
-                if let previewPosition {
-                    Annotation("Preview position", coordinate: previewPosition.mapCoordinate, anchor: .center) {
-                        Circle()
-                            .fill(.white)
-                            .overlay { Circle().strokeBorder(.blue, lineWidth: 3) }
-                            .frame(width: 18, height: 18)
-                            .shadow(color: .blue.opacity(0.65), radius: 4)
-                    }
-                }
             }
-            .coordinateSpace(.named(MapSpace.coordinates))
             .mapStyle(appearance.style)
             .mapControls {
                 MapCompass()
@@ -116,6 +85,13 @@ struct LocationMap: View {
                 guard coordinate.isValid else { return }
                 onDropPin(MapPin(coordinate: coordinate, name: "Dropped pin"))
             })
+            .onMapCameraChange(frequency: .continuous) {
+                projection.revision &+= 1
+            }
+            .overlay {
+                LiveMapMarkers(model: model, proxy: proxy, projection: projection)
+            }
+            .coordinateSpace(.named(MapSpace.coordinates))
             .overlay(alignment: .topLeading) {
                 Picker("Map style", selection: $appearance) {
                     ForEach(Appearance.allCases, id: \.self) { style in
@@ -130,20 +106,41 @@ struct LocationMap: View {
                 .padding(12)
             }
             .overlay(alignment: .topLeading) {
-                if !isPlanning, let route, route.segments.contains(where: { $0.signalEstimate != nil }) {
-                    signalLegend(mode: route.mode)
+                if !isPlanning, let routeGeometry, routeGeometry.showsSignal {
+                    signalLegend(mode: routeGeometry.mode)
                         .padding(.leading, 12)
                         .padding(.top, 55)
                         .allowsHitTesting(false)
                 }
             }
         }
+        .task(id: route) {
+            guard let route else {
+                routeGeometry = nil
+                return
+            }
+            let prepared = await RouteMapGeometry.prepare(route)
+            guard !Task.isCancelled else { return }
+            let lines = prepared.lines.enumerated().map { index, line in
+                RouteMapGeometry.Line(id: index, signal: line.signal, polyline: DisplayPath.polyline(line.coordinates))
+            }
+            routeGeometry = RouteMapGeometry(mode: route.mode, showsSignal: prepared.showsSignal, lines: lines)
+        }
+        .onChange(of: ambient?.parkPaths ?? [], initial: true) { _, paths in
+            parkGeometry = ParkMapPath.prepare(paths)
+        }
+        .onChange(of: ambient?.wander?.circle, initial: true) { _, circle in
+            wanderCircle = circle.map { MKCircle(center: $0.center.mapCoordinate, radius: $0.radius) }
+        }
+        .onChange(of: ambient?.houseOutline ?? [], initial: true) { _, outline in
+            housePolygon = outline.count >= 3 ? MKPolygon(coordinates: outline.map(\.mapCoordinate), count: outline.count) : nil
+            houseLine = outline.count == 2 ? DisplayPath.polyline(outline) : nil
+        }
         .onChange(of: destination, initial: true) { _, target in
             if let target { center(on: target.pin, meters: target.meters) }
         }
     }
 
-    private enum MapSpace { case coordinates }
     private static let favoriteMarkerSize: CGFloat = 26
 
     private func selectFavorite(at point: CGPoint, proxy: MapProxy) -> Bool {
@@ -163,15 +160,16 @@ struct LocationMap: View {
     private func ambientContent(_ ambient: AmbientMapContent, proxy: MapProxy) -> some MapContent {
         if let area = ambient.wander {
             let color = area.mode.color
-            MapCircle(center: area.center.mapCoordinate, radius: area.radiusMeters)
-                .foregroundStyle(color.opacity(0.16))
-                .stroke(color, lineWidth: 2.5)
-            ForEach(ambient.parkPaths.indices, id: \.self) { index in
-                let path = ambient.parkPaths[index]
-                if path.count >= 2 {
-                    MapPolyline(coordinates: path.map(\.mapCoordinate))
+            if let wanderCircle {
+                MapCircle(wanderCircle)
+                    .foregroundStyle(color.opacity(0.16))
+                    .stroke(color, lineWidth: 2.5)
+            }
+            ForEach(parkGeometry) { path in
+                if let polyline = path.polyline {
+                    MapPolyline(polyline)
                         .stroke(Color.purple, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
-                } else if let point = path.first {
+                } else if let point = path.start {
                     Annotation("Path start", coordinate: point.mapCoordinate, anchor: .center) {
                         Circle().fill(.purple)
                             .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
@@ -180,7 +178,7 @@ struct LocationMap: View {
                     }
                 }
             }
-            Annotation("Middle of the area", coordinate: area.center.mapCoordinate, anchor: .center) {
+            Annotation("Middle of the area", coordinate: area.circle.center.mapCoordinate, anchor: .center) {
                 centerHandle(color: color, ambient: ambient, proxy: proxy)
             }
             ForEach(area.favorites) { spot in
@@ -189,12 +187,12 @@ struct LocationMap: View {
                 }
             }
         }
-        if ambient.houseOutline.count >= 3 {
-            MapPolygon(coordinates: ambient.houseOutline.map(\.mapCoordinate))
+        if let housePolygon {
+            MapPolygon(housePolygon)
                 .foregroundStyle(Color.orange.opacity(0.22))
                 .stroke(Color.orange, lineWidth: 2.5)
-        } else if ambient.houseOutline.count == 2 {
-            MapPolyline(coordinates: ambient.houseOutline.map(\.mapCoordinate))
+        } else if let houseLine {
+            MapPolyline(houseLine)
                 .stroke(Color.orange, lineWidth: 2.5)
         }
         ForEach(Array(ambient.houseOutline.enumerated()), id: \.offset) { index, corner in
@@ -324,8 +322,79 @@ struct LocationMap: View {
     }
 }
 
-private extension Coordinate {
+extension Coordinate {
     var mapCoordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+}
+
+private enum MapSpace { case coordinates }
+
+@Observable @MainActor
+private final class MapProjection {
+    var revision = 0
+
+    func point(for coordinate: Coordinate, proxy: MapProxy) -> CGPoint? {
+        _ = revision
+        return proxy.convert(coordinate.mapCoordinate, to: .local)
+    }
+}
+
+/// Live fixes and camera projection updates invalidate only this overlay view.
+private struct LiveMapMarkers: View {
+    let model: AppModel
+    let proxy: MapProxy
+    let projection: MapProjection
+
+    var body: some View {
+        let phoneLocation = model.phoneLocationMarker
+        let phonePoint = phoneLocation.flatMap { projection.point(for: $0.pin.coordinate, proxy: proxy) }
+        let previewPosition = model.route.previewPosition
+        let previewPoint = previewPosition.flatMap { projection.point(for: $0, proxy: proxy) }
+        GeometryReader { geometry in
+            let bounds = CGRect(origin: .zero, size: geometry.size).insetBy(dx: -14, dy: -14)
+            if let phoneLocation, let point = phonePoint, bounds.contains(point) {
+                phoneMarker(phoneLocation)
+                    .position(point)
+            }
+            if let point = previewPoint, bounds.contains(point) {
+                Circle()
+                    .fill(.white)
+                    .overlay { Circle().strokeBorder(.blue, lineWidth: 3) }
+                    .frame(width: 18, height: 18)
+                    .shadow(color: .blue.opacity(0.65), radius: 4)
+                    .accessibilityLabel("Preview position")
+                    .position(point)
+            }
+        }
+        .clipped()
+        .allowsHitTesting(false)
+    }
+
+    private func phoneMarker(_ phoneLocation: PhoneLocationMarker) -> some View {
+        let title = phoneLocation.isConfirmed ? "Current iPhone location" : "Last confirmed iPhone location"
+        return Image(systemName: phoneLocation.isConfirmed ? "iphone.gen3" : "clock")
+            .font(.system(size: 13, weight: .bold))
+            .foregroundStyle(phoneLocation.isConfirmed ? Color.white : Color.orange)
+            .frame(width: 28, height: 28)
+            .background(phoneLocation.isConfirmed ? AnyShapeStyle(.indigo) : AnyShapeStyle(.regularMaterial),
+                        in: Circle())
+            .overlay {
+                Circle().strokeBorder(phoneLocation.isConfirmed ? Color.white : Color.orange, lineWidth: 2)
+            }
+            .overlay(alignment: .bottom) {
+                if !phoneLocation.isConfirmed {
+                    Text(title)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(.regularMaterial, in: Capsule())
+                        .fixedSize()
+                        .alignmentGuide(.bottom) { $0[.top] - 4 }
+                }
+            }
+            .shadow(radius: 2, y: 1)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(title) at \(phoneLocation.pin.name)")
     }
 }

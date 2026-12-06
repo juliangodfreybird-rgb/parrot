@@ -73,22 +73,59 @@ socket_dir="$run/$uid"
 state="$support/state"
 current="$support/runtime"
 
-stop_job() {
-    if [ -z "$root" ] && /bin/launchctl print "$job" >/dev/null 2>&1; then
-        /bin/launchctl bootout "$job"
+service_command=/bin/launchctl
+if [ -n "$root" ]; then service_command=${PARROT_TEST_SERVICE_COMMAND:-}; fi
+
+job_info() {
+    [ -n "$service_command" ] || return 1
+    if "$service_command" print "$job" 2>/dev/null; then
+        return 0
+    else
+        case $? in 3|113) return 1 ;; *) return 2 ;; esac
     fi
+}
+
+stop_job() {
+    if details=$(job_info); then
+        if [ "${1:-}" = repair ]; then previous_job=1; fi
+    else
+        [ "$?" = 1 ]
+        return
+    fi
+    pid=$(printf '%s\n' "$details" | /usr/bin/awk '$1 == "pid" && $2 == "=" && $3 ~ /^[1-9][0-9]*$/ { print $3; exit }')
+    if ! "$service_command" bootout "$job"; then
+        if job_info >/dev/null || [ "$?" != 1 ]; then return 1; fi
+    fi
+    # launchd can acknowledge bootout before unloading the job and reaping its process.
+    attempts=72
+    while :; do
+        if job_info >/dev/null; then
+            :
+        elif [ "$?" != 1 ]; then
+            return 1
+        elif [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        [ "$attempts" -gt 0 ] || return 1
+        attempts=$((attempts - 1))
+        /bin/sleep 0.25
+    done
 }
 
 start_job() {
-    if [ -z "$root" ]; then
-        /bin/launchctl enable "$job" && /bin/launchctl bootstrap system "$plist"
+    if [ -n "$service_command" ]; then
+        "$service_command" enable "$job" && "$service_command" bootstrap system "$plist"
     fi
 }
 
-if [ "$action" = uninstall ]; then
-    # Stop even if the installer lock is busy or damaged.
-    stop_job || fail 26 "macOS could not stop the connection service."
-fi
+restore_job() {
+    attempts=20
+    until job_info >/dev/null || start_job; do
+        [ "$attempts" -gt 0 ] || return 1
+        attempts=$((attempts - 1))
+        /bin/sleep 0.25
+    done
+}
 
 make_dir "$support" 755
 if [ -z "$root" ]; then /usr/sbin/chown root:wheel "$support"; fi
@@ -108,8 +145,7 @@ fi
 if [ -e "$logs" ] || [ -L "$logs" ]; then check_dir "$logs"; fi
 
 if [ "$action" = uninstall ]; then
-    # An install ahead of us in the lock may have restarted the job.
-    stop_job || fail 26 "macOS could not stop the connection service."
+    stop_job || fail 26 "macOS could not confirm the connection service stopped."
     /bin/rm -f "$plist" && /bin/rm -rf "$logs" &&
         /usr/bin/find -P "$support" -mindepth 1 -maxdepth 1 ! -name .install.lock -exec /bin/rm -rf {} + ||
         fail 26 "macOS could not remove all connection service files."
@@ -146,28 +182,42 @@ printf 'user:%s allow search\n' "$account" | /bin/chmod -E "$socket_dir" ||
 # absolute path never moves, so the venv keeps its original base and script paths.
 runtime=
 new_plist=
-changing=0
+replacing=0
+previous_job=0
 had_plist=0
 finished=0
 old_plist="$stage/previous.plist"
 next_link="$support/.runtime-next"
+rollback() {
+    if [ "$replacing" = 1 ]; then
+        stop_job || return 1
+        if [ "$(/usr/bin/readlink "$current" 2>/dev/null || :)" = "${runtime##*/}" ]; then
+            if [ -n "$old_runtime" ]; then
+                /bin/ln -s "$old_runtime" "$next_link" && /bin/mv -fh "$next_link" "$current" || return 1
+            else
+                /bin/rm -f "$current" || return 1
+            fi
+        fi
+        if [ "$had_plist" = 1 ]; then
+            /bin/mv -f "$old_plist" "$plist" || return 1
+        else
+            /bin/rm -f "$plist" || return 1
+        fi
+    fi
+    if [ "$previous_job" = 1 ]; then
+        restore_job
+    fi
+}
+
 cleanup() {
     status=$?
     trap - EXIT HUP INT TERM
     if [ "$finished" = 0 ]; then
-        if [ "$changing" = 1 ]; then
-            stop_job || :
-            if [ "$(/usr/bin/readlink "$current" 2>/dev/null || :)" = "${runtime##*/}" ]; then
-                /bin/rm -f "$current"
-                if [ -n "$old_runtime" ]; then /bin/ln -s "$old_runtime" "$current"; fi
-            fi
-            if [ "$had_plist" = 1 ]; then
-                /bin/mv -f "$old_plist" "$plist" && start_job || :
-            else
-                /bin/rm -f "$plist"
-            fi
+        if rollback; then
+            [ -z "$runtime" ] || /bin/rm -rf "$runtime"
+        else
+            printf '%s\n' "macOS could not restore the previous connection service." >&2
         fi
-        [ -z "$runtime" ] || /bin/rm -rf "$runtime"
     fi
     [ -z "$new_plist" ] || /bin/rm -f "$new_plist"
     /bin/rm -f "$next_link" "$old_plist"
@@ -306,8 +356,8 @@ if [ -f "$plist" ]; then
 fi
 /bin/rm -f "$next_link"
 /bin/ln -s "${runtime##*/}" "$next_link"
-stop_job || fail 25 "macOS could not stop the previous connection service."
-changing=1
+stop_job repair || fail 25 "macOS could not confirm the previous connection service stopped."
+replacing=1
 /bin/mv -f "$new_plist" "$plist" && start_job || fail 25 "macOS could not start the connection service."
 /bin/mv -fh "$next_link" "$current" || fail 25 "Could not switch to the new Python runtime."
 finished=1

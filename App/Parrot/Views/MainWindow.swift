@@ -95,7 +95,7 @@ struct MainWindow: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 Divider()
-                statusBar
+                MainWindowStatusBar(model: model)
             }
             .toolbar {
                 ToolbarItem {
@@ -166,7 +166,86 @@ struct MainWindow: View {
         .padding(10)
     }
 
-    private var statusBar: some View {
+    private var locationMap: some View {
+        let route = model.route
+        let editingRoute = mode == .route
+        let ambient = model.ambient
+        let ambientContent: AmbientMapContent? = switch mode {
+        case .wander:
+            AmbientMapContent(wander: ambient.wanderCenter.map {
+                                  .init(circle: .init(center: $0, radius: ambient.wanderRadius),
+                                        mode: ambient.wanderMode, favorites: ambient.favorites)
+                              },
+                              parkPaths: ambient.wanderStyle == .park ? ambient.parkPaths : [],
+                              selectedFavoriteID: ambient.selectedFavoriteID,
+                              onSelectFavorite: route.canEdit ? { id in
+                                  if route.canEdit { ambient.selectFavorite(id) }
+                              } : nil,
+                              canDragCenter: route.canEdit,
+                              onDragCenter: { if route.canEdit { ambient.wanderCenter = $0 } })
+        case .house:
+            AmbientMapContent(houseOutline: ambient.houseOutline, bedroom: ambient.bedroom)
+        default: nil
+        }
+        return LocationMap(pin: editingRoute ? nil : model.selectedPin,
+                           model: model,
+                           waypoints: editingRoute ? route.waypoints : [],
+                           route: editingRoute ? route.displayedRoute : route.playingRoute,
+                           isPlanning: editingRoute && route.isPlanning,
+                           canDragWaypoints: editingRoute && route.canEdit,
+                           onDragWaypoint: route.relocate(_:to:),
+                           usesCellTowerData: route.usesCellTowerData,
+                           travelMode: route.mode,
+                           ambient: ambientContent,
+                           destination: mapDestination, onDropPin: dropPin)
+        .overlay(alignment: .bottomLeading) {
+            MapRouteHUD(model: model)
+        }
+    }
+
+    private func dropPin(_ pin: MapPin) {
+        switch mode {
+        case .route: model.route.add(pin)
+        case .wander: if model.route.canEdit { model.ambient.wanderClick(pin) }
+        case .house: if model.route.canEdit { model.ambient.houseClick(pin) }
+        default: model.selectedPin = pin
+        }
+    }
+
+    private func chooseWanderPlace(_ pin: MapPin) {
+        guard model.route.canEdit else { return }
+        let ambient = model.ambient
+        let tool = ambient.wanderTool
+        if tool != .drawPath, !ambient.wanderClick(pin) { return }
+        mapDestination = MapDestination(pin: pin,
+                                        meters: tool == .setCenter ? max(1_500, ambient.wanderRadius * 3) : 7_000)
+    }
+
+    private func findHouse(_ pin: MapPin) {
+        mapDestination = MapDestination(pin: pin, meters: 150)
+    }
+
+    private func addRoutePlace(_ pin: MapPin) {
+        guard model.route.canEdit else { return }
+        model.route.add(pin)
+        mapDestination = MapDestination(pin: pin)
+    }
+
+    private func choosePlace(_ pin: MapPin) {
+        model.selectedPin = pin
+        mapDestination = MapDestination(pin: pin)
+    }
+
+    private struct SetupTrigger: Equatable {
+        var phoneID: String?
+        var ready: Bool
+    }
+}
+
+private struct MainWindowStatusBar: View {
+    let model: AppModel
+
+    var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 14) {
                 phoneStatus
@@ -216,84 +295,19 @@ struct MainWindow: View {
             Label(model.phoneDescription, systemImage: "iphone")
         }
     }
+}
 
-    private var locationMap: some View {
-        let route = model.route
-        let editingRoute = mode == .route
-        let ambient = model.ambient
-        let ambientContent: AmbientMapContent? = switch mode {
-        case .wander:
-            AmbientMapContent(wander: ambient.wanderArea,
-                              parkPaths: ambient.wanderStyle == .park ? ambient.parkPaths : [],
-                              selectedFavoriteID: ambient.selectedFavoriteID,
-                              onSelectFavorite: route.canEdit ? { id in
-                                  if route.canEdit { ambient.selectFavorite(id) }
-                              } : nil,
-                              canDragCenter: route.canEdit,
-                              onDragCenter: { if route.canEdit { ambient.wanderCenter = $0 } })
-        case .house:
-            AmbientMapContent(houseOutline: ambient.houseOutline, bedroom: ambient.bedroom)
-        default: nil
+private struct MapRouteHUD: View {
+    let model: AppModel
+
+    var body: some View {
+        if model.showsRouteStop {
+            RouteHUD(model: model, compact: true)
+                .fixedSize()
+                .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
+                .padding(.leading, 12)
+                .padding(.bottom, 28)
         }
-        return LocationMap(pin: editingRoute ? nil : model.selectedPin,
-                           phoneLocation: model.phoneLocationMarker,
-                           waypoints: editingRoute ? route.waypoints : [],
-                           route: editingRoute ? route.displayedRoute : route.playingRoute,
-                           isPlanning: editingRoute && route.isPlanning,
-                           canDragWaypoints: editingRoute && route.canEdit,
-                           onDragWaypoint: route.relocate(_:to:),
-                           usesCellTowerData: route.usesCellTowerData,
-                           travelMode: route.mode,
-                           previewPosition: route.previewPosition,
-                           ambient: ambientContent,
-                           destination: mapDestination, onDropPin: dropPin)
-        .overlay(alignment: .bottomLeading) {
-            if model.showsRouteStop {
-                RouteHUD(model: model, compact: true)
-                    .fixedSize()
-                    .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
-                    .padding(.leading, 12)
-                    .padding(.bottom, 28)
-            }
-        }
-    }
-
-    private func dropPin(_ pin: MapPin) {
-        switch mode {
-        case .route: model.route.add(pin)
-        case .wander: if model.route.canEdit { model.ambient.wanderClick(pin) }
-        case .house: if model.route.canEdit { model.ambient.houseClick(pin) }
-        default: model.selectedPin = pin
-        }
-    }
-
-    private func chooseWanderPlace(_ pin: MapPin) {
-        guard model.route.canEdit else { return }
-        let ambient = model.ambient
-        let tool = ambient.wanderTool
-        if tool != .drawPath, !ambient.wanderClick(pin) { return }
-        mapDestination = MapDestination(pin: pin,
-                                        meters: tool == .setCenter ? max(1_500, ambient.wanderRadius * 3) : 7_000)
-    }
-
-    private func findHouse(_ pin: MapPin) {
-        mapDestination = MapDestination(pin: pin, meters: 150)
-    }
-
-    private func addRoutePlace(_ pin: MapPin) {
-        guard model.route.canEdit else { return }
-        model.route.add(pin)
-        mapDestination = MapDestination(pin: pin)
-    }
-
-    private func choosePlace(_ pin: MapPin) {
-        model.selectedPin = pin
-        mapDestination = MapDestination(pin: pin)
-    }
-
-    private struct SetupTrigger: Equatable {
-        var phoneID: String?
-        var ready: Bool
     }
 }
 
