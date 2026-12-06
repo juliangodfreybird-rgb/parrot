@@ -33,11 +33,61 @@ ZIP="$DIST/Parrot-$VERSION.zip"
 DMG="$DIST/Parrot-$VERSION.dmg"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-ditto "$APP" "$STAGE/Parrot.app"
-ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname Parrot -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+# --- DMG: branded Finder window (background art + AppleScript layout) ---
+WORK="$(mktemp -d)"
+VOLNAME="Parrot-build-$$"  # unique while laying out (another "Parrot" volume may be mounted); renamed below
+MNT=""
+cleanup() {
+  [ -n "$MNT" ] && hdiutil detach "$DEV" -force >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+swift "$ROOT/scripts/dmg/make-background.swift" "$WORK/bg"
+tiffutil -cathidpicheck "$WORK/bg.png" "$WORK/bg@2x.png" -out "$WORK/background.tiff"
+
+RW="$WORK/rw.dmg"
+hdiutil create -size 80m -fs HFS+ -volname "$VOLNAME" -ov "$RW" >/dev/null
+ATTACH="$(hdiutil attach "$RW" -readwrite -noverify -noautoopen)"
+MNT="$(echo "$ATTACH" | awk -F'\t' '/\/Volumes\//{print $NF; exit}')"
+DEV="$(echo "$ATTACH" | awk '/Apple_HFS/{print $1; exit}')"
+[ -d "$MNT" ] || { echo "Failed to mount temp dmg" >&2; exit 1; }
+ditto "$APP" "$MNT/Parrot.app"
+ln -s /Applications "$MNT/Applications"
+mkdir "$MNT/.background"
+cp "$WORK/background.tiff" "$MNT/.background/background.tiff"
+cp "$APP/Contents/Resources/AppIcon.icns" "$MNT/.VolumeIcon.icns" 2>/dev/null \
+  && SetFile -a C "$MNT" 2>/dev/null || true
+
+DISK="$(basename "$MNT")"
+osascript <<OSA
+tell application "Finder"
+  tell disk "$DISK"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set the bounds of container window to {200, 120, 860, 548}
+    set opts to the icon view options of container window
+    set arrangement of opts to not arranged
+    set icon size of opts to 112
+    set text size of opts to 13
+    set background picture of opts to file ".background:background.tiff"
+    set position of item "Parrot.app" of container window to {175, 230}
+    set position of item "Applications" of container window to {485, 230}
+    update without registering applications
+    delay 2
+    close
+  end tell
+end tell
+OSA
+diskutil rename "$MNT" Parrot >/dev/null
+sync
+sleep 2
+hdiutil detach "$DEV" >/dev/null || hdiutil detach "$DEV" -force >/dev/null
+MNT=""
+rm -f "$DMG"
+hdiutil convert "$RW" -format UDZO -imagekey zlib-level=9 -o "$DMG" >/dev/null
 
 # Copy of the app for install-parrot.sh
 ditto "$APP" "$DIST/Parrot.app"
