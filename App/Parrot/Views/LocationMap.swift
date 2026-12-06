@@ -68,7 +68,7 @@ struct LocationMap: View {
                 if let ambient { ambientContent(ambient, proxy: proxy) }
                 if let pin {
                     Marker(pin.name, systemImage: "mappin", coordinate: pin.coordinate.mapCoordinate)
-                        .tint(Color(.accent))
+                        .tint(ParrotPalette.accent)
                 }
             }
             .mapStyle(appearance.style)
@@ -180,10 +180,10 @@ struct LocationMap: View {
             ForEach(parkGeometry) { path in
                 if let polyline = path.polyline {
                     MapPolyline(polyline)
-                        .stroke(Color.purple, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                        .stroke(ParrotPalette.parkPath, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
                 } else if let point = path.start {
                     Annotation("Path start", coordinate: point.mapCoordinate, anchor: .center) {
-                        Circle().fill(.purple)
+                        Circle().fill(ParrotPalette.parkPath)
                             .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
                             .frame(width: 12, height: 12)
                             .allowsHitTesting(false)
@@ -201,16 +201,16 @@ struct LocationMap: View {
         }
         if let housePolygon {
             MapPolygon(housePolygon)
-                .foregroundStyle(Color.orange.opacity(0.22))
-                .stroke(Color.orange, lineWidth: 2.5)
+                .foregroundStyle(ParrotPalette.houseFill)
+                .stroke(ParrotPalette.houseOutline, lineWidth: 2.5)
         } else if let houseLine {
             MapPolyline(houseLine)
-                .stroke(Color.orange, lineWidth: 2.5)
+                .stroke(ParrotPalette.houseOutline, lineWidth: 2.5)
         }
         ForEach(Array(ambient.houseOutline.enumerated()), id: \.offset) { index, corner in
             Annotation("Corner \(index + 1)", coordinate: corner.mapCoordinate, anchor: .center) {
                 Circle().fill(.white)
-                    .overlay { Circle().strokeBorder(.orange, lineWidth: 3) }
+                    .overlay { Circle().strokeBorder(ParrotPalette.houseOutline, lineWidth: 3) }
                     .frame(width: 12, height: 12)
                     .shadow(radius: 1.5, y: 1)
             }
@@ -221,7 +221,7 @@ struct LocationMap: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 28, height: 28)
-                    .background(.purple.gradient, in: Circle())
+                    .background(ParrotPalette.bedroom.gradient, in: Circle())
                     .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
                     .shadow(radius: 2, y: 1)
             }
@@ -236,7 +236,7 @@ struct LocationMap: View {
             .font(.system(size: 12, weight: .bold))
             .foregroundStyle(.white)
             .frame(width: Self.favoriteMarkerSize, height: Self.favoriteMarkerSize)
-            .background(selected ? Color.accentColor.gradient : Color.yellow.gradient, in: Circle())
+            .background(selected ? ParrotPalette.accent.gradient : ParrotPalette.favorite.gradient, in: Circle())
             .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
             .shadow(radius: 2, y: 1)
             .contentShape(Circle())
@@ -372,9 +372,9 @@ private struct LiveMapMarkers: View {
             if let point = previewPoint, bounds.contains(point) {
                 Circle()
                     .fill(.white)
-                    .overlay { Circle().strokeBorder(.blue, lineWidth: 3) }
+                    .overlay { Circle().strokeBorder(ParrotPalette.preview, lineWidth: 3) }
                     .frame(width: 18, height: 18)
-                    .shadow(color: .blue.opacity(0.65), radius: 4)
+                    .shadow(color: ParrotPalette.preview.opacity(0.65), radius: 4)
                     .accessibilityLabel("Preview position")
                     .position(point)
             }
@@ -387,12 +387,12 @@ private struct LiveMapMarkers: View {
         let title = phoneLocation.isConfirmed ? "Current iPhone location" : "Last confirmed iPhone location"
         return Image(systemName: phoneLocation.isConfirmed ? "iphone.gen3" : "clock")
             .font(.system(size: 13, weight: .bold))
-            .foregroundStyle(phoneLocation.isConfirmed ? Color.white : Color.orange)
+            .foregroundStyle(phoneLocation.isConfirmed ? ParrotPalette.markerRing : ParrotPalette.phoneUncertain)
             .frame(width: 28, height: 28)
-            .background(phoneLocation.isConfirmed ? AnyShapeStyle(.indigo) : AnyShapeStyle(.regularMaterial),
+            .background(phoneLocation.isConfirmed ? AnyShapeStyle(ParrotPalette.phoneConfirmed) : AnyShapeStyle(.regularMaterial),
                         in: Circle())
             .overlay {
-                Circle().strokeBorder(phoneLocation.isConfirmed ? Color.white : Color.orange, lineWidth: 2)
+                Circle().strokeBorder(phoneLocation.isConfirmed ? ParrotPalette.markerRing : ParrotPalette.phoneUncertain, lineWidth: 2)
             }
             .overlay(alignment: .bottom) {
                 if !phoneLocation.isConfirmed {

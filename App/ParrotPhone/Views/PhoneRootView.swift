@@ -46,6 +46,7 @@ struct PhoneRootView: View {
     // Shared with the Mac app's code: Saved items (Route/Wander/House) and the Wander/House editors.
     @State private var library = LibraryModel(gpx: GPX())
     @State private var ambient = AmbientModel()
+    @State private var routeDraft: PhoneRouteDraft
 
     private enum Modal: String, Identifiable {
         case settings, setup, goHome
@@ -55,6 +56,7 @@ struct PhoneRootView: View {
     init(session: PhoneSession, search: any PlaceSearching) {
         self.session = session
         self.search = search
+        _routeDraft = State(initialValue: RouteTab.makeDraft(for: session))
         #if DEBUG
         if ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1" {
             _places = State(initialValue: PlacesStore(file: URL.temporaryDirectory
@@ -166,7 +168,7 @@ struct PhoneRootView: View {
                             showsDetails: detent != Self.small,
                             onChoose: selectPlace, onSearchFocus: expandDetails)
             case .route:
-                RouteTab(session: session, library: library, plannedRoute: $draftRoute, pin: pin?.coordinate)
+                RouteTab(session: session, library: library, plannedRoute: $draftRoute, pin: pin?.coordinate, draft: routeDraft)
             case .wander:
                 WanderTab(session: session, ambient: ambient, library: library, area: $draftWander, pin: pin?.coordinate)
             case .house:
@@ -189,10 +191,10 @@ struct PhoneRootView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity, minHeight: 48)
-                    .foregroundStyle(tab == item ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(tab == item ? ParrotPalette.accent : Color.secondary)
                     .background {
                         if tab == item {
-                            RoundedRectangle(cornerRadius: 11).fill(Color.accentColor.opacity(0.13))
+                            RoundedRectangle(cornerRadius: 11).fill(ParrotPalette.accent.opacity(0.13))
                         }
                     }
                     .contentShape(Rectangle())
@@ -214,7 +216,7 @@ struct PhoneRootView: View {
                 Image(systemName: "iphone.gen3")
                     .font(.system(size: 16, weight: .semibold))
                     .frame(width: 35, height: 35)
-                    .foregroundStyle(session.isConnected ? Color.accentColor : .orange)
+                    .foregroundStyle(session.isConnected ? ParrotPalette.accent : ParrotPalette.warning)
                     .background(.quaternary, in: Circle())
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
@@ -240,7 +242,7 @@ struct PhoneRootView: View {
                         .labelStyle(.iconOnly)
                         .buttonStyle(.plain)
                 }
-                .foregroundStyle(.orange)
+                .foregroundStyle(ParrotPalette.warning)
             }
         }
     }
@@ -381,7 +383,7 @@ private struct MapButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(isEnabled ? Color.accentColor : Color.secondary)
+            .foregroundStyle(isEnabled ? ParrotPalette.accent : Color.secondary)
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }

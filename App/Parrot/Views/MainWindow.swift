@@ -89,7 +89,7 @@ struct MainWindow: View {
             }
         }
         .frame(minWidth: 880, minHeight: 560)
-        .tint(Color(.accent))
+        .tint(ParrotPalette.accent)
         .onChange(of: setupTrigger, initial: true) { _, trigger in
             if !acceptedLocationNotice || !trigger.ready { showingSetup = true }
         }
@@ -131,10 +131,10 @@ struct MainWindow: View {
                         Text(item.rawValue).font(.caption.weight(.medium))
                     }
                     .frame(maxWidth: .infinity, minHeight: 49)
-                    .foregroundStyle(mode == item ? Color(.accent) : Color.primary)
+                    .foregroundStyle(mode == item ? ParrotPalette.accent : Color.primary)
                     .background {
                         if mode == item {
-                            RoundedRectangle(cornerRadius: 9).fill(Color(.accent).opacity(0.13))
+                            RoundedRectangle(cornerRadius: 9).fill(ParrotPalette.accent.opacity(0.13))
                         }
                     }
                     .contentShape(Rectangle())
@@ -322,7 +322,7 @@ struct ErrorBanner: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.circle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(ParrotPalette.warning)
                 .accessibilityHidden(true)
             Text(message)
                 .fixedSize(horizontal: false, vertical: true)
@@ -337,7 +337,7 @@ struct ErrorBanner: View {
             }
         }
         .padding(12)
-        .background(.orange.opacity(0.13))
+        .background(ParrotPalette.warning.opacity(0.13))
     }
 }
 

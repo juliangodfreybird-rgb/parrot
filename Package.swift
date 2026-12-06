@@ -10,7 +10,8 @@ let package = Package(
     targets: [
         .target(name: "ParrotCore", plugins: ["TunnelPayloadHashes"]),
         .plugin(name: "TunnelPayloadHashes", capability: .buildTool()),
-        .target(name: "ParrotAppModel", dependencies: ["ParrotCore"], path: "App/Parrot/Model", exclude: ["PlaceSearch.swift"]),
+        .target(name: "ParrotAppModel", dependencies: ["ParrotCore"], path: "App",
+                exclude: ["Parrot/Model/PlaceSearch.swift", "Parrot/Assets.xcassets", "Parrot/Views", "Parrot/Services", "Parrot/ParrotApp.swift", "ParrotPhone", "ParrotPhoneTests", "TunnelHelper"], sources: ["Parrot/Model", "Shared"]),
         .testTarget(name: "ParrotCoreTests", dependencies: ["ParrotCore", "ParrotAppModel"]),
     ]
 )

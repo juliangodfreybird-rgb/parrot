@@ -68,7 +68,7 @@ struct ParrotSettings: View {
 
                 if let error {
                     Label(error.message, systemImage: "exclamationmark.circle")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(ParrotPalette.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Text("Cell data © OpenCelliD contributors, CC BY-SA 4.0")

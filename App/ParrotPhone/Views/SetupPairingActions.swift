@@ -41,7 +41,7 @@ struct SetupPairingActions: View {
                 }
             }
             if let error = store.errorMessage {
-                Text(error).font(.footnote).foregroundStyle(.red)
+                Text(error).font(.footnote).foregroundStyle(ParrotPalette.danger)
                     .accessibilityAddTraits(.updatesFrequently)
             }
         }

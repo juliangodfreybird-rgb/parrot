@@ -103,7 +103,7 @@ struct TeleportTab: View {
         placeRow(place)
             .swipeActions(edge: .trailing) {
                 Button("Delete", systemImage: "trash", role: .destructive) { delete(place) }
-                Button("Rename", systemImage: "pencil") { rename(place) }.tint(Color.accentColor)
+                Button("Rename", systemImage: "pencil") { rename(place) }.tint(ParrotPalette.accent)
             }
             .accessibilityAction(named: "Rename") { rename(place) }
             .accessibilityAction(named: "Delete") { delete(place) }

@@ -126,7 +126,7 @@ struct TeleportSidebar: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .tint(.red)
+                .tint(ParrotPalette.danger)
                 .disabled(model.restoreUnavailable != nil)
                 .accessibilityHint(model.restoreUnavailable ?? "Return your iPhone to its real location.")
                 .help(model.restoreUnavailable ?? "Return your iPhone to its real location.")

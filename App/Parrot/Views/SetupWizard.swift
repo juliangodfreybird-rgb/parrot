@@ -141,7 +141,7 @@ struct SetupWizard: View {
         HStack(alignment: .top, spacing: 12) {
             Text("\(number)")
                 .font(.callout.monospacedDigit().weight(.semibold))
-                .foregroundStyle(active ? Color(.accent) : Color.secondary)
+                .foregroundStyle(active ? ParrotPalette.accent : Color.secondary)
                 .frame(width: 25, height: 25)
                 .background(.quaternary, in: Circle())
                 .accessibilityHidden(true)
@@ -154,7 +154,7 @@ struct SetupWizard: View {
                     Spacer()
                     if complete {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
+                            .foregroundStyle(ParrotPalette.success)
                             .accessibilityLabel("Complete")
                     }
                 }
@@ -166,7 +166,7 @@ struct SetupWizard: View {
         .padding(11)
         .background {
             RoundedRectangle(cornerRadius: 10)
-                .fill(active ? Color(.accent).opacity(0.09) : Color.clear)
+                .fill(active ? ParrotPalette.accent.opacity(0.09) : Color.clear)
         }
     }
 }
@@ -188,7 +188,7 @@ struct ConnectionServiceControls: View {
             }
             if let error = model.connectionError {
                 Label(error.message, systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(ParrotPalette.danger)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -255,7 +255,7 @@ struct LocationNotice: View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Welcome to Parrot", systemImage: "location.circle.fill")
                 .font(.title2.bold())
-                .foregroundStyle(Color(.accent))
+                .foregroundStyle(ParrotPalette.accent)
                 .accessibilityAddTraits(.isHeader)
             Text("Some location-based games and dating apps may ban accounts for changing their location. Use Parrot responsibly.")
             Text("Parrot doesn’t collect your data.")

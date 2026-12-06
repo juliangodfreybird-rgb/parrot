@@ -8,7 +8,143 @@ struct HouseTab: View {
     @Binding var area: HouseArea?
     let pin: Coordinate?
 
+    static let tooBigMessage = "That outline is too big for a house. Outline just the building (up to about 200 m across)."
+    static let activityCaptions = [
+        "Very calm — phone mostly left on a table",
+        "Calm",
+        "Normal",
+        "Active",
+        "Very active — up and about",
+    ]
+
+    private var locked: Bool { AmbientGlue.isBusy(session) }
+
+    private var startHint: String? {
+        if ambient.houseOutlineIsValid { return nil }
+        return ambient.houseOutlineIsTooBig ? Self.tooBigMessage : "Outline the house with at least 3 corners first."
+    }
+
     var body: some View {
-        ContentUnavailableView("House", systemImage: PhoneTab.house.symbol)
+        @Bindable var ambient = ambient
+        VStack(spacing: 4) {
+            AmbientPlaybackBar(session: session, kind: .house, startHint: startHint) {
+                Task { await AmbientGlue.start(.house, ambient: self.ambient, session: session) }
+            }
+            .padding(.horizontal, 18)
+            List {
+                Section {
+                    Picker("Tool", selection: $ambient.houseTool) {
+                        Text("Outline").tag(HouseTool.outline)
+                        Text("Bedroom").tag(HouseTool.bedroom)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text(ambient.houseTool == .bedroom ? "Touch and hold inside the house to place the bedroom"
+                         : "Touch and hold around the house to outline it")
+                        .font(.headline)
+                    Text(outlineHelp).font(.callout).foregroundStyle(.secondary)
+                    if ambient.houseOutlineIsTooBig {
+                        Label(Self.tooBigMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout).foregroundStyle(ParrotPalette.warning)
+                    }
+                    HStack {
+                        Button {
+                            ambient.undoCorner()
+                        } label: {
+                            Label("Undo last corner", systemImage: "arrow.uturn.backward")
+                        }
+                        .disabled(ambient.houseOutline.isEmpty)
+                        Spacer()
+                        Button("Clear", role: .destructive) { ambient.clearHouse() }
+                            .disabled(ambient.houseOutline.isEmpty && ambient.bedroom == nil)
+                    }
+                    .buttonStyle(.borderless)
+                }
+                activitySection
+                bedroomSection
+                AmbientSavedSection(library: library, kind: .house, items: library.houses,
+                                    current: ambient.houseArea.map(SavedItem.Content.house),
+                                    defaultName: "House, \(Date.now.formatted(date: .abbreviated, time: .omitted))",
+                                    locked: locked) { item in
+                    if case let .house(loaded) = item.content { ambient.load(loaded) }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(13)
+            .scrollContentBackground(.hidden)
+            .disabled(locked)
+        }
+        .onAppear {
+            AmbientGlue.wireLoading(ambient: ambient, library: library, session: session)
+            area = ambient.houseArea
+        }
+        .onChange(of: ambient.houseArea) { _, new in area = new }
+        .onChange(of: pin) { _, new in
+            if let new { AmbientGlue.route(pin: new, kind: .house, ambient: ambient, locked: locked) }
+        }
+    }
+
+    private var outlineHelp: String {
+        switch ambient.houseOutline.count {
+        case 0: "Add a corner each time you drop a pin. You need at least 3."
+        case 1, 2: "Keep adding corners. You need at least 3."
+        default: "\(ambient.houseOutline.count) corners. They’ll move around slowly inside this outline."
+        }
+    }
+
+    private var activitySection: some View {
+        Section {
+            HStack(spacing: 4) {
+                ForEach(HouseArea.activityRange, id: \.self) { level in
+                    Button {
+                        ambient.setHouseActivity(level)
+                    } label: {
+                        Image(systemName: level <= ambient.houseActivityLevel ? "circle.fill" : "circle")
+                            .foregroundStyle(level <= ambient.houseActivityLevel ? Color.accentColor : Color.secondary)
+                            .frame(minWidth: 44, minHeight: 36)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Activity level \(level) of 5")
+                    .accessibilityAddTraits(level == ambient.houseActivityLevel ? .isSelected : [])
+                }
+            }
+            Text(Self.activityCaptions[ambient.houseActivityLevel - 1]).font(.callout).foregroundStyle(.secondary)
+            Text("At night it barely moves.").font(.caption).foregroundStyle(.secondary)
+        } header: {
+            Label("Activity level", systemImage: "figure.walk")
+        }
+    }
+
+    private var bedroomSection: some View {
+        Section {
+            Text("At night they stay here.").font(.callout).foregroundStyle(.secondary)
+            if ambient.houseTool == .bedroom {
+                HStack {
+                    Label("Drop a pin inside the outline", systemImage: "bed.double.fill").font(.callout)
+                    Spacer()
+                    Button("Cancel") { ambient.houseTool = .outline }.buttonStyle(.borderless)
+                }
+            } else {
+                HStack {
+                    Button {
+                        ambient.houseTool = .bedroom
+                    } label: {
+                        Label(ambient.bedroom == nil ? "Bedroom" : "Move bedroom", systemImage: "bed.double.fill")
+                    }
+                    Spacer()
+                    if ambient.bedroom != nil {
+                        Button("Remove", role: .destructive) { ambient.removeBedroom() }
+                    }
+                }
+                .buttonStyle(.borderless)
+            }
+            if ambient.bedroomIsOutside {
+                Label("The bedroom is outside the outline. Move it inside the house.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(ParrotPalette.warning)
+            }
+        } header: {
+            Label("Bedroom (optional)", systemImage: "bed.double")
+        }
     }
 }

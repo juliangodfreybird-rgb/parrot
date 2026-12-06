@@ -30,7 +30,7 @@ struct FloatingJoystick: View {
             }
             .font(.body.weight(.semibold))
             .buttonStyle(.plain)
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(ParrotPalette.accent)
             if session.settings.advancedControls {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(session.settings.unit.format(metersPerSecond: session.currentSpeed))
@@ -52,13 +52,13 @@ struct FloatingJoystick: View {
     private var stick: some View {
         let radius = diameter / 2
         return ZStack {
-            Circle().fill(Color.accentColor.opacity(0.10))
-            Circle().strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 1)
+            Circle().fill(ParrotPalette.accent.opacity(0.10))
+            Circle().strokeBorder(ParrotPalette.accent.opacity(0.24), lineWidth: 1)
             Image(systemName: "chevron.up")
                 .font(.caption2.bold())
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(ParrotPalette.accent)
                 .offset(y: -radius + 11)
-            Circle().fill(Color.accentColor.gradient)
+            Circle().fill(ParrotPalette.accent.gradient)
                 .frame(width: 42, height: 42)
                 .shadow(color: .black.opacity(0.17), radius: 3, y: 2)
                 .offset(thumb)

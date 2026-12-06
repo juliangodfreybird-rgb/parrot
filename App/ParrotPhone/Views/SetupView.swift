@@ -98,14 +98,14 @@ struct SetupView: View {
                 HStack {
                     if complete {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(ParrotPalette.accent)
                             .accessibilityLabel("Complete")
                     } else {
                         Text("\(number)")
                             .font(.caption.weight(.bold))
                             .frame(width: 24, height: 24)
-                            .foregroundStyle(Color.accentColor)
-                            .background(Color.accentColor.opacity(0.15), in: Circle())
+                            .foregroundStyle(ParrotPalette.accent)
+                            .background(ParrotPalette.accent.opacity(0.15), in: Circle())
                             .accessibilityLabel("Step \(number)")
                     }
                     Text(title).font(.headline)

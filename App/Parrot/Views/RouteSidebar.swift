@@ -395,14 +395,6 @@ extension TravelMode {
         }
     }
 
-    var color: Color {
-        switch self {
-        case .walk: .teal
-        case .bike: .indigo
-        case .drive: .orange
-        }
-    }
-
     var routeName: String {
         switch self {
         case .walk: "Walking route"

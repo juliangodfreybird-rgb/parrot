@@ -21,11 +21,11 @@ struct RouteHUD: View {
                 if mode == .drive, route.isStoppedAtRedLight {
                     Label("Red light", systemImage: "circle.fill")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(ParrotPalette.danger)
                 } else if route.isStoppedAtStopSign {
                     Label("Stop sign", systemImage: "octagon.fill")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(ParrotPalette.danger)
                 }
                 if route.advancedControls {
                     Divider()
@@ -57,7 +57,7 @@ struct RouteHUD: View {
         let color: Color
         switch plan {
         case let .wander(area): (symbol, color) = (area.mode.symbol, area.mode.color)
-        case .house: (symbol, color) = ("house.fill", .orange)
+        case .house: (symbol, color) = ("house.fill", ParrotPalette.houseOutline)
         }
         return HStack(spacing: 12) {
             Image(systemName: symbol)
@@ -171,7 +171,7 @@ struct RouteHUD: View {
                     .font(.caption.weight(.medium))
                     .padding(.horizontal, 6)
                     .frame(height: 23)
-                    .background(manualLevel == nil ? Color.accentColor.opacity(0.19) : .clear,
+                    .background(manualLevel == nil ? ParrotPalette.accent.opacity(0.19) : .clear,
                                 in: RoundedRectangle(cornerRadius: 4))
                     .contentShape(Rectangle())
             }
@@ -186,7 +186,7 @@ struct RouteHUD: View {
                         route.setSignal(.manual(bar))
                     } label: {
                         barShape(bar, filled: manualLevel.map { bar <= $0 } ?? false)
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(ParrotPalette.accent)
                             .frame(width: 13, height: 23, alignment: .bottom)
                             .padding(.bottom, 4)
                             .contentShape(Rectangle())
@@ -271,8 +271,11 @@ private struct PercentButton: NSViewRepresentable {
     }
 
     final class RepeatButton: NSButton {
-        static let fill = NSColor(calibratedRed: 0.42, green: 0.74, blue: 0.98, alpha: 1)
-        static let pressedFill = NSColor(calibratedRed: 0.27, green: 0.60, blue: 0.90, alpha: 1)
+        static let fill = NSColor(calibratedRed: ParrotPalette.joystickRGB.red, green: ParrotPalette.joystickRGB.green,
+                                  blue: ParrotPalette.joystickRGB.blue, alpha: 1)
+        static let pressedFill = NSColor(calibratedRed: ParrotPalette.joystickPressedRGB.red,
+                                         green: ParrotPalette.joystickPressedRGB.green,
+                                         blue: ParrotPalette.joystickPressedRGB.blue, alpha: 1)
         var step: ((Int) -> Void)?
 
         static let diameter: CGFloat = 26
@@ -397,7 +400,7 @@ private struct SpeedLimitSign: View {
                 .font(.system(size: 15, weight: .black, design: .monospaced))
                 .frame(width: 35, height: 35)
                 .background(.white, in: Circle())
-                .overlay { Circle().strokeBorder(.red, lineWidth: 3) }
+                .overlay { Circle().strokeBorder(ParrotPalette.danger, lineWidth: 3) }
         }
     }
 }
@@ -411,7 +414,7 @@ private struct LagIndicator: View {
             Text("Lagging")
         } icon: {
             Circle()
-                .fill(.orange)
+                .fill(ParrotPalette.warning)
                 .frame(width: 5, height: 5)
                 .opacity(pulsing ? 0.35 : 1)
         }
@@ -433,33 +436,5 @@ extension SignalLevel {
         case .two: "Weak signal"
         case .one: "Very weak signal"
         }
-    }
-
-    var indicatorColor: Color {
-        switch self {
-        case .four, .three: .primary
-        case .two: .orange
-        case .one: .red
-        }
-    }
-
-    func mapColor(for mode: TravelMode) -> Color {
-        switch self {
-        case .four: mode.color
-        case .three: mode.color.mixWithWhite
-        case .two: Color(red: 0.92, green: 0.62, blue: 0.16)
-        case .one: Color(red: 0.81, green: 0.25, blue: 0.30)
-        }
-    }
-}
-
-private extension Color {
-    var mixWithWhite: Color {
-        let rgb = NSColor(self).usingColorSpace(.deviceRGB)
-        guard let rgb else { return opacity(0.65) }
-        let white = 0.4
-        return Color(red: rgb.redComponent * (1 - white) + white,
-                     green: rgb.greenComponent * (1 - white) + white,
-                     blue: rgb.blueComponent * (1 - white) + white)
     }
 }

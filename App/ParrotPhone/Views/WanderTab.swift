@@ -8,7 +8,164 @@ struct WanderTab: View {
     @Binding var area: WanderArea?
     let pin: Coordinate?
 
+    private var locked: Bool { AmbientGlue.isBusy(session) }
+
+    private var startHint: String? {
+        if AmbientGlue.townNeedsRoads(ambient: ambient, session: session) { return AmbientGlue.townRoadsHint }
+        return ambient.wanderStartHint
+    }
+
     var body: some View {
-        ContentUnavailableView("Wander", systemImage: PhoneTab.wander.symbol)
+        @Bindable var ambient = ambient
+        VStack(spacing: 4) {
+            AmbientPlaybackBar(session: session, kind: .wander, startHint: startHint) {
+                Task { await AmbientGlue.start(.wander, ambient: self.ambient, session: session) }
+            }
+            .padding(.horizontal, 18)
+            List {
+                Section {
+                    Picker("Wander style", selection: $ambient.wanderStyle) {
+                        ForEach(WanderStyleChoice.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text(ambient.wanderStyle == .town
+                         ? "Explores the streets like someone out for a walk — uses real roads when allowed."
+                         : "Touch and hold the map to draw a path. Drop a point near another path to join it at either end, then use Finish path to start another.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Picker("How they get around", selection: $ambient.wanderMode) {
+                        ForEach([TravelMode.walk, .bike], id: \.self) { mode in
+                            Label(mode.title, systemImage: mode.icon).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    toolSection
+                    if ambient.wanderStyle == .town, ambient.wanderCenter != nil {
+                        Text("© OpenStreetMap contributors").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                radiusSection
+                if ambient.wanderStyle == .park { parkPathsSection }
+                favoritesSection
+                AmbientSavedSection(library: library, kind: .wander, items: library.wanders,
+                                    current: ambient.wanderArea.map(SavedItem.Content.wander),
+                                    defaultName: "Wander, \(Date.now.formatted(date: .abbreviated, time: .omitted))",
+                                    locked: locked) { item in
+                    if case let .wander(loaded) = item.content { ambient.load(loaded) }
+                }
+                if ambient.wanderCenter != nil {
+                    Section {
+                        Button("Clear area", role: .destructive) { ambient.clearWander() }
+                            .buttonStyle(.borderless)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(13)
+            .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .disabled(locked)
+        }
+        .onAppear {
+            AmbientGlue.wireLoading(ambient: ambient, library: library, session: session)
+            area = ambient.wanderArea
+        }
+        .onChange(of: ambient.wanderArea) { _, new in area = new }
+        .onChange(of: pin) { _, new in
+            if let new { AmbientGlue.route(pin: new, kind: .wander, ambient: ambient, locked: locked) }
+        }
+    }
+
+    /// Set centre / Add favourite / Draw path, like the Mac's tools.
+    private var toolSection: some View {
+        @Bindable var ambient = ambient
+        var tools: [(WanderTool, String)] = [(.setCenter, "Set centre")]
+        if ambient.wanderCenter != nil { tools.append((.addFavorite, "Add favourite")) }
+        if ambient.wanderStyle == .park { tools.insert((.drawPath, "Draw path"), at: 0) }
+        return VStack(alignment: .leading, spacing: 8) {
+            Picker("Tool", selection: $ambient.wanderTool) {
+                ForEach(tools, id: \.0) { Text($0.1).tag($0.0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text(toolPrompt).font(.headline).fixedSize(horizontal: false, vertical: true)
+            if let message = ambient.wanderEditMessage, ambient.wanderTool != .setCenter {
+                Text(message).font(.caption).foregroundStyle(ParrotPalette.warning)
+            }
+        }
+    }
+
+    private var toolPrompt: String {
+        switch ambient.wanderTool {
+        case .setCenter:
+            ambient.wanderCenter == nil ? "Touch and hold the map to set the middle of the area"
+                : "Touch and hold the map to move the middle of the area"
+        case .addFavorite: "Touch and hold the map to drop a favourite spot"
+        case .drawPath: "Touch and hold the map to add a point to the path"
+        }
+    }
+
+    private var radiusSection: some View {
+        Section {
+            HStack {
+                Text("Size of the area").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(PhoneAmbientDisplay.size(ambient.wanderRadius, unit: session.settings.unit)) from the middle")
+                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Slider(value: Binding(
+                get: { PhoneAmbientDisplay.sliderPosition(for: ambient.wanderRadius) },
+                set: { ambient.setRadius(PhoneAmbientDisplay.radius(forSliderPosition: $0)) }
+            ), in: 0...1)
+            .accessibilityLabel("Size of the area")
+            .accessibilityValue(PhoneAmbientDisplay.size(ambient.wanderRadius, unit: session.settings.unit))
+            HStack(spacing: 6) {
+                ForEach(AmbientModel.presets, id: \.name) { preset in
+                    Button(preset.name) { ambient.setRadius(preset.meters) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private var parkPathsSection: some View {
+        Section {
+            HStack(spacing: 6) {
+                Button("Finish path") { ambient.finishParkPath() }.disabled(!ambient.canFinishParkPath)
+                Button("Close loop") { ambient.closeParkLoop() }.disabled(!ambient.canCloseParkLoop)
+                Button("Undo") { ambient.undoParkPoint() }.disabled(ambient.parkPaths.isEmpty)
+                Button("Clear", role: .destructive) { ambient.clearParkPaths() }.disabled(ambient.parkPaths.isEmpty)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            if let warning = ambient.parkPathWarning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(ParrotPalette.warning)
+            }
+        } header: {
+            Label("Park paths", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+        }
+    }
+
+    private var favoritesSection: some View {
+        Section {
+            if ambient.favorites.isEmpty {
+                Text("Places they like to stop and hang out, like a café or a bench.").foregroundStyle(.secondary)
+            }
+            ForEach(ambient.favorites) { spot in
+                WanderFavoriteRow(ambient: ambient, spot: spot)
+            }
+            if ambient.wanderTool != .addFavorite {
+                Button { ambient.wanderTool = .addFavorite } label: {
+                    Label("Add favourite", systemImage: "star")
+                }
+                .buttonStyle(.borderless)
+                .disabled(ambient.wanderCenter == nil)
+            }
+        } header: {
+            Label("Favourite spots", systemImage: "star")
+        }
     }
 }

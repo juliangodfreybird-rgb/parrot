@@ -30,7 +30,7 @@ struct PhoneMap: View {
                 if let route {
                     ForEach(routeLines) { line in
                         MapPolyline(line.polyline)
-                            .stroke(line.signal?.phoneMapColor(for: route.mode) ?? route.mode.mapColor,
+                            .stroke(line.signal?.mapColor(for: route.mode) ?? route.mode.color,
                                     style: routeStroke)
                     }
                 }
@@ -39,7 +39,7 @@ struct PhoneMap: View {
                 ForEach(favorites) { place in
                     Annotation(place.name, coordinate: place.coordinate.mapCoordinate, anchor: .center) {
                         Button { onFavorite(place) } label: {
-                            symbolMarker("star.fill", color: .yellow, size: 26)
+                            symbolMarker("star.fill", color: ParrotPalette.favorite, size: 26)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(place.name)
@@ -48,12 +48,12 @@ struct PhoneMap: View {
                 }
                 if let pin {
                     Marker(pin.name, systemImage: "mappin", coordinate: pin.coordinate.mapCoordinate)
-                        .tint(Color.accentColor)
+                        .tint(ParrotPalette.accent)
                 }
                 if let current {
                     let title = confirmed ? "Current iPhone location" : "Last confirmed iPhone location"
                     Annotation(title, coordinate: current.mapCoordinate, anchor: .center) {
-                        symbolMarker(confirmed ? "iphone.gen3" : "clock", color: confirmed ? .indigo : .orange, size: 28)
+                        symbolMarker(confirmed ? "iphone.gen3" : "clock", color: confirmed ? ParrotPalette.phoneConfirmed : ParrotPalette.phoneUncertain, size: 28)
                             .accessibilityLabel(title)
                     }
                     .annotationTitles(.hidden)
@@ -95,16 +95,16 @@ struct PhoneMap: View {
 
     @MapContentBuilder
     private func wanderContent(_ area: WanderArea) -> some MapContent {
-        let color = area.mode.mapColor
+        let color = area.mode.color
         MapCircle(center: area.center.mapCoordinate, radius: area.radiusMeters)
             .foregroundStyle(color.opacity(0.16))
             .stroke(color, lineWidth: 2.5)
         ForEach(parkPaths) { path in
             if let line = path.polyline {
-                MapPolyline(line).stroke(.purple, style: pathStroke)
+                MapPolyline(line).stroke(ParrotPalette.parkPath, style: pathStroke)
             } else if let start = path.start {
                 Annotation("Path start", coordinate: start.mapCoordinate, anchor: .center) {
-                    Circle().fill(.purple)
+                    Circle().fill(ParrotPalette.parkPath)
                         .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
                         .frame(width: 12, height: 12)
                 }
@@ -117,7 +117,7 @@ struct PhoneMap: View {
         .annotationTitles(.hidden)
         ForEach(area.favorites) { spot in
             Annotation(spot.name ?? "Favourite spot", coordinate: spot.coordinate.mapCoordinate, anchor: .center) {
-                symbolMarker("star.fill", color: .yellow, size: 26)
+                symbolMarker("star.fill", color: ParrotPalette.favorite, size: 26)
             }
             .annotationTitles(.hidden)
         }
@@ -127,16 +127,16 @@ struct PhoneMap: View {
     private func houseContent(_ area: HouseArea) -> some MapContent {
         if area.outline.count >= 3 {
             MapPolygon(coordinates: area.outline.map(\.mapCoordinate))
-                .foregroundStyle(Color.orange.opacity(0.22))
-                .stroke(.orange, lineWidth: 2.5)
+                .foregroundStyle(ParrotPalette.houseFill)
+                .stroke(ParrotPalette.houseOutline, lineWidth: 2.5)
         } else if area.outline.count == 2 {
             MapPolyline(coordinates: area.outline.map(\.mapCoordinate))
-                .stroke(.orange, lineWidth: 2.5)
+                .stroke(ParrotPalette.houseOutline, lineWidth: 2.5)
         }
         ForEach(Array(area.outline.enumerated()), id: \.offset) { index, corner in
             Annotation("Corner \(index + 1)", coordinate: corner.mapCoordinate, anchor: .center) {
                 Circle().fill(.white)
-                    .overlay { Circle().strokeBorder(.orange, lineWidth: 3) }
+                    .overlay { Circle().strokeBorder(ParrotPalette.houseOutline, lineWidth: 3) }
                     .frame(width: 12, height: 12)
                     .shadow(radius: 1.5, y: 1)
             }
@@ -144,7 +144,7 @@ struct PhoneMap: View {
         }
         if let bedroom = area.bedroom {
             Annotation("Bedroom", coordinate: bedroom.mapCoordinate, anchor: .center) {
-                symbolMarker("bed.double.fill", color: .purple, size: 28)
+                symbolMarker("bed.double.fill", color: ParrotPalette.bedroom, size: 28)
             }
             .annotationTitles(.hidden)
         }
@@ -170,35 +170,11 @@ extension Coordinate {
 }
 
 extension TravelMode {
-    var mapColor: Color {
-        switch self {
-        case .walk: .teal
-        case .bike: .indigo
-        case .drive: .orange
-        }
-    }
-
     var routeName: String {
         switch self {
         case .walk: "Walking route"
         case .bike: "Biking route"
         case .drive: "Driving route"
-        }
-    }
-}
-
-private extension SignalLevel {
-    func phoneMapColor(for mode: TravelMode) -> Color {
-        switch self {
-        case .four: mode.mapColor
-        case .three:
-            if #available(iOS 18, *) {
-                mode.mapColor.mix(with: .white, by: 0.4, in: .device)
-            } else {
-                mode.mapColor.opacity(0.65)
-            }
-        case .two: Color(red: 0.92, green: 0.62, blue: 0.16)
-        case .one: Color(red: 0.81, green: 0.25, blue: 0.30)
         }
     }
 }
