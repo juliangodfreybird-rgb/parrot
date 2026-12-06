@@ -136,17 +136,79 @@ struct AmbientWanderTests {
         let trails = [
             [wanderPoint(-100, 0), wanderPoint(100, 0)],
             [wanderPoint(0, -100), wanderPoint(0, 100)],
-            [wanderPoint(106, 2), wanderPoint(170, 2)],
+            [wanderPoint(54, 7), wanderPoint(54, 70)],
         ]
-        let graph = ParkStreetGraph.build(paths: trails, near: wanderCenter)
+        let graph = try ParkStreetGraph.build(paths: trails, near: wanderCenter)
         let junction = try #require(graph.nearestNode(to: wanderCenter))
         #expect(MovementGeodesy.distance(from: graph.nodes[junction], to: wanderCenter) < 0.05)
         #expect(graph.adjacent[junction].count == 4)
         let far = try #require(graph.nearestNode(to: trails[2][1]))
         let path = try #require(graph.shortestPath(from: junction, to: far))
-        #expect(path.count == 3)
-        let join = try #require(path.map { graph.edges[$0] }.first { !$0.drawn })
-        #expect(join.length < 10)
+        #expect(path.count == 2)
+        let snap = try #require(graph.nearestNode(to: wanderPoint(54, 0)))
+        #expect(MovementGeodesy.distance(from: graph.nodes[snap], to: wanderPoint(54, 0)) < 0.01)
+        #expect(graph.adjacent[snap].count == 3)
+        #expect(graph.edges.allSatisfy { $0.drawn })
+    }
+
+    @Test func parallelParkTrailsStayDisconnected() throws {
+        let trails = [0.0, 8].map { north in
+            [-100.0, -25, 25, 100].map { wanderPoint($0, north) }
+        }
+        let graph = try ParkStreetGraph.build(paths: trails, near: wanderCenter)
+        let a = try #require(graph.nearestNode(to: trails[0][0]))
+        let b = try #require(graph.nearestNode(to: trails[1][0]))
+        #expect(graph.edges.count == 6)
+        #expect(graph.shortestPath(from: a, to: b) == nil)
+
+        let favorite = FavoriteSpot(coordinate: trails[1][2], name: "Other trail", weight: 5)
+        let source = try park(seed: 18, paths: trails, favorites: [favorite])
+        for _ in 0..<600 {
+            let sample = source.advance(by: 1)
+            #expect(distance(sample.onPath, from: trails[0][0], to: trails[0][3]).0 < 0.05)
+        }
+    }
+
+    @Test func retracedParkSegmentsAreDeduplicatedBeforeTheSweep() throws {
+        let a = wanderPoint(-50, 0)
+        let b = wanderPoint(50, 0)
+        let drawing = (0...50_000).map { $0.isMultiple(of: 2) ? a : b }
+        let graph = try ParkStreetGraph.build(paths: [drawing], near: wanderCenter)
+        #expect(graph.nodes.count == 2)
+        #expect(graph.edges.count == 1)
+    }
+
+    @Test func overlappingParkSegmentsProduceUniqueCutsAndEdges() throws {
+        let trails = [
+            [wanderPoint(-100, 0), wanderPoint(100, 0)],
+            [wanderPoint(-40, 0), wanderPoint(40, 0)],
+            [wanderPoint(0, -50), wanderPoint(0, 50)],
+        ]
+        let graph = try ParkStreetGraph.build(paths: trails, near: wanderCenter)
+        let crossing = try #require(graph.nearestNode(to: wanderCenter))
+        #expect(graph.nodes.count == 7)
+        #expect(graph.edges.count == 6)
+        #expect(graph.adjacent[crossing].count == 4)
+    }
+
+    @Test func parkCandidatePairBudgetAlsoAppliesWithoutCrossings() {
+        let trails = (0..<720).map { index in
+            let north = Double(index) / 100
+            return [wanderPoint(-500, north), wanderPoint(500, north)]
+        }
+        #expect(throws: ParrotError(code: "wander_park_paths_too_complex",
+                                  message: "These paths are too complex — simplify the drawing.")) {
+            try ParkStreetGraph.build(paths: trails, near: wanderCenter)
+        }
+    }
+
+    @Test func denseParkCrossingsFailWithASimplificationMessage() {
+        let horizontals = (0..<170).map { y in [wanderPoint(-500, Double(y)), wanderPoint(500, Double(y))] }
+        let verticals = (0..<170).map { x in [wanderPoint(Double(x), -500), wanderPoint(Double(x), 500)] }
+        #expect(throws: ParrotError(code: "wander_park_paths_too_complex",
+                                  message: "These paths are too complex — simplify the drawing.")) {
+            try park(seed: 18, paths: horizontals + verticals, favorites: [])
+        }
     }
 
     @Test func parkRemainsOnThePathsAndReturnsToTheSnappedFavouriteAfterCooldown() throws {

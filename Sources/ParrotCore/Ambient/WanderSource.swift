@@ -68,7 +68,7 @@ final class WanderSource: AmbientSource {
         case let .park(paths):
             isPark = true
             synthetic = nil
-            let drawn = ParkStreetGraph.build(paths: paths, near: area.center)
+            let drawn = try ParkStreetGraph.build(paths: paths, near: area.center)
             guard !drawn.edges.isEmpty else {
                 throw ParrotError(code: "wander_no_park_paths", message: "Draw at least one path for Park mode.")
             }

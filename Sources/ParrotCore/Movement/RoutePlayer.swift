@@ -56,7 +56,9 @@ public actor RoutePlayer: RoutePlaying {
 
     private let locationService: any LocationService
     private let seed: UInt64
-    private let previewClock: @Sendable (@escaping @Sendable () async -> Bool) async -> Void
+    typealias PlaybackClock = @Sendable (@escaping @Sendable () async -> Bool) async -> Void
+    private let previewClock: PlaybackClock
+    private let phoneClock: PlaybackClock
     private let planner: (any RoutePlanner)?
     private let streetSource: OverpassStreets?
     private let signalEstimator: (any SignalEstimator)?
@@ -124,7 +126,10 @@ public actor RoutePlayer: RoutePlaying {
     init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
          signalEstimator: (any SignalEstimator)? = nil, streetSource: OverpassStreets? = nil,
          realNow: (@Sendable () -> Duration)? = nil, plannerTimeout: Duration = .seconds(25),
-         previewClock: @escaping @Sendable (@escaping @Sendable () async -> Bool) async -> Void) {
+         phoneClock: @escaping PlaybackClock = { tick in
+             await RoutePlayer.runClock(every: .seconds(1), tick: tick)
+         },
+         previewClock: @escaping PlaybackClock) {
         self.locationService = locationService
         self.planner = planner
         self.streetSource = streetSource
@@ -138,6 +143,7 @@ public actor RoutePlayer: RoutePlaying {
         }
         self.seed = seed ?? UInt64.random(in: .min ... .max)
         self.previewClock = previewClock
+        self.phoneClock = phoneClock
         (samples, sampleContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         (stateUpdates, stateContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(16))
         (acknowledgedFixes, fixContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -268,11 +274,11 @@ public actor RoutePlayer: RoutePlaying {
         case let .phone(udid):
             guard let binding = phoneToFence?.binding else { return }
             let (fixes, continuation) = AsyncStream<QueuedFix>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            driver = Task { [weak self, locationService] in
+            driver = Task { [weak self, locationService, phoneClock] in
                 await withTaskGroup(of: Void.self) { group in
                     group.addTask { [weak self] in
                         defer { continuation.finish() }
-                        await Self.runClock(every: .seconds(1)) { [weak self] in
+                        await phoneClock { [weak self] in
                             await self?.tick(id: id, target: target, phoneFixes: continuation) ?? false
                         }
                     }
@@ -466,7 +472,15 @@ public actor RoutePlayer: RoutePlaying {
             seconds = 1
         }
 
-        guard let sample = advanceSimulation(by: seconds) else { return false }
+        let sample: MovementSample?
+        if phoneFixes != nil, simulator != nil {
+            let writeInFlight: Bool
+            if case .sending = delivery { writeInFlight = true } else { writeInFlight = false }
+            sample = simulator?.advancePhoneTick(writeInFlight: writeInFlight, lastFix: lastWrittenReport?.coordinate)
+        } else {
+            sample = advanceSimulation(by: seconds)
+        }
+        guard let sample else { return false }
         sampleContinuation.yield(sample)
         afterAmbientAdvance(id: id)
         if sample.finished && !holding {

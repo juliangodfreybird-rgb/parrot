@@ -183,6 +183,15 @@ public struct MovementSimulator: Sendable {
     }
 
     public mutating func advance(by dt: TimeInterval) -> MovementSample {
+        advance(by: dt, writeInFlight: false, phoneTick: false, lastFix: nil)
+    }
+
+    mutating func advancePhoneTick(writeInFlight: Bool, lastFix: Coordinate?) -> MovementSample {
+        advance(by: 1, writeInFlight: writeInFlight, phoneTick: true, lastFix: lastFix)
+    }
+
+    private mutating func advance(by dt: TimeInterval, writeInFlight: Bool,
+                                  phoneTick: Bool, lastFix: Coordinate?) -> MovementSample {
         if dt.isFinite && dt > 0 {
             // Keep the integration grid fixed even when callers use different tick sizes.
             let increment = dt - elapsedRoundingError
@@ -198,19 +207,20 @@ public struct MovementSimulator: Sendable {
             noise = next
             completedSteps += 1
             if completedSteps.isMultiple(of: Self.stepsPerSecond) {
-                updateSignal(at: completedSteps / Self.stepsPerSecond)
+                updateSignal(at: completedSteps / Self.stepsPerSecond, canStartSpike: !writeInFlight,
+                             lastWrittenFix: lastFix)
             }
             applySpeedChange()
             remainder = elapsed - Double(completedSteps) * Self.step
         }
 
-        guard remainder > 1e-10 else { return sample(motion: motion, noise: noise) }
+        guard remainder > 1e-10 else { return sample(motion: motion, noise: noise, phoneTick: phoneTick) }
         // Sample a partial step without committing it or consuming its random draws.
         var nextRandom = random
         let next = nextNoise(using: &nextRandom)
         let partial = advanceMotion(motion, by: remainder, variation: next.speed)
         let drift = noise.interpolated(to: next, fraction: remainder / Self.step)
-        return sample(motion: partial, noise: drift)
+        return sample(motion: partial, noise: drift, phoneTick: phoneTick)
     }
 
     private func advanceMotion(_ current: Motion, by duration: Double, variation: Double) -> Motion {
@@ -493,7 +503,7 @@ public struct MovementSimulator: Sendable {
                            signalAt: signalAt)
     }
 
-    private mutating func updateSignal(at tick: Int) {
+    private mutating func updateSignal(at tick: Int, canStartSpike: Bool, lastWrittenFix: Coordinate?) {
         let edge = edge(for: motion)
         signal.advance(to: tick, setting: settings.signal, estimate: edge?.leg.segment?.signalEstimate)
         let onPath = coordinate(for: motion, edge: edge)
@@ -509,15 +519,15 @@ public struct MovementSimulator: Sendable {
         signal.captureFix(at: tick, coordinate: recovery ?? fix)
         if newPass { scheduleMajorLag(at: tick) }
 
-        if !motion.finished {
-            let lastReport = normalHold.map {
+        if !motion.finished && canStartSpike {
+            let lastReport = lastWrittenFix ?? normalHold.map {
                 displayedHeldFix(majorLag.signalFix($0), onPath: onPath, heading: heading, edge: edge, stop: stop)
             } ?? fix
             majorLag.freezeIfNeeded(at: tick, coordinate: lastReport)
         }
     }
 
-    private func sample(motion: Motion, noise: Noise) -> MovementSample {
+    private func sample(motion: Motion, noise: Noise, phoneTick: Bool) -> MovementSample {
         let edge = edge(for: motion)
         let onPath = coordinate(for: motion, edge: edge)
         let heading = heading(for: motion, at: onPath, edge: edge)
@@ -529,7 +539,7 @@ public struct MovementSimulator: Sendable {
 
         let stop = drivingStop(for: motion)
         let recovery = majorLag.recoveredFix(at: elapsed)
-        let spikeHold = majorLag.heldFix(at: elapsed)
+        let spikeHold = majorLag.heldFix(at: elapsed, includingStart: phoneTick)
         let signalHold = signal.heldFix(at: elapsed)
         let displayed = recovery ?? spikeHold ?? signalHold.map {
             displayedHeldFix(majorLag.signalFix($0), onPath: onPath, heading: heading, edge: edge, stop: stop)

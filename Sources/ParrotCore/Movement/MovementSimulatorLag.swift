@@ -105,13 +105,17 @@ struct MovementSimulatorLag: Sendable {
     }
 
     mutating func freezeIfNeeded(at tick: Int, coordinate: Coordinate) {
-        guard spikes.first?.start == tick else { return }
+        guard frozen == nil, let spike = spikes.first, tick >= spike.start,
+              lastStart.map({ tick - $0 >= 180 }) ?? true else { return }
+        // Keep the full hold when a phone write delays the scheduled start.
+        spikes[spikes.startIndex] = Spike(start: tick, end: tick + (spike.end - spike.start))
         frozen = coordinate
         lastStart = tick
     }
 
-    func heldFix(at elapsed: TimeInterval) -> Coordinate? {
-        guard let spike = spikes.first, elapsed > Double(spike.start) + 1e-10 else { return nil }
+    func heldFix(at elapsed: TimeInterval, includingStart: Bool) -> Coordinate? {
+        guard let spike = spikes.first,
+              includingStart || elapsed > Double(spike.start) + 1e-10 else { return nil }
         return frozen
     }
 

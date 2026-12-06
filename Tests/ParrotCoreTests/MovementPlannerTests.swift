@@ -410,36 +410,18 @@ struct MovementPlannerTests {
     }
 
     @Test func revokingConsentWhileTheRouteIsPendingPreventsEnrichment() async throws {
-        let allowed = OSAllocatedUnfairLock(initialState: true)
+        let consent = RoutePlanningConsent()
+        consent.setAllowed(true)
         let shape = Polyline6.encode([start, end])
         let stub = PlannerStub(.http(200, """
             {"trip":{"legs":[{"shape":"\(shape)"}]}}
-            """, beforeReply: { allowed.withLock { $0 = false } }))
-        let planner = stub.planner(isAllowed: { allowed.withLock { $0 } })
+            """, beforeReply: { consent.setAllowed(false) }))
+        let planner = stub.planner(consent: consent)
         let route = try await planner.plan(mode: .drive, waypoints: [start, end])
 
         #expect(route.source == .straightLine)
         #expect(route.waypoints == [start, end])
         #expect(stub.allRequests.map { $0.url?.path } == ["/route"])
-    }
-
-    @Test(arguments: [(0, 0), (2, 1), (3, 2)])
-    func checksConsentBeforeEachRequest(allowedChecks: Int, expectedRequests: Int) async throws {
-        let calls = OSAllocatedUnfairLock(initialState: 0)
-        let shape = Polyline6.encode([start, end])
-        let stub = PlannerStub(.http(200, """
-            {"trip":{"legs":[{"shape":"\(shape)"}]}}
-            """))
-        let planner = stub.planner {
-            calls.withLock {
-                $0 += 1
-                return $0 <= allowedChecks
-            }
-        }
-        let route = try await planner.plan(mode: .drive, waypoints: [start, end])
-
-        #expect(route.source == .straightLine)
-        #expect(stub.allRequests.count == expectedRequests)
     }
 
     @Test func sharedConsentOffSkipsRoutingAndEnrichment() async throws {
@@ -456,12 +438,10 @@ struct MovementPlannerTests {
         let ticket = try #require(consent.capture())
         #expect(ticket.check())
         let stub = PlannerStub(.http(200, "{}"))
+        consent.setAllowed(false)
+        consent.setAllowed(true)
         do {
-            _ = try await stub.submit(with: ticket) {
-                consent.setAllowed(false)
-                consent.setAllowed(true)
-                return true
-            }
+            _ = try await stub.submit(with: ticket)
             Issue.record("Expected the old ticket to prevent submission")
         } catch {
             #expect(error is CancellationError)
@@ -470,7 +450,7 @@ struct MovementPlannerTests {
         #expect(stub.allRequests.isEmpty)
 
         let newTicket = try #require(consent.capture())
-        _ = try await stub.submit(with: newTicket) { true }
+        _ = try await stub.submit(with: newTicket)
         #expect(stub.allRequests.count == 1)
     }
 
@@ -582,22 +562,19 @@ final class PlannerStub: Sendable {
 
     var planner: ValhallaRoutePlanner { planner(locale: .current) }
 
-    func planner(locale: Locale = .current, consent: RoutePlanningConsent? = nil,
-                 isAllowed: @escaping @Sendable () -> Bool = { true }) -> ValhallaRoutePlanner {
+    func planner(locale: Locale = .current, consent: RoutePlanningConsent? = nil) -> ValhallaRoutePlanner {
         let baseURL = URL(string: "https://\(host)")!
         let overpassURL = baseURL.appendingPathComponent("api/interpreter")
-        if let consent {
-            return ValhallaRoutePlanner(baseURL: baseURL, session: session, locale: locale,
-                                       overpassURL: overpassURL, consent: consent)
-        }
+        let gate = consent ?? RoutePlanningConsent()
+        if consent == nil { gate.setAllowed(true) }
         return ValhallaRoutePlanner(baseURL: baseURL, session: session, locale: locale,
-                                   overpassURL: overpassURL, isAllowed: isAllowed)
+                                   overpassURL: overpassURL, consent: gate)
     }
 
-    func submit(with ticket: RoutePlanningConsent.Ticket, isAllowed: @Sendable () -> Bool) async throws
+    func submit(with ticket: RoutePlanningConsent.Ticket) async throws
         -> (Data, URLResponse) {
         let request = URLRequest(url: URL(string: "https://\(host)/route")!)
-        return try await session.roadData(for: request, ticket: ticket, isAllowed: isAllowed)
+        return try await session.roadData(for: request, ticket: ticket)
     }
 
     var allRequests: [URLRequest] { StubURLProtocol.registry.requests(for: host) }

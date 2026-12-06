@@ -103,6 +103,47 @@ struct AmbientOverpassTests {
         #expect(await transport.requests.isEmpty)
     }
 
+    @Test func liveTransportReadsAnOrdinaryResponseFromChunks() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StreetStreamingProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let source = OverpassStreets(consent: .streetTestConsent(), session: session)
+        let lookup = try #require(source.lookup())
+        let area = StreetRequest(center: wanderCenter, radius: 150, mode: .walk)
+        #expect(await lookup.fetch(area)?.edges.count == 6)
+    }
+
+    @Test(arguments: ["declared", "streamed"])
+    func liveTransportRejectsOversizedDeclaredAndStreamedBodies(_ scenario: String) async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StreetStreamingProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let consent = RoutePlanningConsent.streetTestConsent()
+        let ticket = try #require(consent.capture())
+        let request = URLRequest(url: URL(string: "https://overpass.invalid/\(scenario)")!)
+        let limit = 16 * 1024 * 1024
+        let errorCode = await withTaskGroup(of: URLError.Code?.self) { group in
+            group.addTask {
+                do {
+                    _ = try await session.roadData(for: request, ticket: ticket, byteLimit: limit)
+                    return nil
+                } catch {
+                    return (error as? URLError)?.code
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(3))
+                return nil
+            }
+            let code = await group.next() ?? nil
+            group.cancelAll()
+            return code
+        }
+        #expect(errorCode == .dataLengthExceedsMaximum)
+    }
+
     @Test func revokingAnInFlightRequestCancelsTransportAndDiscardsItsResponse() async throws {
         let consent = RoutePlanningConsent.streetTestConsent()
         let started = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -127,4 +168,37 @@ struct AmbientOverpassTests {
         var cancellation = cancelled.stream.makeAsyncIterator()
         #expect(await cancellation.next() != nil)
     }
+}
+
+private final class StreetStreamingProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url!
+        let scenario = url.lastPathComponent
+        if scenario == "declared" || scenario == "streamed" {
+            let headers = scenario == "declared" ? ["Content-Length": String(16 * 1024 * 1024 + 1)] : nil
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if scenario == "streamed" {
+                let chunk = Data(repeating: 0x20, count: 1024 * 1024)
+                for _ in 0..<16 { client?.urlProtocol(self, didLoad: chunk) }
+                // Leave the stream open so the consumer has to cancel at the cap.
+            } else {
+                // URLProtocol may hold the response headers until the fake completes.
+                // Send no body, so rejection must come from the declared length.
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            return
+        }
+
+        let (data, response) = StreetTransportFake.response(for: request)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(data.prefix(data.count / 2)))
+        client?.urlProtocol(self, didLoad: Data(data.dropFirst(data.count / 2)))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

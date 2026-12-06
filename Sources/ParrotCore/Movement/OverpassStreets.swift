@@ -29,7 +29,7 @@ public struct OverpassStreets: Sendable {
         self.consent = consent
         let session = session ?? Self.session
         transport = { request, ticket in
-            try await session.roadData(for: request, ticket: ticket)
+            try await session.roadData(for: request, ticket: ticket, byteLimit: Self.maxResponseBytes)
         }
     }
 
@@ -73,7 +73,7 @@ public struct OverpassStreets: Sendable {
                 do {
                     let (data, response) = try await transport(request, ticket)
                     guard !Task.isCancelled, ticket.check(), (response as? HTTPURLResponse)?.statusCode == 200,
-                          data.count <= Self.maxResponseBytes else { return nil }
+                          data.count < Self.maxResponseBytes else { return nil }
                     let responseBody = try JSONDecoder().decode(Response.self, from: data)
                     guard responseBody.remark == nil else { return nil }
                     let graph = responseBody.graph(in: area)

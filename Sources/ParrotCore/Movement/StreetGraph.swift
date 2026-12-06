@@ -19,6 +19,7 @@ struct StreetGraph: Sendable {
 
     struct Builder {
         var nodes: [Coordinate] = []
+        var minimumEdgeLength = 0.05
         private var edges: [Edge] = []
         private var pairs: Set<[Int]> = []
 
@@ -31,7 +32,7 @@ struct StreetGraph: Sendable {
                               drawn: Bool = true) {
             guard a != b else { return }
             let length = MovementGeodesy.distance(from: nodes[a], to: nodes[b])
-            guard length >= 0.05, pairs.insert([min(a, b), max(a, b)]).inserted else { return }
+            guard length >= minimumEdgeLength, pairs.insert([min(a, b), max(a, b)]).inserted else { return }
             edges.append(Edge(a: a, b: b, name: name, kind: kind, length: length, drawn: drawn))
         }
 

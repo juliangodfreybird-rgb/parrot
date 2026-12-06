@@ -42,7 +42,7 @@ struct WanderSidebar: View {
 
             Text(ambient.wanderStyle == .town
                  ? "Explores the streets like someone out for a walk — uses real roads when allowed."
-                 : "Follows paths you draw — tap points to draw a path, Finish path to start another.")
+                 : "Click to draw a path. Click near another path to join it at either end, then use Finish path to start another.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

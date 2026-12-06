@@ -246,6 +246,65 @@ struct MovementPlayerTests {
         await player.stop()
     }
 
+    @Test func majorHoldWaitsForAnAlreadySentWriteAndKeepsItsFullDuration() async throws {
+        let route = movementTestRoute(mode: .walk, meters: 1_000)
+        let settings = MovementSettings(gpsWobble: false, signal: .manual(.four))
+        let earliest = route.distanceMeters / (route.mode.defaultSpeedMps * 1.09)
+        let seed: UInt64 = try #require((1...100).first { seed in
+            MovementSimulatorLag.schedule(expectedDuration: route.expectedDuration, earliestArrival: earliest,
+                                          seed: seed, pass: 0).contains { $0.end - $0.start == 13 }
+        })
+        let spike = try #require(MovementSimulatorLag.schedule(expectedDuration: route.expectedDuration,
+            earliestArrival: earliest, seed: seed, pass: 0).first)
+        var routeWithoutSpikes = route
+        routeWithoutSpikes.expectedDuration = 0
+        var ordinarySignal = MovementSimulator(route: routeWithoutSpikes, settings: settings, seed: seed)
+        let service = MovementLocationFake(holdFirst: true)
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: service, seed: seed, phoneClock: { tick in
+            clock.yield(tick)
+            try? await Task.sleep(for: .seconds(60))
+        }, previewClock: { _ in })
+        var samples = player.samples.makeAsyncIterator()
+        var acknowledgements = player.acknowledgedFixes.makeAsyncIterator()
+        await player.start(route: route, settings: settings, target: .phone(udid: "test"))
+        _ = await samples.next()
+        var driver = ticks.makeAsyncIterator()
+        let tick = try #require(await driver.next())
+        #expect(await tick())
+        _ = await samples.next()
+        #expect(try await eventually { await service.calls.count == 1 })
+
+        // Keep the submitted fix in flight past the scheduled end. Only the
+        // ordinary signal drops should be observable before acknowledgement.
+        _ = ordinarySignal.advance(by: 1)
+        for _ in 2...(spike.end + 3) {
+            #expect(await tick())
+            let sample = try #require(await samples.next())
+            let expected = ordinarySignal.advance(by: 1)
+            #expect(sample.lagging == expected.lagging)
+            #expect(sample.reported == expected.reported)
+        }
+        #expect(await service.completed == 0)
+        await service.releaseFirst()
+        let written = try #require(await acknowledgements.next())
+
+        for _ in 0..<13 {
+            #expect(await tick())
+            let sample = try #require(await samples.next())
+            #expect(sample.lagging)
+            #expect(sample.reported == written.coordinate)
+            #expect(await service.calls.count == 1)
+            #expect(await service.completed == 1)
+        }
+        #expect(await tick())
+        let recovery = try #require(await samples.next())
+        #expect(!recovery.lagging)
+        #expect(recovery.reported == recovery.onPath)
+        #expect(try await eventually { await service.completed == 2 })
+        await player.stop()
+    }
+
     @Test func stopRevokesAClaimedFixWaitingToSend() async throws {
         let service = MovementLocationFake(holdBeforeFirstSend: true)
         let player = RoutePlayer(locationService: service, seed: 5)

@@ -613,7 +613,7 @@ import Testing
         #expect(ambient.wanderArea?.style == .town)
 
         let second = MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "Dropped pin")
-        let third = MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2.001), name: "Dropped pin")
+        let third = MapPin(coordinate: Coordinate(latitude: 1, longitude: 2.001), name: "Dropped pin")
         ambient.wanderStyle = .park
         #expect(ambient.wanderClick(pin))
         #expect(ambient.wanderClick(second))
@@ -626,7 +626,7 @@ import Testing
         #expect(reloaded.wanderStyle == .park)
         #expect(reloaded.parkPaths == [firstPath, [third.coordinate]])
         #expect(reloaded.wanderArea?.style == .park(paths: [firstPath]))
-        #expect(!reloaded.canFinishParkPath)
+        #expect(reloaded.canFinishParkPath)
 
         reloaded.wanderStyle = .town
         let reopenedInTown = AmbientModel(defaults: defaults)
@@ -668,6 +668,126 @@ import Testing
         #expect(ambient.plan(for: .wander) == .wander(area))
         ambient.undoParkPoint()
         #expect(ambient.wanderStartHint == "Draw at least one path")
+        #expect(ambient.canFinishParkPath)
+        ambient.finishParkPath()
+        #expect(ambient.parkPaths.isEmpty)
+        #expect(!ambient.canFinishParkPath)
+    }
+
+    @Test func parkPathCannotCrossAnotherPath() {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderStyle = .park
+        drawFinishedParkPath([parkPin(-40, 0), parkPin(40, 0)], in: ambient)
+
+        let start = parkPin(0, -30)
+        #expect(ambient.wanderClick(start))
+        #expect(!ambient.wanderClick(parkPin(0, 30)))
+        #expect(ambient.parkPaths.last == [start.coordinate])
+        #expect(ambient.wanderEditMessage == "Paths must stay at least 15 m apart and can't cross.")
+    }
+
+    @Test func parkPathRejectsTenMetreParallelSegmentsAndAcceptsTwentyMetres() {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderStyle = .park
+        drawFinishedParkPath([parkPin(-40, 0), parkPin(40, 0)], in: ambient)
+
+        // Place the clicks past the ends of the first path so neither click snaps.
+        #expect(ambient.wanderClick(parkPin(-65, 10)))
+        #expect(!ambient.wanderClick(parkPin(65, 10)))
+        ambient.undoParkPoint()
+
+        let start = parkPin(-65, 20)
+        let end = parkPin(65, 20)
+        #expect(ambient.wanderClick(start))
+        #expect(ambient.wanderClick(end))
+        #expect(ambient.parkPaths.last == [start.coordinate, end.coordinate])
+    }
+
+    @Test func parkPathSnapsBothKindsOfJunctionAndLimitsTheSpacingExemption() throws {
+        let defaults = MemoryDefaults()
+        let ambient = AmbientModel(defaults: defaults)
+        ambient.wanderStyle = .park
+        drawFinishedParkPath([parkPin(-80, 0), parkPin(80, 0)], in: ambient)
+
+        #expect(ambient.wanderClick(parkPin(-20, 7)))
+        let start = try #require(ambient.parkPaths.last?.first)
+        #expect(AmbientGeometry.meters(from: start, to: parkPin(-20, 0).coordinate) < 0.001)
+        #expect(!ambient.wanderClick(parkPin(40, 20)))
+        #expect(!ambient.wanderClick(parkPin(-10, 1))) // Overlaps the existing path at the junction.
+        #expect(ambient.wanderClick(parkPin(-20, 45)))
+        ambient.finishParkPath()
+
+        let otherStart = parkPin(25, -45)
+        #expect(ambient.wanderClick(otherStart))
+        #expect(ambient.wanderClick(parkPin(25, -8)))
+        let end = try #require(ambient.parkPaths.last?.last)
+        #expect(AmbientGeometry.meters(from: end, to: parkPin(25, 0).coordinate) < 0.001)
+
+        let reloaded = AmbientModel(defaults: defaults)
+        #expect(reloaded.parkPathWarning == nil)
+        #expect(!reloaded.wanderClick(parkPin(25, 40)))
+        #expect(reloaded.parkPaths.last == [otherStart.coordinate, end])
+        reloaded.finishParkPath()
+        #expect(!reloaded.canFinishParkPath)
+        #expect(reloaded.parkPaths.last == [otherStart.coordinate, end])
+        reloaded.undoParkPoint()
+        #expect(reloaded.parkPaths.last == [otherStart.coordinate])
+        let replacement = parkPin(25, -20)
+        #expect(reloaded.wanderClick(replacement))
+        reloaded.finishParkPath()
+        #expect(reloaded.parkPaths.last == [otherStart.coordinate, replacement.coordinate])
+    }
+
+    @Test func parkPathCannotCrossOrApproachItsOwnNonAdjacentSegment() {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderStyle = .park
+        let start = parkPin(-40, 0)
+        let corner = parkPin(40, 0)
+        let next = parkPin(40, 50)
+        #expect(ambient.wanderClick(start))
+        #expect(ambient.wanderClick(corner))
+        #expect(!ambient.wanderClick(parkPin(-20, 0))) // Backtracks over the adjacent segment.
+        #expect(ambient.wanderClick(next))
+        #expect(!ambient.wanderClick(parkPin(0, -25)))
+        #expect(!ambient.wanderClick(parkPin(-40, 10)))
+        #expect(ambient.parkPaths == [[start.coordinate, corner.coordinate, next.coordinate]])
+        ambient.undoParkPoint()
+        #expect(ambient.parkPaths == [[start.coordinate, corner.coordinate]])
+        #expect(ambient.wanderEditMessage == nil)
+        #expect(ambient.wanderClick(parkPin(40, 60)))
+    }
+
+    @Test func legacyParkPathsStayLoadedAndBlockPlaybackUntilRepaired() throws {
+        let defaults = MemoryDefaults()
+        let paths = [[parkPin(-50, 0).coordinate, parkPin(50, 0).coordinate],
+                     [parkPin(0, -30).coordinate, parkPin(0, 30).coordinate]]
+        let legacy = WanderArea(center: paths[0][0], radiusMeters: 500, favorites: [],
+                                mode: .walk, style: .park(paths: paths))
+        defaults.set(try JSONEncoder().encode(legacy), forKey: "ambient.wander.v1")
+
+        let ambient = AmbientModel(defaults: defaults)
+        #expect(ambient.parkPaths == paths)
+        #expect(ambient.parkPathWarning == "Some paths are too close or cross — redraw them")
+        #expect(ambient.wanderStartHint == ambient.parkPathWarning)
+        #expect(ambient.plan(for: .wander) == nil)
+
+        ambient.undoParkPoint()
+        #expect(ambient.parkPathWarning == nil)
+        #expect(ambient.plan(for: .wander) != nil)
+        ambient.clearParkPaths()
+        #expect(ambient.parkPaths.isEmpty)
+        #expect(ambient.wanderStartHint == "Draw at least one path")
+    }
+
+    private func drawFinishedParkPath(_ points: [MapPin], in ambient: AmbientModel) {
+        for point in points { #expect(ambient.wanderClick(point)) }
+        ambient.finishParkPath()
+    }
+
+    private func parkPin(_ east: Double, _ north: Double) -> MapPin {
+        let degreesPerMeter = 180 / (Double.pi * 6_371_000)
+        return MapPin(coordinate: Coordinate(latitude: north * degreesPerMeter, longitude: east * degreesPerMeter),
+                      name: "Dropped pin")
     }
 
     @Test func parkPathEditingEnforcesPathAndPointLimits() {
@@ -675,18 +795,17 @@ import Testing
         ambient.wanderStyle = .park
 
         for point in 0..<AmbientModel.maxParkPathPoints {
-            let coordinate = Coordinate(latitude: 1 + Double(point) / 10_000, longitude: 2)
-            #expect(ambient.wanderClick(MapPin(coordinate: coordinate, name: "Dropped pin")))
+            #expect(ambient.wanderClick(parkPin(0, Double(point) * 20)))
         }
-        let second = MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "Dropped pin")
-        #expect(!ambient.wanderClick(second))
+        let excess = parkPin(0, Double(AmbientModel.maxParkPathPoints) * 20)
+        #expect(!ambient.wanderClick(excess))
         #expect(ambient.parkPaths.first?.count == AmbientModel.maxParkPathPoints)
+        #expect(ambient.wanderEditMessage == "This path has 200 points. Finish it to start another.")
         ambient.finishParkPath()
 
-        for _ in 1..<AmbientModel.maxParkPaths {
-            #expect(ambient.wanderClick(pin))
-            #expect(ambient.wanderClick(second))
-            ambient.finishParkPath()
+        for path in 1..<AmbientModel.maxParkPaths {
+            let east = Double(path) * 30
+            drawFinishedParkPath([parkPin(east, 0), parkPin(east, 100)], in: ambient)
         }
         #expect(!ambient.wanderClick(pin))
         #expect(ambient.parkPaths.count == AmbientModel.maxParkPaths)

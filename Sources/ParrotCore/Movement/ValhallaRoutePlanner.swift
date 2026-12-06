@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 public struct StraightLineRoutePlanner: RoutePlanner {
     public init() {}
@@ -50,8 +49,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     private let session: URLSession
     private let usesMPH: Bool
     private let stopSigns: OverpassStopSigns
-    private let consent: RoutePlanningConsent?
-    private let isAllowed: @Sendable () -> Bool
+    private let consent: RoutePlanningConsent
 
     private static let routingSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -63,80 +61,54 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     public init(baseURL: URL = URL(string: "https://valhalla1.openstreetmap.de")!,
                 session: URLSession? = nil, locale: Locale = .current,
                 overpassURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!,
-                isAllowed: @escaping @Sendable () -> Bool = { true }) {
-        self.init(baseURL: baseURL, session: session, locale: locale, overpassURL: overpassURL,
-                  consent: nil, isAllowed: isAllowed)
-    }
-
-    public init(baseURL: URL = URL(string: "https://valhalla1.openstreetmap.de")!,
-                session: URLSession? = nil, locale: Locale = .current,
-                overpassURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!,
                 consent: RoutePlanningConsent) {
-        self.init(baseURL: baseURL, session: session, locale: locale, overpassURL: overpassURL,
-                  consent: consent, isAllowed: { true })
-    }
-
-    private init(baseURL: URL, session: URLSession?, locale: Locale, overpassURL: URL,
-                 consent: RoutePlanningConsent?, isAllowed: @escaping @Sendable () -> Bool) {
         self.baseURL = baseURL
         self.session = session ?? Self.routingSession
         usesMPH = locale.measurementSystem != .metric
         stopSigns = OverpassStopSigns(url: overpassURL, session: session)
         self.consent = consent
-        self.isAllowed = isAllowed
     }
 
     public func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
-        let ticket = consent?.capture()
+        let ticket = consent.capture()
         let points = try validWaypoints(waypoints)
-        // Once a request is denied, keep this plan offline even if consent changes again.
-        let denied = OSAllocatedUnfairLock(initialState: false)
-        let allowsRequest: @Sendable () -> Bool = {
-            denied.withLock { denied in
-                if !denied {
-                    denied = consent != nil ? ticket?.check() != true : !isAllowed()
-                }
-                return !denied
-            }
-        }
-        let trip = await fetchTrip(mode: mode, points: points, ticket: ticket, isAllowed: allowsRequest)
-        try checkPlanningCancellation()
-        if let trip, allowsRequest(), let routed = try roadRoute(trip: trip, mode: mode, waypoints: points) {
-            async let trace = fetchTrace(mode: mode, shape: routed.shape, ticket: ticket, isAllowed: allowsRequest)
-            async let stops = mode == .walk ? [] : stopSigns.fetch(
-                around: routed.shape, ticket: ticket, isAllowed: allowsRequest
-            )
-            let (attributes, nodes) = await (trace, stops)
+        if let ticket {
+            let trip = await fetchTrip(mode: mode, points: points, ticket: ticket)
             try checkPlanningCancellation()
-            if allowsRequest() {
-                let enriched = attributes?.enrich(routed.route, routedShape: routed.shape, usesMPH: usesMPH,
-                                                  pointLimit: maximumRoutePoints)
-                let route = StopSignMatching.insert(nodes, into: enriched?.route ?? routed.route,
-                                                    traceEdges: enriched?.edges ?? [], roadSpan: routed.roadSpan,
-                                                    pointLimit: maximumRoutePoints)
+            if let trip, ticket.check(), let routed = try roadRoute(trip: trip, mode: mode, waypoints: points) {
+                async let trace = fetchTrace(mode: mode, shape: routed.shape, ticket: ticket)
+                async let stops = mode == .walk ? [] : stopSigns.fetch(around: routed.shape, ticket: ticket)
+                let (attributes, nodes) = await (trace, stops)
                 try checkPlanningCancellation()
-                if allowsRequest() { return route }
+                if ticket.check() {
+                    let enriched = attributes?.enrich(routed.route, routedShape: routed.shape, usesMPH: usesMPH,
+                                                      pointLimit: maximumRoutePoints)
+                    let route = StopSignMatching.insert(nodes, into: enriched?.route ?? routed.route,
+                                                        traceEdges: enriched?.edges ?? [], roadSpan: routed.roadSpan,
+                                                        pointLimit: maximumRoutePoints)
+                    try checkPlanningCancellation()
+                    if ticket.check() { return route }
+                }
             }
         }
         return try makeRoute(mode: mode, waypoints: points, shape: points, segments: [], source: .straightLine)
     }
 
     private func fetchTrip(
-        mode: TravelMode, points: [Coordinate], ticket: RoutePlanningConsent.Ticket?, isAllowed: @Sendable () -> Bool
+        mode: TravelMode, points: [Coordinate], ticket: RoutePlanningConsent.Ticket
     ) async -> RouteResponse.Trip? {
         let response: RouteResponse? = await post("route", body: RouteRequest(mode: mode, waypoints: points),
-                                                   ticket: ticket, isAllowed: isAllowed)
+                                                   ticket: ticket)
         return response?.trip
     }
 
     private func fetchTrace(
-        mode: TravelMode, shape: [Coordinate], ticket: RoutePlanningConsent.Ticket?,
-        isAllowed: @escaping @Sendable () -> Bool
+        mode: TravelMode, shape: [Coordinate], ticket: RoutePlanningConsent.Ticket
     ) async -> ValhallaTraceAttributes? {
         guard !Task.isCancelled else { return nil }
         let body = ValhallaTraceRequest(mode: mode, encoded_polyline: Polyline6.encode(shape))
         return await withTaskGroup(of: ValhallaTraceAttributes?.self) { group in
-            group.addTask { await post("trace_attributes", body: body, ticket: ticket, isAllowed: isAllowed) }
+            group.addTask { await post("trace_attributes", body: body, ticket: ticket) }
             group.addTask {
                 try? await Task.sleep(for: .seconds(10))
                 return nil
@@ -148,8 +120,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     }
 
     private func post<Response: Decodable>(
-        _ endpoint: String, body: some Encodable, ticket: RoutePlanningConsent.Ticket?,
-        isAllowed: @Sendable () -> Bool
+        _ endpoint: String, body: some Encodable, ticket: RoutePlanningConsent.Ticket
     ) async -> Response? {
         do {
             var request = URLRequest(url: baseURL.appendingPathComponent(endpoint), timeoutInterval: 10)
@@ -157,7 +128,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("Parrot/0.2 (open-source location simulator)", forHTTPHeaderField: "User-Agent")
             request.httpBody = try JSONEncoder().encode(body)
-            let (data, response) = try await session.roadData(for: request, ticket: ticket, isAllowed: isAllowed)
+            let (data, response) = try await session.roadData(for: request, ticket: ticket)
             guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
             return try JSONDecoder().decode(Response.self, from: data)
         } catch {
@@ -297,7 +268,7 @@ private func makeRoute(
     )
 }
 
-final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+class RejectRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
