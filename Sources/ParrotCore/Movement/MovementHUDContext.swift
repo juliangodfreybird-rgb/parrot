@@ -30,6 +30,7 @@ public struct MovementHUDContext: Sendable {
             return Limit(end: path.values[segment.endIndex], speed: segment.speedLimitMps, source: segment.speedLimitSource)
         }
         let rules = StopSignRule.rules(in: route)
+        let nodeIndices = MovementTraffic.nodeIndices(in: route)
         var outbound: [StopLine] = []
         var returning: [StopLine] = []
         for control in route.trafficControls {
@@ -37,11 +38,12 @@ public struct MovementHUDContext: Sendable {
                   control.kind == .stopSign ? route.mode != .walk
                       : control.kind == .trafficSignal && route.mode == .drive else { continue }
             let rule = control.kind == .stopSign ? rules[control.pathIndex] ?? .both : .both
-            let line = path.values[control.pathIndex]
-            if rule.appliesOutbound {
+            let lines = MovementTraffic.approachLines(at: path.values[control.pathIndex],
+                isNode: nodeIndices.contains(control.pathIndex), rule: rule, pathLength: path.length)
+            if let line = lines.outbound {
                 outbound.append(StopLine(position: line, kind: control.kind))
             }
-            if retraces, let line = rule.returnLine(storedLine: line, pathLength: path.length) {
+            if retraces, let line = lines.returning {
                 returning.append(StopLine(position: line, kind: control.kind))
             }
         }

@@ -72,7 +72,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
         try checkPlanningCancellation()
         if let trip, let routed = try roadRoute(trip: trip, mode: mode, waypoints: points) {
             async let trace = fetchTrace(mode: mode, shape: routed.shape)
-            async let stops = stopSigns.fetch(around: routed.shape)
+            async let stops = mode == .walk ? [] : stopSigns.fetch(around: routed.shape)
             let enriched = await trace?.enrich(routed.route, routedShape: routed.shape, usesMPH: usesMPH,
                                                pointLimit: maximumRoutePoints)
             let nodes = await stops

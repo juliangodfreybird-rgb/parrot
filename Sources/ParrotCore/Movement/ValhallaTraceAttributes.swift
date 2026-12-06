@@ -20,7 +20,7 @@ struct ValhallaTraceRequest: Encodable {
         let attributes = [
             "shape", "edge.begin_shape_index", "edge.end_shape_index", "edge.length",
             "edge.speed_limit", "edge.road_class", "edge.use", "edge.tunnel",
-            "edge.traffic_signal", "node.traffic_signal", "edge.forward",
+            "edge.traffic_signal", "node.traffic_signal",
         ]
     }
 
@@ -60,7 +60,6 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
         let stopSign: Bool?
         let endNode: Node?
         let targetPercentAlong: Double?
-        let forward: Bool?
         let postedKPH: Double?
         let unlimited: Bool
 
@@ -73,7 +72,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             case endNode = "end_node"
             case targetPercentAlong = "target_percent_along"
             case speedLimit = "speed_limit"
-            case length, use, tunnel, forward
+            case length, use, tunnel
         }
 
         init(from decoder: any Decoder) throws {
@@ -87,7 +86,6 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             trafficSignal = try values.decodeIfPresent(Bool.self, forKey: .trafficSignal)
             stopSign = try values.decodeIfPresent(Bool.self, forKey: .stopSign)
             endNode = try values.decodeIfPresent(Node.self, forKey: .endNode)
-            forward = try values.decodeIfPresent(Bool.self, forKey: .forward)
             targetPercentAlong = try values.decodeIfPresent(Double.self, forKey: .targetPercentAlong)
             postedKPH = try? values.decode(Double.self, forKey: .speedLimit)
             unlimited = (try? values.decode(String.self, forKey: .speedLimit)) == "unlimited"
@@ -157,7 +155,6 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
     struct MatchedEdge {
         let start: Double
         let end: Double
-        let forward: Bool?
     }
 
     func enrich(_ route: PlannedRoute, routedShape: [Coordinate], usesMPH: Bool,
@@ -222,10 +219,8 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
 
         var ranges: [(start: Double, end: Double, edge: Edge)] = []
         var controls: [Double: TrafficControl.Kind] = [:]
-        func addControl(_ kind: TrafficControl.Kind, before node: Double) {
-            let stopLine = node - MovementTraffic.stopLineSetback
-            guard stopLine > 0, stopLine < path.length else { return }
-            if controls[stopLine] == nil || kind == .trafficSignal { controls[stopLine] = kind }
+        func addControl(_ kind: TrafficControl.Kind, at node: Double) {
+            if controls[node] == nil || kind == .trafficSignal { controls[node] = kind }
         }
 
         var previousEndIndex = 0
@@ -242,9 +237,9 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
                   MovementGeodesy.distance(from: matchedShape[edge.endShapeIndex],
                                            to: path.coordinate(at: end)) <= alignmentTolerance else { return nil }
             ranges.append((begin, end, edge))
-            if let control = edge.endControl { addControl(control, before: end) }
+            if let control = edge.endControl { addControl(control, at: end) }
             if edge.use == "pedestrian_crossing", route.mode == .walk {
-                addControl(.pedestrianCrossing, before: begin)
+                addControl(.pedestrianCrossing, at: begin)
             }
         }
 
@@ -286,7 +281,8 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
         enriched.trafficControls = controls.sorted { $0.key < $1.key }.compactMap { distance, kind in
             cutIndices[distance].map { TrafficControl(pathIndex: $0, kind: kind) }
         }
-        return (enriched, ranges.map { MatchedEdge(start: $0.start, end: $0.end, forward: $0.edge.forward) })
+        enriched.segments.append(contentsOf: enriched.trafficControls.map { MovementTraffic.marker(at: $0.pathIndex) })
+        return (enriched, ranges.map { MatchedEdge(start: $0.start, end: $0.end) })
     }
 }
 

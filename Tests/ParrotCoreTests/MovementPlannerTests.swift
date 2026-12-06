@@ -138,16 +138,17 @@ struct MovementPlannerTests {
             """))
         let route = try await stub.planner(locale: Locale(identifier: localeID)).plan(mode: .drive, waypoints: [start, end])
         #expect(stub.requests.count == 2)
-        #expect(route.segments.map(\.speedLimitSource) == [.posted, .roadDefault, .posted])
+        let traveled = route.segments.filter { $0.startIndex < $0.endIndex }
+        #expect(traveled.map(\.speedLimitSource) == [.posted, .roadDefault, .posted])
         let defaultLimit = localeID == "en_US" ? 55 * 0.44704 : 90.0 / 3.6
-        #expect(route.segments.map(\.speedLimitMps) == [40 / 3.6, defaultLimit, 100 / 3.6])
-        #expect(route.segments.map(\.isMajorRoad) == [false, true, true])
-        #expect(route.segments.map(\.roadKind) == [.urbanStreet, .tunnel, .ruralRoad])
-        #expect(route.path[route.segments[0].endIndex] == through)
-        #expect(route.path[route.segments[1].endIndex] == join)
+        #expect(traveled.map(\.speedLimitMps) == [40 / 3.6, defaultLimit, 100 / 3.6])
+        #expect(traveled.map(\.isMajorRoad) == [false, true, true])
+        #expect(traveled.map(\.roadKind) == [.urbanStreet, .tunnel, .ruralRoad])
+        #expect(route.path[traveled[0].endIndex] == through)
+        #expect(route.path[traveled[1].endIndex] == join)
         #expect(route.trafficControls.map(\.kind) == [.trafficSignal, .stopSign])
         for (control, intersection) in zip(route.trafficControls, [through, join]) {
-            #expect(abs(MovementGeodesy.distance(from: route.path[control.pathIndex], to: intersection) - 4) < 0.001)
+            #expect(abs(MovementGeodesy.distance(from: route.path[control.pathIndex], to: intersection)) < 0.001)
         }
         checkPathMetrics(route)
         checkSpacing(route.path)
@@ -169,14 +170,55 @@ struct MovementPlannerTests {
             """))
         let route = try await stub.planner.plan(mode: .walk, waypoints: [offRoad, endpoint])
         #expect(route.path.first == offRoad)
-        #expect(route.segments.map(\.roadKind) == [.unknown, .urbanStreet, .footpath])
-        #expect(route.segments.allSatisfy { $0.speedLimitMps == nil })
+        let traveled = route.segments.filter { $0.startIndex < $0.endIndex }
+        #expect(traveled.map(\.roadKind) == [.unknown, .urbanStreet, .footpath])
+        #expect(traveled.allSatisfy { $0.speedLimitMps == nil })
         let crossing = try #require(route.trafficControls.first)
         #expect(route.trafficControls.count == 1)
         #expect(crossing.kind == .pedestrianCrossing)
-        #expect(abs(MovementGeodesy.distance(from: route.path[crossing.pathIndex], to: midpoint) - 4) < 0.001)
+        #expect(abs(MovementGeodesy.distance(from: route.path[crossing.pathIndex], to: midpoint)) < 0.001)
         checkPathMetrics(route)
         checkSpacing(route.path)
+    }
+
+    @Test func signalNearTheStartKeepsItsReturnApproachAfterSaving() async throws {
+        let node = Coordinate(latitude: 0, longitude: 0.00002)
+        let finish = Coordinate(latitude: 0, longitude: 0.001)
+        let shape = Polyline6.encode([start, node, finish])
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"\(shape)"}]}}
+            """), trace: .http(200, """
+            {"shape":"\(shape)","edges":[
+              {"begin_shape_index":0,"end_shape_index":1,"traffic_signal":true},
+              {"begin_shape_index":1,"end_shape_index":2}
+            ]}
+            """))
+        let planned = try await stub.planner.plan(mode: .drive, waypoints: [start, finish])
+        let route = try JSONDecoder().decode(PlannedRoute.self, from: JSONEncoder().encode(planned))
+        let control = try #require(route.trafficControls.first)
+        #expect(route.trafficControls.count == 1)
+        #expect(route.path[control.pathIndex] == node)
+
+        let expected = MovementGeodesy.destination(from: node, bearing: 90, distance: 4)
+        let settings = MovementSettings(repeatMode: .backAndForth, gpsWobble: false)
+        let hud = MovementHUDContext(route: route, repeatMode: settings.repeatMode)
+        var stoppedOnReturn = false
+        for seed in 0..<8 {
+            var simulator = MovementSimulator(route: route, settings: settings, seed: UInt64(seed))
+            for _ in 0..<160 {
+                let sample = simulator.advance(by: 0.25)
+                if sample.distanceCoveredMeters < route.distanceMeters {
+                    #expect(sample.speedMps > 0)
+                }
+                if hud.isStoppedAtRedLight(sample) {
+                    #expect(sample.headingDegrees > 180)
+                    #expect(MovementGeodesy.distance(from: sample.onPath, to: expected) < 0.001)
+                    stoppedOnReturn = true
+                    break
+                }
+            }
+        }
+        #expect(stoppedOnReturn)
     }
 
     @Test func savedRoutesPreserveNewMetadataAndReadOlderRoutes() throws {

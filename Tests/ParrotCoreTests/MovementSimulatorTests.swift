@@ -307,6 +307,37 @@ struct MovementSimulatorTests {
         #expect(largestJump < 2)
     }
 
+    @Test func aHeldDrivingFixStaysWithinTheLaneThroughARightAngleTurn() {
+        let start = Coordinate(latitude: 0, longitude: 0)
+        let corner = MovementGeodesy.offset(from: start, east: 160, north: 0)
+        let end = MovementGeodesy.offset(from: corner, east: 0, north: 160)
+        let route = movementTestRoute(mode: .drive, path: [start, corner, end])
+        let settings = MovementSettings(gpsWobble: false, signal: .manual(.one))
+        var heldAcrossTurn = false
+        for seed in 0..<8 {
+            var simulator = MovementSimulator(route: route, settings: settings, seed: UInt64(seed))
+            var captured = simulator.advance(by: 0)
+            var delivery = RoutePlayer.Delivery.idle
+            while true {
+                let sample = simulator.advance(by: 0.25)
+                if sample.finished { break }
+                if !sample.lagging {
+                    captured = sample
+                    continue
+                }
+                let crossTrack = MovementGeodesy.forwardDistance(from: sample.onPath, to: sample.reported,
+                                                                 heading: sample.headingDegrees + 90)
+                #expect(abs(crossTrack) <= 3.000_01)
+                if captured.distanceCoveredMeters < 155 && sample.distanceCoveredMeters > 161 {
+                    heldAcrossTurn = true
+                    #expect(sample.reported != captured.reported)
+                    #expect(delivery.offer(sample.reported, lagging: sample.lagging, shouldReport: true) == nil)
+                }
+            }
+        }
+        #expect(heldAcrossTurn)
+    }
+
     @Test func tickSizeDoesNotChangeTheSimulation() {
         let route = movementTestRoute(mode: .drive, meters: 260)
         let settings = MovementSettings(repeatMode: .backAndForth)

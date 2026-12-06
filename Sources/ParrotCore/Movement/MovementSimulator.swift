@@ -67,16 +67,12 @@ public struct MovementSimulator: Sendable {
         end = path.last(where: \.isValid) ?? start
         let cruiseLimit = route.mode.defaultSpeedMps * 1.09
         var legs: [MovementTrack.Leg] = []
-        var boundaries = [0]
         var pathDistances = [0.0]
         let segments = route.segments.sorted { $0.startIndex < $1.startIndex }
         var segmentIndex = 0
         var passLength = 0.0
         for index in path.indices.dropLast() {
-            defer {
-                boundaries.append(legs.count)
-                pathDistances.append(passLength)
-            }
+            defer { pathDistances.append(passLength) }
             let a = path[index]
             let b = path[index + 1]
             guard a.isValid, b.isValid else { continue }
@@ -105,10 +101,11 @@ public struct MovementSimulator: Sendable {
         let closed = settings.repeatMode == .loop && !legs.isEmpty && seamLength <= 30
         let retraces = settings.repeatMode != .once && !closed && !legs.isEmpty
         let stopRules = StopSignRule.rules(in: route)
-        var controlsAtBoundary: [Int: MovementTraffic.Control] = [:]
+        let nodeIndices = MovementTraffic.nodeIndices(in: route)
+        var outboundLines: [Double: MovementTraffic.Control] = [:]
         var returnLines: [Double: MovementTraffic.Control] = [:]
         for control in route.trafficControls {
-            guard boundaries.indices.contains(control.pathIndex) else { continue }
+            guard pathDistances.indices.contains(control.pathIndex) else { continue }
             switch (mode, control.kind) {
             case (.walk, .stopSign), (.bike, .pedestrianCrossing), (.drive, .pedestrianCrossing):
                 continue
@@ -116,13 +113,16 @@ public struct MovementSimulator: Sendable {
             }
             let rule = control.kind == .stopSign ? stopRules[control.pathIndex] ?? .both : .both
             let behavior = MovementTraffic.Control(kind: control.kind, isAllWay: rule.isAllWay)
-            let boundary = boundaries[control.pathIndex]
-            if rule.appliesOutbound, controlsAtBoundary[boundary] == nil || control.kind == .trafficSignal {
-                controlsAtBoundary[boundary] = behavior
+            let lines = MovementTraffic.approachLines(at: pathDistances[control.pathIndex],
+                isNode: nodeIndices.contains(control.pathIndex), rule: rule, pathLength: passLength)
+            if let line = lines.outbound, outboundLines[line] == nil || control.kind == .trafficSignal {
+                outboundLines[line] = behavior
             }
-            if retraces, let line = rule.returnLine(storedLine: pathDistances[control.pathIndex], pathLength: passLength),
-               returnLines[line] == nil || control.kind == .trafficSignal {
-                returnLines[line] = behavior
+            if retraces, let line = lines.returning {
+                let distance = passLength - line
+                if returnLines[distance] == nil || control.kind == .trafficSignal {
+                    returnLines[distance] = behavior
+                }
             }
         }
         // Close nearby endpoints with a short connector so repeating never teleports.
@@ -130,12 +130,13 @@ public struct MovementSimulator: Sendable {
         if closed && seamLength > 0 {
             legs.append(MovementTrack.Leg(start: end, end: start, length: seamLength, cruiseSpeed: cruiseLimit))
         }
+        let approach = MovementTrack.approach(legs: legs, lines: outboundLines)
         forward = MovementTrack(
-            legs: legs, mode: route.mode, deceleration: deceleration, closed: closed, passLength: passLength,
-            speedMultiplier: speedMultiplier, controlsAtBoundary: controlsAtBoundary
+            legs: approach.legs, mode: route.mode, deceleration: deceleration, closed: closed, passLength: passLength,
+            speedMultiplier: speedMultiplier, controlsAtBoundary: approach.controlsAtBoundary
         )
         if retraces {
-            let approach = forward.returnApproach(lines: returnLines)
+            let approach = MovementTrack.approach(legs: legs.reversed().map(\.reversed), lines: returnLines)
             reverse = MovementTrack(
                 legs: approach.legs, mode: route.mode, deceleration: deceleration, closed: false,
                 passLength: passLength, speedMultiplier: speedMultiplier, controlsAtBoundary: approach.controlsAtBoundary
@@ -449,17 +450,36 @@ public struct MovementSimulator: Sendable {
         let progress = motion.finished ? 1 : edge.map { _ in min(1, motion.position / forward.passLength) } ?? 0
 
         let stop = drivingStop(for: motion)
-        var held = signal.heldFix(at: elapsed)
-        if let stop, let fix = held, stop.forwardDistance(to: fix) > 1e-6 {
-            held = nil
-        }
+        let held = signal.heldFix(at: elapsed)
+        let displayed = held.map {
+            displayedHeldFix($0, onPath: onPath, heading: heading, edge: edge, stop: stop)
+        } ?? reportedCoordinate(at: onPath, heading: heading, noise: noise, motion: motion, edge: edge, stop: stop)
         return MovementSample(
-            onPath: onPath, reported: held ?? reportedCoordinate(at: onPath, heading: heading, noise: noise,
-                                                                 motion: motion, edge: edge, stop: stop),
+            onPath: onPath, reported: displayed,
             speedMps: motion.speed, headingDegrees: heading, progress: progress,
             distanceCoveredMeters: motion.distance, elapsed: elapsed, finished: motion.finished,
             speedLimitMps: edge?.leg.segment?.speedLimitMps, signalLevel: signal.level, lagging: held != nil
         )
+    }
+
+    private func displayedHeldFix(_ fix: Coordinate, onPath: Coordinate, heading: Double,
+                                  edge: MovementTrack.Edge?, stop: DrivingStop?) -> Coordinate {
+        guard mode == .drive else { return fix }
+        guard let edge else {
+            return MovementGeodesy.distance(from: onPath, to: fix) <= 3 ? fix : onPath
+        }
+        let crossTrack = MovementGeodesy.forwardDistance(from: onPath, to: fix, heading: heading + 90)
+        let displayed: Coordinate
+        if abs(crossTrack) <= 3 {
+            displayed = fix
+        } else {
+            let along = MovementGeodesy.forwardDistance(from: edge.leg.start, to: fix,
+                                                        heading: edge.leg.departureHeading)
+            displayed = MovementGeodesy.destination(from: edge.leg.start, bearing: edge.leg.departureHeading,
+                                                    distance: min(edge.leg.length, max(0, along)))
+        }
+        if let stop, stop.forwardDistance(to: displayed) > 1e-6 { return onPath }
+        return displayed
     }
 
     private func nextNoise(using random: inout SplitMix64) -> Noise {

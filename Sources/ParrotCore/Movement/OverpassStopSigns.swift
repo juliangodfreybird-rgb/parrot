@@ -11,14 +11,19 @@ struct OverpassStopSigns: Sendable {
         return URLSession(configuration: configuration)
     }()
 
-    struct Node: Decodable, Sendable {
-        let type: String
-        let id: Int64
-        let lat: Double
-        let lon: Double
-        let tags: [String: String]
+    private static let maximumDistance = 50_000.0
 
-        var coordinate: Coordinate { Coordinate(latitude: lat, longitude: lon) }
+    struct WayPosition: Sendable {
+        let path: PathDistances
+        let position: Double
+    }
+
+    struct Node: Sendable {
+        let id: Int64
+        let coordinate: Coordinate
+        let tags: [String: String]
+        let ways: [WayPosition]
+
         var isAllWay: Bool { tags["stop"] == "all" }
         var wayForward: Bool? {
             switch tags["direction"] {
@@ -30,8 +35,48 @@ struct OverpassStopSigns: Sendable {
     }
 
     private struct Response: Decodable {
-        let elements: [Node]
+        struct Element: Decodable {
+            let type: String
+            let id: Int64
+            let lat: Double?
+            let lon: Double?
+            let tags: [String: String]?
+            let nodes: [Int64]?
+        }
+
+        let elements: [Element]
         let remark: String?
+
+        func stops() -> [Node] {
+            var coordinates: [Int64: Coordinate] = [:]
+            var tags: [Int64: [String: String]] = [:]
+            for element in elements where element.type == "node" {
+                guard let lat = element.lat, let lon = element.lon else { continue }
+                let coordinate = Coordinate(latitude: lat, longitude: lon)
+                guard coordinate.isValid else { continue }
+                coordinates[element.id] = coordinate
+                if let stopTags = element.tags, stopTags["highway"] == "stop" {
+                    tags[element.id] = stopTags
+                }
+            }
+
+            var ways: [Int64: [WayPosition]] = [:]
+            for element in elements where element.type == "way" {
+                guard !Task.isCancelled else { return [] }
+                guard let ids = element.nodes, ids.count >= 2 else { continue }
+                let points = ids.compactMap { coordinates[$0] }
+                guard points.count == ids.count else { continue }
+                let path = PathDistances(points)
+                for (index, id) in ids.enumerated() where tags[id] != nil {
+                    ways[id, default: []].append(WayPosition(path: path, position: path.values[index]))
+                }
+            }
+
+            return ways.compactMap { id, ways in
+                guard let coordinate = coordinates[id], let tags = tags[id] else { return nil }
+                return Node(id: id, coordinate: coordinate, tags: tags, ways: ways)
+            }
+        }
     }
 
     let url: URL
@@ -44,12 +89,27 @@ struct OverpassStopSigns: Sendable {
 
     func fetch(around shape: [Coordinate]) async -> [Node] {
         guard !Task.isCancelled else { return [] }
+        var length = 0.0
+        for (start, end) in zip(shape, shape.dropFirst()) {
+            guard !Task.isCancelled else { return [] }
+            length += MovementGeodesy.distance(from: start, to: end)
+            if length > Self.maximumDistance {
+                Self.logger.info("Skipped Overpass stop signs because the routed path exceeds 50 km.")
+                return []
+            }
+        }
         guard let box = Self.boundingBox(around: shape) else {
             Self.logger.info("Skipped Overpass stop signs because the route bounding box exceeds 50 km.")
             return []
         }
 
-        let query = "[out:json][timeout:15];\nnode[\"highway\"=\"stop\"](\(box));\nout body;"
+        let query = """
+            [out:json][timeout:15];
+            node["highway"="stop"](\(box))->.stops;
+            way(bn.stops)["highway"]->.roads;
+            (.stops;.roads;node(w.roads););
+            out body;
+            """
         let encoded = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.httpMethod = "POST"
@@ -62,7 +122,7 @@ struct OverpassStopSigns: Sendable {
             guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
             let result = try JSONDecoder().decode(Response.self, from: data)
             guard result.remark == nil else { return [] }
-            return result.elements.filter { $0.type == "node" && $0.tags["highway"] == "stop" && $0.coordinate.isValid }
+            return result.stops()
         } catch {
             return []
         }
@@ -92,7 +152,7 @@ struct OverpassStopSigns: Sendable {
 
         let closestLatitudeToEquator = south <= 0 && north >= 0 ? 0 : min(abs(south), abs(north))
         let width = (east - west) * cos(closestLatitudeToEquator * .pi / 180)
-        guard east - west < 360, hypot(north - south, width) * metersPerDegree <= 50_000 else {
+        guard east - west < 360, hypot(north - south, width) * metersPerDegree <= maximumDistance else {
             return nil
         }
         // Overpass accepts west > east for a box that crosses the antimeridian.

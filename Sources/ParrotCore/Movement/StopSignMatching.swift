@@ -3,6 +3,9 @@ import Foundation
 enum StopSignMatching {
     private static let tolerance = 2.5
     private static let controlSpacing = 15.0
+    private static let wayTolerance = 3.0
+    private static let minimumWayOverlap = 24.0
+    private static let waySampleSpacing = 2.0
 
     private struct Match {
         let node: OverpassStopSigns.Node
@@ -26,11 +29,6 @@ enum StopSignMatching {
         }
     }
 
-    private struct Line {
-        let position: Double
-        let rule: StopSignRule
-    }
-
     static func insert(_ nodes: [OverpassStopSigns.Node], into route: PlannedRoute,
                        traceEdges: [ValhallaTraceAttributes.MatchedEdge], roadSpan: ClosedRange<Double>,
                        pointLimit: Int) -> PlannedRoute {
@@ -42,12 +40,13 @@ enum StopSignMatching {
         let intersections = (traceEdges.flatMap { [$0.start, $0.end] } + corners(of: path))
             .filter { $0 > roadSpan.lowerBound + 1e-6 && $0 < roadSpan.upperBound - 1e-6 }
             .sorted()
-        let existing = route.trafficControls.enumerated().map {
-            (position: path.values[$0.element.pathIndex] + MovementTraffic.stopLineSetback,
-             index: $0.offset, kind: $0.element.kind)
+        let nodeIndices = MovementTraffic.nodeIndices(in: route)
+        let existing = route.trafficControls.enumerated().map { index, control in
+            let offset = nodeIndices.contains(control.pathIndex) ? 0 : MovementTraffic.stopLineSetback
+            return (position: path.values[control.pathIndex] + offset, index: index, kind: control.kind)
         }.sorted { $0.position < $1.position }
 
-        var lines: [Double: StopSignRule] = [:]
+        var controls: [Double: StopSignRule] = [:]
         var replaced: Set<Int> = []
         var previousOutbound = -Double.infinity
         var previousReturn = -Double.infinity
@@ -60,23 +59,31 @@ enum StopSignMatching {
             }
             let nearby = existing[firstExisting...].prefix { $0.position <= position + controlSpacing }
             guard nearby.allSatisfy({ $0.kind == .stopSign }) else { continue }
-            guard let line = stopLine(for: match, pathLength: path.length, traceEdges: traceEdges,
-                                      intersections: intersections) else { continue }
+            let wayDirections = matchingWayDirections(for: match, on: path, roadSpan: roadSpan)
+            guard !wayDirections.isEmpty,
+                  let rule = stopRule(for: match, wayDirections: wayDirections, intersections: intersections)
+            else { continue }
+            let lines = MovementTraffic.approachLines(at: position, isNode: true, rule: rule, pathLength: path.length)
 
             // Merge colocated OSM nodes while retaining separate signed approaches.
-            let newOutbound = line.rule.appliesOutbound && position - previousOutbound > tolerance
-            let newReturn = line.rule.appliesOnReturn && position - previousReturn > tolerance
-            guard newOutbound || newReturn, lines[line.position] == nil else { continue }
-            if newOutbound != line.rule.appliesOutbound || newReturn != line.rule.appliesOnReturn { continue }
+            let newOutbound = lines.outbound != nil && position - previousOutbound > tolerance
+            let newReturn = lines.returning != nil && position - previousReturn > tolerance
+            guard newOutbound || newReturn else { continue }
+            if newOutbound != (lines.outbound != nil) || newReturn != (lines.returning != nil) { continue }
             if newOutbound { previousOutbound = position }
             if newReturn { previousReturn = position }
-            lines[line.position] = line.rule
+            if let previous = controls[position] {
+                controls[position] = StopSignRule(outbound: previous.appliesOutbound || rule.appliesOutbound,
+                    returning: previous.appliesOnReturn || rule.appliesOnReturn, allWay: previous.isAllWay || rule.isAllWay)
+            } else {
+                controls[position] = rule
+            }
             if let traceStop = nearby.min(by: { abs($0.position - position) < abs($1.position - position) }) {
                 replaced.insert(traceStop.index)
             }
         }
-        guard !lines.isEmpty,
-              let (cutPath, oldIndices, cutIndices) = path.inserting(lines.keys.sorted(), pointLimit: pointLimit)
+        guard !controls.isEmpty,
+              let (cutPath, oldIndices, cutIndices) = path.inserting(controls.keys.sorted(), pointLimit: pointLimit)
         else { return route }
 
         var enriched = route
@@ -86,54 +93,69 @@ enum StopSignMatching {
             return TrafficControl(pathIndex: oldIndices[control.pathIndex], kind: control.kind)
         }
         var markers: [RouteSegment] = []
-        for (distance, rule) in lines {
+        for (distance, rule) in controls {
             guard let index = cutIndices[distance] else { continue }
             enriched.trafficControls.append(TrafficControl(pathIndex: index, kind: .stopSign))
+            markers.append(MovementTraffic.marker(at: index))
             if rule != .both { markers.append(rule.marker(at: index)) }
         }
         enriched.trafficControls.sort { $0.pathIndex < $1.pathIndex }
-        enriched.segments = remap(route.segments, using: oldIndices, inserting: markers)
+        let replacedIndices = Set(replaced.map { route.trafficControls[$0].pathIndex })
+        let segments = route.segments.filter {
+            $0.startIndex != $0.endIndex || !replacedIndices.contains($0.startIndex)
+        }
+        enriched.segments = remap(segments, using: oldIndices, inserting: markers)
         return enriched
     }
 
-    private static func stopLine(for match: Match, pathLength: Double,
-                                 traceEdges: [ValhallaTraceAttributes.MatchedEdge], intersections: [Double]) -> Line? {
+    private static func stopRule(for match: Match, wayDirections: Set<Bool>, intersections: [Double]) -> StopSignRule? {
         let node = match.node
-        let position = match.position
         let direction: Bool?
-        if node.tags["direction"] == "both" || node.wayForward == nil && node.isAllWay {
+        if let wayForward = node.wayForward, wayDirections.count == 1, let routeForward = wayDirections.first {
+            direction = wayForward == routeForward
+        } else if node.isAllWay || node.tags["direction"] == "both" {
             direction = nil
-        } else if let wayForward = node.wayForward, let traceForward = wayDirection(at: position, edges: traceEdges) {
-            direction = wayForward == traceForward
         } else {
+            guard node.tags["direction"] == nil else { return nil }
+            let position = match.position
             let index = firstIndex(in: intersections) { $0 >= position }
             let before = index > 0 ? intersections[index - 1] : -.infinity
             let after = index < intersections.count ? intersections[index] : .infinity
             let nearest = position - before < after - position ? before : after
             let separation = nearest - position
-            if abs(separation) > 0.5, abs(separation) <= 45 {
-                direction = separation > 0
-            } else {
-                guard node.wayForward == nil else { return nil }
-                direction = nil
-            }
+            direction = abs(separation) > 0.5 && abs(separation) <= 45 ? separation > 0 : nil
         }
-        let outboundLine = position - MovementTraffic.stopLineSetback
-        let outbound = direction != false && outboundLine > 0
-        let returnLine = direction != true ? MovementTraffic.returnLine(beforeNode: position, pathLength: pathLength) : nil
-        guard let line = outbound ? outboundLine : returnLine else { return nil }
-        return Line(position: line,
-                    rule: StopSignRule(outbound: outbound, returning: returnLine != nil, allWay: node.isAllWay))
+        return StopSignRule(outbound: direction != false, returning: direction != true, allWay: node.isAllWay)
     }
 
-    private static func wayDirection(at position: Double, edges: [ValhallaTraceAttributes.MatchedEdge]) -> Bool? {
-        let first = firstIndex(in: edges) { $0.end >= position - 1e-6 }
-        var direction: Bool?
-        for edge in edges[first...].prefix(while: { $0.start <= position + 1e-6 }) {
-            guard let forward = edge.forward, direction == nil || direction == forward else { return nil }
-            direction = forward
+    private static func matchingWayDirections(for match: Match, on path: PathDistances,
+                                              roadSpan: ClosedRange<Double>) -> Set<Bool> {
+        var directions: Set<Bool> = []
+        for way in match.node.ways {
+            for forward in [true, false] where !directions.contains(forward) {
+                let orientation = forward ? 1.0 : -1.0
+                func overlap(_ direction: Double) -> Double {
+                    let wayDirection = direction * orientation
+                    let routeAvailable = direction > 0 ? roadSpan.upperBound - match.position
+                        : match.position - roadSpan.lowerBound
+                    let wayAvailable = wayDirection > 0 ? way.path.length - way.position : way.position
+                    let limit = min(minimumWayOverlap, routeAvailable, wayAvailable)
+                    var covered = 0.0
+                    while covered < limit {
+                        let next = min(limit, covered + waySampleSpacing)
+                        let routePoint = path.coordinate(at: match.position + direction * next)
+                        let wayPoint = way.path.coordinate(at: way.position + wayDirection * next)
+                        guard MovementGeodesy.distance(from: routePoint, to: wayPoint) <= wayTolerance else { break }
+                        covered = next
+                    }
+                    return covered
+                }
+                if overlap(-1) + overlap(1) >= minimumWayOverlap - 1e-6 {
+                    directions.insert(forward)
+                }
+            }
         }
-        return direction
+        return directions
     }
 
     private static func firstIndex<Element>(in values: [Element], where isAtOrAfter: (Element) -> Bool) -> Int {

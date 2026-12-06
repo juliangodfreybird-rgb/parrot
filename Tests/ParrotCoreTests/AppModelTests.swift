@@ -301,6 +301,7 @@ import Testing
             {"trip":{"legs":[{"shape":"\(shape)"}]}}
             """))
         let (model, _, _) = try await makeModel(planner: stub.planner)
+        model.route.mode = .drive
         model.route.add(pin)
         model.route.add(MapPin(coordinate: end, name: "End"))
         #expect(model.route.followRealRoads == nil)

@@ -9,13 +9,35 @@ struct MovementTraffic: Sendable {
 
     static let stopLineSetback = 4.0
 
-    // PlannedRoute stores the outbound stop line. Recover the node's distance
-    // along that path, then place the return line on the other approach.
-    static func returnLine(forwardLine: Double, pathLength: Double) -> Double? {
-        return returnLine(beforeNode: forwardLine + stopLineSetback, pathLength: pathLength)
+    // A zero-length segment records that a control indexes its node. Routes
+    // saved before this marker continue to index their original stop lines.
+    private static let nodeMarker = -7.0
+
+    static func marker(at index: Int) -> RouteSegment {
+        RouteSegment(startIndex: index, endIndex: index, typicalSpeedMps: nodeMarker)
     }
 
-    static func returnLine(beforeNode node: Double, pathLength: Double) -> Double? {
+    static func nodeIndices(in route: PlannedRoute) -> Set<Int> {
+        Set(route.segments.lazy.filter {
+            $0.startIndex == $0.endIndex && $0.typicalSpeedMps == nodeMarker
+        }.map(\.startIndex))
+    }
+
+    static func approachLines(at position: Double, isNode: Bool, rule: StopSignRule, pathLength: Double)
+        -> (outbound: Double?, returning: Double?) {
+        if isNode {
+            let outbound = position - stopLineSetback
+            return (rule.appliesOutbound && outbound > 0 ? outbound : nil,
+                    rule.appliesOnReturn ? returnLine(beforeNode: position, pathLength: pathLength) : nil)
+        }
+        return (rule.appliesOutbound ? position : nil, rule.returnLine(storedLine: position, pathLength: pathLength))
+    }
+
+    static func returnLine(forwardLine: Double, pathLength: Double) -> Double? {
+        returnLine(beforeNode: forwardLine + stopLineSetback, pathLength: pathLength)
+    }
+
+    private static func returnLine(beforeNode node: Double, pathLength: Double) -> Double? {
         let approachLength = pathLength - node
         guard approachLength > 1e-6 else { return nil }
         return node + min(stopLineSetback, approachLength * 0.75)

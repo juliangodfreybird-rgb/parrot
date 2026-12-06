@@ -80,36 +80,37 @@ struct MovementTrack: Sendable {
         updateBrakingSpeeds(multiplier: speedMultiplier, deceleration: deceleration)
     }
 
-    func returnApproach(lines: [Double: MovementTraffic.Control])
+    static func approach(legs: [Leg], lines: [Double: MovementTraffic.Control])
         -> (legs: [Leg], controlsAtBoundary: [Int: MovementTraffic.Control]) {
-        let lines = lines.sorted { $0.key > $1.key }.map { (distance: length - $0.key, control: $0.value) }
-        var legs: [Leg] = []
+        guard !lines.isEmpty else { return (legs, [:]) }
+        let lines = lines.sorted { $0.key < $1.key }
+        var cuts: [Leg] = []
         var controlsAtBoundary: [Int: MovementTraffic.Control] = [:]
         var nextLine = 0
-        for edge in edges.reversed() {
-            let leg = edge.leg.reversed
-            let start = length - edge.endDistance
-            let end = length - edge.startDistance
+        var start = 0.0
+        for leg in legs {
+            let end = start + leg.length
             var previous = start
             var coordinate = leg.start
-            while nextLine < lines.count && lines[nextLine].distance <= end + 1e-6 {
-                let line = lines[nextLine]
-                if line.distance > previous + 1e-6 && line.distance < end - 1e-6 {
+            while nextLine < lines.count && lines[nextLine].key <= end + 1e-6 {
+                let (distance, control) = lines[nextLine]
+                if distance > previous + 1e-6 && distance < end - 1e-6 {
                     let cut = MovementGeodesy.destination(from: leg.start, bearing: leg.departureHeading,
-                                                          distance: line.distance - start)
-                    legs.append(leg.slice(from: coordinate, to: cut, length: line.distance - previous))
+                                                          distance: distance - start)
+                    cuts.append(leg.slice(from: coordinate, to: cut, length: distance - previous))
                     coordinate = cut
-                    previous = line.distance
+                    previous = distance
                 }
-                let boundary = legs.count + (line.distance >= end - 1e-6 ? 1 : 0)
-                if controlsAtBoundary[boundary] == nil || line.control.kind == .trafficSignal {
-                    controlsAtBoundary[boundary] = line.control
+                let boundary = cuts.count + (distance >= end - 1e-6 ? 1 : 0)
+                if controlsAtBoundary[boundary] == nil || control.kind == .trafficSignal {
+                    controlsAtBoundary[boundary] = control
                 }
                 nextLine += 1
             }
-            legs.append(previous == start ? leg : leg.slice(from: coordinate, to: leg.end, length: end - previous))
+            cuts.append(previous == start ? leg : leg.slice(from: coordinate, to: leg.end, length: end - previous))
+            start = end
         }
-        return (legs, controlsAtBoundary)
+        return (cuts, controlsAtBoundary)
     }
 
     mutating func updateBrakingSpeeds(multiplier: Double, deceleration: Double) {
