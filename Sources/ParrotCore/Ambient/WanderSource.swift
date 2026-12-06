@@ -45,7 +45,12 @@ final class WanderSource: AmbientSource {
     private var streetSpan = 0
     private var streetBatchBase = 0.0
     private var nextGraph: StreetGraph?
+    private var nextIsFetched = false
     private var usingFetchedStreets = false
+    /// Town only: waiting for the street fetch to resolve; the walker stays still meanwhile.
+    private var awaitingStreets = false
+    /// Once walking, the graph never changes for the rest of the session.
+    private var committed = false
 
     init(area: WanderArea, settings: MovementSettings, seed: UInt64, start: Date,
          signal: SignalLevel? = nil) throws(ParrotError) {
@@ -110,6 +115,9 @@ final class WanderSource: AmbientSource {
     }
 
     var activity: AmbientActivity? {
+        if awaitingStreets && !committed {
+            return AmbientActivity(kind: .planning, description: "Loading streets…")
+        }
         if let resting {
             let name = favoriteName(resting.favoriteIndex)
             return AmbientActivity(kind: .lingering, description: "Hanging out at \(name)",
@@ -143,16 +151,35 @@ final class WanderSource: AmbientSource {
         favorites.map { graph.snap($0.coordinate, within: component)?.node }
     }
 
-    func useStreets(_ graph: StreetGraph) {
-        guard !isPark, !graph.edges.isEmpty else { return }
-        nextGraph = graph
-        usingFetchedStreets = true
+    /// Hold still at the start until the street fetch resolves (`useStreets` or `useSyntheticStreets`).
+    func holdForStreets() {
+        guard !isPark, !committed, !awaitingStreets else { return }
+        awaitingStreets = true
+        motion = AmbientMotion(mode: area.mode, at: area.center, settings: settings,
+                               seed: motionSeed, signal: signal)
+        motion.hold(seed: random.nextSeed())
     }
 
+    /// Real streets are only ever adopted before the walk starts; later arrivals are ignored.
+    func useStreets(_ graph: StreetGraph) {
+        guard !isPark, !committed, !graph.edges.isEmpty else { return }
+        nextGraph = graph
+        nextIsFetched = true
+        awaitingStreets = false
+    }
+
+    /// The fetch failed, timed out or was revoked. Before the walk starts this selects the
+    /// synthetic grid; once walking it changes nothing.
     func useSyntheticStreets() {
-        guard usingFetchedStreets else { return }
-        nextGraph = synthetic
-        usingFetchedStreets = false
+        guard !isPark, !committed else { return }
+        if awaitingStreets {
+            nextGraph = synthetic
+            nextIsFetched = false
+            awaitingStreets = false
+        } else if nextIsFetched {
+            nextGraph = nil
+            nextIsFetched = false
+        }
     }
 
     func advance(by dt: TimeInterval) -> MovementSample {
@@ -161,8 +188,14 @@ final class WanderSource: AmbientSource {
         repeat {
             let step = min(1, remaining)
             if resting == nil {
-                if let nextGraph { switchGraph(to: nextGraph) }
-                if !moving { startStretch() }
+                if !committed {
+                    if let nextGraph {
+                        switchGraph(to: nextGraph, fetched: nextIsFetched)
+                    } else if !awaitingStreets {
+                        committed = true
+                    }
+                }
+                if !moving && (committed || !awaitingStreets) { startStretch() }
             }
             clock += step
             remaining -= step
@@ -192,18 +225,14 @@ final class WanderSource: AmbientSource {
         return sample
     }
 
-    private func switchGraph(to next: StreetGraph) {
+    private func switchGraph(to next: StreetGraph, fetched: Bool) {
         nextGraph = nil
-        let fresh = clock == 0 && !moving
-        guard let placed = Self.place(on: next, from: fresh ? area.center : motion.position) else { return }
-        // Mid-walk, a street network that isn't close by is ignored rather than crossed.
-        guard fresh || MovementGeodesy.distance(from: motion.position, to: placed.origin) <= Self.maxSnapDistance
-        else { return }
-        if fresh {
-            motion = AmbientMotion(mode: area.mode, at: placed.origin, settings: settings,
-                                   seed: motionSeed, signal: signal)
-        }
+        committed = true
+        guard let placed = Self.place(on: next, from: area.center) else { return }
+        motion = AmbientMotion(mode: area.mode, at: placed.origin, settings: settings,
+                               seed: motionSeed, signal: signal)
         graph = next
+        usingFetchedStreets = fetched
         node = placed.node
         connector = placed.connector
         component = next.reachableNodes(from: node)

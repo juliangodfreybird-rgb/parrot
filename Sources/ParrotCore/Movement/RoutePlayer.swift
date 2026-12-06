@@ -255,6 +255,7 @@ public actor RoutePlayer: RoutePlaying {
             ambient = newAmbient
             streetLookup = newStreetLookup
             requestedStreets = false
+            if let lookup = newStreetLookup, lookup.isAllowed() { (newAmbient as? WanderSource)?.holdForStreets() }
         }
         holdTicks = 0
         heldLastTick = false
@@ -670,7 +671,11 @@ public actor RoutePlayer: RoutePlaying {
         guard !requestedStreets, plannerWork == nil, let lookup = streetLookup,
               let request = (ambient as? WanderSource)?.request, lookup.isAllowed() else { return }
         let now = realNow()
-        if let last = lastPlannerRequest, now - last < Self.minimumPlannerGap { return }
+        if let last = lastPlannerRequest, now - last < Self.minimumPlannerGap {
+            // Rate-limited: keep holding at the start ("Loading streets…") and retry on a
+            // later tick once the gap has passed, so Town still walks real streets.
+            return
+        }
 
         requestedStreets = true
         lastPlannerRequest = now
@@ -694,6 +699,7 @@ public actor RoutePlayer: RoutePlaying {
         guard generation == id, planDeadlineTask != nil else { return }
         planDeadlineTask = nil
         plannerWork?.cancel()
+        (ambient as? WanderSource)?.useSyntheticStreets()
     }
 
     private func streetLookupReturned(_ graph: StreetGraph?, id: UUID) {
@@ -701,7 +707,10 @@ public actor RoutePlayer: RoutePlaying {
         guard generation == id, planDeadlineTask != nil else { return }
         planDeadlineTask?.cancel()
         planDeadlineTask = nil
-        guard let graph, streetLookup?.isAllowed() == true else { return }
+        guard let graph, streetLookup?.isAllowed() == true else {
+            (ambient as? WanderSource)?.useSyntheticStreets()
+            return
+        }
         (ambient as? WanderSource)?.useStreets(graph)
     }
 

@@ -602,6 +602,22 @@ import Testing
         #expect(reloaded.plan(for: .house) == nil)
     }
 
+    @Test func parkPathsRejectHairpinsButAcceptOrdinaryCorners() {
+        func clicks(_ points: [(Double, Double)]) -> [Bool] {
+            let ambient = AmbientModel(defaults: MemoryDefaults())
+            ambient.wanderStyle = .park
+            return points.map {
+                let c = MovementGeodesy.offset(from: pin.coordinate, east: $0.0, north: $0.1)
+                return ambient.wanderClick(MapPin(coordinate: c, name: "p"))
+            }
+        }
+        // Out 100 m north, then back at about 3 degrees.
+        #expect(clicks([(0, 0), (0, 100), (5, 0)]) == [true, true, false])
+        // 90 and 45 degree corners.
+        #expect(clicks([(0, 0), (0, 100), (100, 100)]) == [true, true, true])
+        #expect(clicks([(0, 0), (0, 100), (70.7, 170.7)]) == [true, true, true])
+    }
+
     @Test func wanderStyleAndParkPathsPersistWithTheExistingKey() {
         let defaults = MemoryDefaults()
         let legacy = Data(#"{"center":{"latitude":1,"longitude":2},"radiusMeters":500}"#.utf8)

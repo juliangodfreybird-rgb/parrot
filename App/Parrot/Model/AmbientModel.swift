@@ -551,7 +551,11 @@ private struct ParkPathGeometry {
             for (bi, b) in paths.enumerated() where bi >= ai {
                 for (i, s) in a.segments.enumerated() {
                     for (j, o) in b.segments.enumerated() {
-                        if ai == bi && j <= i + 1 { continue }
+                        if ai == bi && j < i + 1 { continue }
+                        if ai == bi && j == i + 1 {
+                            if s.cornerPinches(o) { return .spacing }
+                            continue
+                        }
                         if s.conflicts(with: o, junctions: junctions) { return .spacing }
                     }
                 }
@@ -673,6 +677,19 @@ private struct ParkPathGeometry {
                 }
             }
             return nil
+        }
+
+        /// Adjacent segments (this one ending where `next` starts) share a vertex that acts
+        /// like a junction: nothing is checked within 15 m of it. Beyond that the legs must not
+        /// fold back on each other, so the remaining parts must stay at least half the usual
+        /// spacing apart (a 45 degree corner opens to ~11.5 m at 15 m out; a hairpin does not).
+        func cornerPinches(_ next: Segment) -> Bool {
+            let length = simd_length(direction), nextLength = simd_length(next.direction)
+            guard length > spacing, nextLength > spacing else { return false }
+            let near = Segment(start: start, end: point(at: 1 - spacing / length))
+            let far = Segment(start: next.point(at: spacing / nextLength), end: next.end)
+            let limit = spacing / 2 - tolerance
+            return near.endpointDistanceSquared(to: far) < limit * limit
         }
 
         func conflicts(with other: Segment, junctions: [Point]) -> Bool {

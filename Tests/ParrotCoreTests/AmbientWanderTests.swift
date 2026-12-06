@@ -164,6 +164,65 @@ struct AmbientWanderTests {
         #expect(MovementGeodesy.distance(from: first, to: wanderPoint(250, 0)) < 5)
     }
 
+    private func realStreet() -> StreetGraph {
+        var builder = StreetGraph.Builder()
+        let a = builder.node(wanderPoint(60, 0)), b = builder.node(wanderPoint(60, 250))
+        builder.connect(a, b)
+        return builder.build()
+    }
+
+    /// Distance of a point from the one allowed connector (center to street start) or the street.
+    private func offAllowedPaths(_ p: Coordinate) -> Double {
+        min(distance(p, from: wanderPoint(0, 0), to: wanderPoint(60, 0)).0,
+            distance(p, from: wanderPoint(60, 0), to: wanderPoint(60, 250)).0)
+    }
+
+    @Test func delayedStreetsHoldStillThenWalkOnRealStreetsWithOneConnector() throws {
+        let source = try town(seed: 5)
+        source.holdForStreets()
+        for _ in 0..<40 {
+            let sample = source.advance(by: 1)
+            #expect(MovementGeodesy.distance(from: sample.onPath, to: wanderCenter) < 0.5)
+            #expect(sample.reported == sample.onPath)
+        }
+        #expect(source.activity?.kind == .planning)
+        source.useStreets(realStreet())
+        var maxOff = 0.0
+        for _ in 0..<120 {
+            maxOff = max(maxOff, offAllowedPaths(source.advance(by: 1).onPath))
+        }
+        #expect(maxOff < 2)
+        #expect(source.activity?.kind == .moving)
+    }
+
+    @Test func failedStreetsFallBackToTheSyntheticGridAndStayThere() throws {
+        let source = try town(seed: 6)
+        source.holdForStreets()
+        for _ in 0..<10 { _ = source.advance(by: 1) }
+        source.useSyntheticStreets()
+        var moved = 0.0
+        for _ in 0..<60 { moved = max(moved, MovementGeodesy.distance(from: source.advance(by: 1).onPath, to: wanderCenter)) }
+        #expect(moved > 20)
+        // A late arrival cannot swap graphs once walking.
+        source.useStreets(realStreet())
+        for _ in 0..<200 {
+            #expect(MovementGeodesy.distance(from: source.advance(by: 1).onPath, to: wanderCenter) < 300 * 1.05)
+        }
+    }
+
+    @Test func revokingMidWalkKeepsTheDownloadedStreets() throws {
+        let source = try town(seed: 7)
+        source.holdForStreets()
+        source.useStreets(realStreet())
+        for _ in 0..<30 { _ = source.advance(by: 1) }
+        source.useSyntheticStreets()
+        var maxOff = 0.0
+        for _ in 0..<300 {
+            maxOff = max(maxOff, offAllowedPaths(source.advance(by: 1).onPath))
+        }
+        #expect(maxOff < 2)
+    }
+
     @Test func parkSplitsCrossingsAndJoinsNearbyEndpoints() throws {
         let trails = [
             [wanderPoint(-100, 0), wanderPoint(100, 0)],

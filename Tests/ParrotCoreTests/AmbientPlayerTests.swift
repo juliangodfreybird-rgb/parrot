@@ -177,7 +177,9 @@ struct AmbientPlayerTests {
         let second = try #require(await driver.next())
         try await drive(second, ticks: 3)
         var samples = player.samples.makeAsyncIterator()
-        #expect((await samples.next()?.distanceCoveredMeters ?? 0) > 10)
+        // Rate-limited: the walker holds at the start ("Loading streets…") instead of
+        // walking a made-up grid, and no second request goes out early.
+        #expect((await samples.next()?.distanceCoveredMeters ?? 0) < 1)
         #expect(await transport.requests.count == 1)
         now.advance(.seconds(1))
         try await waitUntil {
