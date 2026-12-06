@@ -82,7 +82,7 @@ struct RouteSidebar: View {
             }
             HStack {
                 Button(isImporting ? "Importing…" : "Import GPX…") { importGPX() }
-                    .disabled(!route.canEdit || isImporting)
+                    .disabled(!route.canLoadSaved || isImporting)
                 Button("Export GPX…") { exportGPX() }
                     .disabled(exportPoints.count < 2)
             }
@@ -135,6 +135,10 @@ struct RouteSidebar: View {
             case nil:
                 gpxMessage = "Parrot couldn’t open that file."
             case let .success(result)?:
+                guard route.canLoadSaved else {
+                    gpxMessage = RouteModel.loadBlockedMessage
+                    return
+                }
                 route.load(mode: route.mode, points: result.points)
                 gpxMessage = result.notice ?? "Loaded \(result.points.count) points."
             case let .failure(error)?:
