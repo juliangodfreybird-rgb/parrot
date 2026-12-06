@@ -112,7 +112,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
                 segments.append(RouteSegment(
                     startIndex: offset + maneuver.beginShapeIndex,
                     endIndex: offset + maneuver.endShapeIndex,
-                    typicalSpeedMps: maneuver.speed
+                    typicalSpeedMps: maneuver.speed, roadKind: maneuver.roadKind(for: mode)
                 ))
             }
         }
@@ -182,25 +182,27 @@ private func makeRoute(
     var denseSegments: [RouteSegment] = []
     var duration = 0.0
     var coveredIndex = 0
-    func appendSegment(through end: Int, speed: Double?, includesZeroLength: Bool = false) {
-        guard end > coveredIndex || (includesZeroLength && end == coveredIndex) else { return }
+    func appendSegment(through end: Int, maneuver: RouteSegment? = nil) {
+        guard end > coveredIndex || (maneuver != nil && end == coveredIndex) else { return }
         let distance = distances[end] - distances[coveredIndex]
-        let usableSpeed: Double? = speed.flatMap { value in
+        let usableSpeed: Double? = maneuver?.typicalSpeedMps.flatMap { value in
             // Keep the total representable as a Duration even if the server returns an extreme speed.
             value > 0 && distance / value < Double(Int64.max) / Double(maximumRoutePoints) ? value : nil
         }
+        let speedLimit = mode == .drive ? usableSpeed.map { min(36, max(8, $0 / 0.85)) } : nil
         denseSegments.append(RouteSegment(
-            startIndex: densifiedIndices[coveredIndex], endIndex: densifiedIndices[end], typicalSpeedMps: usableSpeed
+            startIndex: densifiedIndices[coveredIndex], endIndex: densifiedIndices[end],
+            typicalSpeedMps: usableSpeed, speedLimitMps: speedLimit, roadKind: maneuver?.roadKind ?? .unknown
         ))
         duration += distance / (usableSpeed ?? mode.defaultSpeedMps)
         coveredIndex = end
     }
     for segment in segments.sorted(by: { $0.startIndex < $1.startIndex }) {
         try checkPlanningCancellation()
-        appendSegment(through: segment.startIndex, speed: nil)
-        appendSegment(through: segment.endIndex, speed: segment.typicalSpeedMps, includesZeroLength: true)
+        appendSegment(through: segment.startIndex)
+        appendSegment(through: segment.endIndex, maneuver: segment)
     }
-    appendSegment(through: shape.count - 1, speed: nil)
+    appendSegment(through: shape.count - 1)
     try checkPlanningCancellation()
 
     return PlannedRoute(
@@ -263,11 +265,40 @@ private struct RouteResponse: Decodable {
         let endShapeIndex: Int
         let length: Double
         let time: Double
+        let highway: Bool?
+        let ferry: Bool?
+        let rough: Bool?
+        let tunnel: Bool?
+        let unpaved: Bool?
+        let travelType: String?
+        let roadClass: String?
+        let use: String?
+        let surface: String?
 
         enum CodingKeys: String, CodingKey {
             case beginShapeIndex = "begin_shape_index"
             case endShapeIndex = "end_shape_index"
-            case length, time
+            case length, time, highway, ferry, rough, tunnel, unpaved, use, surface
+            case travelType = "travel_type"
+            case roadClass = "road_class"
+        }
+
+        func roadKind(for mode: TravelMode) -> RoadKind {
+            let kinds = [travelType, roadClass, use].compactMap { $0?.lowercased() }
+            if tunnel == true || kinds.contains("tunnel") { return .tunnel }
+            if ferry == true || kinds.contains("ferry") || kinds.contains("rail_ferry") { return .ferry }
+            if rough == true || unpaved == true || kinds.contains("track") ||
+                ["unpaved", "gravel", "dirt", "ground", "path", "impassable"].contains(surface?.lowercased() ?? "") {
+                return .track
+            }
+            if highway == true || kinds.contains("motorway") { return .highway }
+            if mode != .drive {
+                let paths = ["footway", "footpath", "pedestrian", "path", "cycleway", "steps", "bridleway", "trail"]
+                return kinds.contains(where: paths.contains) ? .footpath : .unknown
+            }
+            guard let speed, speed > 0 else { return .unknown }
+            if speed >= 22 { return .highway }
+            return speed < 14 ? .urbanStreet : .ruralRoad
         }
 
         var speed: Double? {

@@ -1,7 +1,8 @@
 import Foundation
 
 public struct MovementSimulator: Sendable {
-    private static let step = 0.05
+    private static let stepsPerSecond = 20
+    private static let step = 1.0 / Double(stepsPerSecond)
 
     private struct Motion {
         var position = 0.0
@@ -11,24 +12,27 @@ public struct MovementSimulator: Sendable {
         var finished = false
     }
 
-    private let settings: MovementSettings
+    private var settings: MovementSettings
+    private var speedMultiplier: Double
     private let mode: TravelMode
     private let start: Coordinate
     private let end: Coordinate
-    private let forward: MovementTrack
-    private let reverse: MovementTrack?
+    private var forward: MovementTrack
+    private var reverse: MovementTrack?
     private let acceleration: Double
     private let deceleration: Double
     private let driftDeviation: Double
     private var motion = Motion()
     private var noise = Noise()
     private var random: SplitMix64
+    private var signal: MovementSignal
     private var elapsed = 0.0
     private var elapsedRoundingError = 0.0
     private var completedSteps = 0
 
     public init(route: PlannedRoute, settings: MovementSettings, seed: UInt64) {
         self.settings = settings
+        speedMultiplier = Self.multiplier(for: settings.speedPercent)
         mode = route.mode
         random = SplitMix64(state: seed)
         switch route.mode {
@@ -53,15 +57,13 @@ public struct MovementSimulator: Sendable {
             while segmentIndex < segments.count && index >= segments[segmentIndex].endIndex {
                 segmentIndex += 1
             }
-            var speed = cruiseLimit
-            if route.mode == .drive {
-                speed = route.mode.defaultSpeedMps
-                if segmentIndex < segments.count, segments[segmentIndex].startIndex <= index,
-                   let typical = segments[segmentIndex].typicalSpeedMps, typical.isFinite, typical > 0 {
-                    speed = typical
-                }
+            let segment = segmentIndex < segments.count && segments[segmentIndex].startIndex <= index
+                ? segments[segmentIndex] : nil
+            var speed = route.mode == .drive ? route.mode.defaultSpeedMps : cruiseLimit
+            if route.mode == .drive, let typical = segment?.typicalSpeedMps, typical.isFinite, typical > 0 {
+                speed = typical
             }
-            legs.append(MovementTrack.Leg(start: a, end: b, length: length, cruiseSpeed: speed))
+            legs.append(MovementTrack.Leg(start: a, end: b, length: length, cruiseSpeed: speed, segment: segment))
         }
 
         let passLength = legs.reduce(0) { $0 + $1.length }
@@ -73,17 +75,42 @@ public struct MovementSimulator: Sendable {
             legs.append(MovementTrack.Leg(start: end, end: start, length: seamLength, cruiseSpeed: cruiseLimit))
         }
         forward = MovementTrack(
-            legs: legs, mode: route.mode, deceleration: deceleration, closed: closed, passLength: passLength
+            legs: legs, mode: route.mode, deceleration: deceleration, closed: closed, passLength: passLength,
+            speedMultiplier: speedMultiplier
         )
         if settings.repeatMode != .once && !closed && !legs.isEmpty {
             reverse = MovementTrack(
                 legs: legs.reversed().map(\.reversed), mode: route.mode, deceleration: deceleration,
-                closed: false, passLength: passLength
+                closed: false, passLength: passLength, speedMultiplier: speedMultiplier
             )
         } else {
             reverse = nil
         }
+        signal = MovementSignal(setting: settings.signal, estimate: legs.first?.segment?.signalEstimate, seed: seed)
         motion.finished = legs.isEmpty && settings.repeatMode == .once
+    }
+
+    public mutating func update(settings: MovementSettings) {
+        self.settings.speedPercent = settings.speedPercent
+        self.settings.gpsWobble = settings.gpsWobble
+        self.settings.signal = settings.signal
+        // Finish any partial physics step with the settings that started it.
+        if elapsed - Double(completedSteps) * Self.step <= 1e-10 {
+            applySpeedChange()
+        }
+    }
+
+    private static func multiplier(for percent: Int) -> Double {
+        let range = MovementSettings.speedPercentRange
+        return Double(min(range.upperBound, max(range.lowerBound, percent))) / 100
+    }
+
+    private mutating func applySpeedChange() {
+        let multiplier = Self.multiplier(for: settings.speedPercent)
+        guard multiplier != speedMultiplier else { return }
+        speedMultiplier = multiplier
+        forward.updateBrakingSpeeds(multiplier: multiplier, deceleration: deceleration)
+        reverse?.updateBrakingSpeeds(multiplier: multiplier, deceleration: deceleration)
     }
 
     public mutating func advance(by dt: TimeInterval) -> MovementSample {
@@ -101,6 +128,10 @@ public struct MovementSimulator: Sendable {
             motion = advanceMotion(motion, by: Self.step, variation: next.speed)
             noise = next
             completedSteps += 1
+            if completedSteps.isMultiple(of: Self.stepsPerSecond) {
+                updateSignal(at: completedSteps / Self.stepsPerSecond)
+            }
+            applySpeedChange()
             remainder = elapsed - Double(completedSteps) * Self.step
         }
 
@@ -122,7 +153,7 @@ public struct MovementSimulator: Sendable {
             let edge = track.edge(at: motion.position)
             let remaining = edge.endDistance - motion.position
             let nominalSpeed = mode == .drive ? edge.leg.cruiseSpeed : mode.defaultSpeedMps
-            let preferred = min(edge.leg.cruiseSpeed, nominalSpeed * (1 + variation))
+            let preferred = min(edge.leg.cruiseSpeed, nominalSpeed * (1 + variation)) * speedMultiplier
             let speed = motion.speed
             var rate = min(acceleration, max(-deceleration, (preferred - speed) / 0.75))
             var eventDistance = remaining
@@ -173,31 +204,49 @@ public struct MovementSimulator: Sendable {
         return motion
     }
 
-    private func sample(motion: Motion, noise: Noise) -> MovementSample {
+    private func edge(for motion: Motion) -> MovementTrack.Edge? {
         let track = motion.reversed ? (reverse ?? forward) : forward
-        var onPath = motion.finished ? end : start
+        return track.edges.isEmpty ? nil : track.edge(at: motion.position)
+    }
+
+    private func coordinate(for motion: Motion, edge: MovementTrack.Edge?) -> Coordinate {
+        if motion.finished { return end }
+        guard let edge else { return start }
+        return MovementGeodesy.destination(
+            from: edge.leg.start, bearing: edge.leg.departureHeading, distance: motion.position - edge.startDistance
+        )
+    }
+
+    private func reportedCoordinate(at onPath: Coordinate, noise: Noise) -> Coordinate {
+        guard settings.gpsWobble else { return onPath }
+        let multiplier = signal.wobbleMultiplier
+        return MovementGeodesy.offset(from: onPath, east: noise.east * multiplier, north: noise.north * multiplier)
+    }
+
+    private mutating func updateSignal(at tick: Int) {
+        let edge = edge(for: motion)
+        signal.advance(to: tick, setting: settings.signal, estimate: edge?.leg.segment?.signalEstimate)
+        let fix = reportedCoordinate(at: coordinate(for: motion, edge: edge), noise: noise)
+        signal.captureFix(at: tick, coordinate: fix)
+    }
+
+    private func sample(motion: Motion, noise: Noise) -> MovementSample {
+        let edge = edge(for: motion)
+        let onPath = coordinate(for: motion, edge: edge)
         var heading = 0.0
         var progress = motion.finished ? 1.0 : 0.0
-        if track.length > 0 {
-            let edge = track.edge(at: motion.position)
-            if motion.finished {
-                heading = edge.leg.arrivalHeading
-            } else {
-                let distance = motion.position - edge.startDistance
-                onPath = MovementGeodesy.destination(
-                    from: edge.leg.start, bearing: edge.leg.departureHeading, distance: distance
-                )
-                heading = onPath == edge.leg.end
-                    ? edge.leg.arrivalHeading : MovementGeodesy.bearing(from: onPath, to: edge.leg.end)
-                progress = min(1, motion.position / track.passLength)
-            }
+        if let edge {
+            heading = motion.finished || onPath == edge.leg.end
+                ? edge.leg.arrivalHeading : MovementGeodesy.bearing(from: onPath, to: edge.leg.end)
+            if !motion.finished { progress = min(1, motion.position / forward.passLength) }
         }
 
-        let reported = settings.gpsWobble
-            ? MovementGeodesy.offset(from: onPath, east: noise.east, north: noise.north) : onPath
+        let held = signal.heldFix(at: elapsed)
         return MovementSample(
-            onPath: onPath, reported: reported, speedMps: motion.speed, headingDegrees: heading,
-            progress: progress, distanceCoveredMeters: motion.distance, elapsed: elapsed, finished: motion.finished
+            onPath: onPath, reported: held ?? reportedCoordinate(at: onPath, noise: noise),
+            speedMps: motion.speed, headingDegrees: heading, progress: progress,
+            distanceCoveredMeters: motion.distance, elapsed: elapsed, finished: motion.finished,
+            speedLimitMps: edge?.leg.segment?.speedLimitMps, signalLevel: signal.level, lagging: held != nil
         )
     }
 
@@ -233,16 +282,20 @@ public struct MovementSimulator: Sendable {
     }
 }
 
-private struct SplitMix64 {
+struct SplitMix64 {
     var state: UInt64
 
-    private mutating func uniform() -> Double {
+    mutating func uniform() -> Double {
         state &+= 0x9E3779B97F4A7C15
         var value = state
         value = (value ^ (value >> 30)) &* 0xBF58476D1CE4E5B9
         value = (value ^ (value >> 27)) &* 0x94D049BB133111EB
         value ^= value >> 31
         return (Double(value >> 11) + 0.5) * 0x1p-53
+    }
+
+    mutating func interval(_ range: ClosedRange<Int>) -> Int {
+        range.lowerBound + Int(uniform() * Double(range.count))
     }
 
     mutating func normal() -> Double {

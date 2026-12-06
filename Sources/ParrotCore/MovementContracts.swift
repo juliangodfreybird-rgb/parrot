@@ -34,12 +34,47 @@ public struct RouteSegment: Codable, Sendable, Equatable {
     /// Typical speed for this stretch in metres/second (e.g. from the road's
     /// expected travel time). `nil` = use the mode's default speed.
     public var typicalSpeedMps: Double?
+    /// Speed shown on the speed-limit sign for this stretch (an estimate: the
+    /// road's typical speed rounded like a real sign). `nil` = no sign.
+    public var speedLimitMps: Double?
+    /// Road/path character used to estimate signal (set by the planner).
+    public var roadKind: RoadKind
+    /// Estimated cell signal for this stretch (set by a SignalEstimator).
+    /// `nil` = not estimated yet; playback then treats it as `.three`.
+    public var signalEstimate: SignalLevel?
 
-    public init(startIndex: Int, endIndex: Int, typicalSpeedMps: Double?) {
+    public init(startIndex: Int, endIndex: Int, typicalSpeedMps: Double?,
+                speedLimitMps: Double? = nil, roadKind: RoadKind = .unknown,
+                signalEstimate: SignalLevel? = nil) {
         self.startIndex = startIndex
         self.endIndex = endIndex
         self.typicalSpeedMps = typicalSpeedMps
+        self.speedLimitMps = speedLimitMps
+        self.roadKind = roadKind
+        self.signalEstimate = signalEstimate
     }
+}
+
+/// Coarse road/path character, from the route planner. Drives the road-type
+/// part of automatic signal estimation.
+public enum RoadKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case highway, urbanStreet, ruralRoad, track, footpath, tunnel, ferry, unknown
+}
+
+// MARK: - Signal (cell bars)
+
+/// Cell signal as bars. 4 = strong (little lag) ... 1 = very weak (a lot of lag).
+public enum SignalLevel: Int, Codable, Sendable, CaseIterable, Comparable, Identifiable {
+    case one = 1, two, three, four
+    public var id: Int { rawValue }
+    public static func < (a: SignalLevel, b: SignalLevel) -> Bool { a.rawValue < b.rawValue }
+}
+
+public enum SignalSetting: Codable, Sendable, Equatable {
+    /// Parrot picks the bars from road type and (if downloaded) cell towers.
+    case auto
+    /// The user picked fixed bars (Advanced mode only).
+    case manual(SignalLevel)
 }
 
 public struct PlannedRoute: Codable, Sendable, Equatable {
@@ -87,10 +122,19 @@ public struct MovementSettings: Codable, Sendable, Equatable {
     public var repeatMode: RepeatMode
     /// Realistic GPS drift of a few metres (smooth, not jumpy).
     public var gpsWobble: Bool
+    /// Percent of the automatic speed, 10...300. 100 = Parrot's realistic speed.
+    /// Out-of-range values are clamped by the player.
+    public var speedPercent: Int
+    public var signal: SignalSetting
 
-    public init(repeatMode: RepeatMode = .once, gpsWobble: Bool = true) {
+    public static let speedPercentRange: ClosedRange<Int> = 10...300
+
+    public init(repeatMode: RepeatMode = .once, gpsWobble: Bool = true,
+                speedPercent: Int = 100, signal: SignalSetting = .auto) {
         self.repeatMode = repeatMode
         self.gpsWobble = gpsWobble
+        self.speedPercent = speedPercent
+        self.signal = signal
     }
 }
 
@@ -110,9 +154,20 @@ public struct MovementSample: Sendable, Equatable {
     public var elapsed: TimeInterval
     /// True once a `.once` route has reached the end (playback then holds there).
     public var finished: Bool
+    /// Speed-limit sign value for where the traveller is (nil = no sign).
+    public var speedLimitMps: Double?
+    /// Signal bars in effect right now (auto estimate or manual choice).
+    public var signalLevel: SignalLevel
+    /// True while signal lag is holding the reported position (the phone is not
+    /// being updated this tick; it will jump ahead when the lag clears).
+    public var lagging: Bool
 
     public init(onPath: Coordinate, reported: Coordinate, speedMps: Double, headingDegrees: Double,
-                progress: Double, distanceCoveredMeters: Double, elapsed: TimeInterval, finished: Bool) {
+                progress: Double, distanceCoveredMeters: Double, elapsed: TimeInterval, finished: Bool,
+                speedLimitMps: Double? = nil, signalLevel: SignalLevel = .four, lagging: Bool = false) {
+        self.speedLimitMps = speedLimitMps
+        self.signalLevel = signalLevel
+        self.lagging = lagging
         self.onPath = onPath
         self.reported = reported
         self.speedMps = speedMps
@@ -174,6 +229,10 @@ public protocol RoutePlaying: AnyObject, Sendable {
     func handleEngineEvent(_ event: EngineEvent) async
     func pause() async
     func resume() async
+    /// Changes speed percent / signal / wobble while playing or paused, without
+    /// restarting. Speed changes are eased by the mode's acceleration limits.
+    /// `repeatMode` changes are ignored until the next start().
+    func update(settings: MovementSettings) async
     /// Stops moving. Does NOT restore the phone's real location; the app does that
     /// explicitly with LocationService.clearLocation.
     func stop() async

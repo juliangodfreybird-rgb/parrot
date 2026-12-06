@@ -7,6 +7,8 @@ enum ServiceFactory {
         let tunnel: any TunnelProvider
         let routePlanner: any RoutePlanner
         let routePlayer: any RoutePlaying
+        let signalEstimator: any SignalEstimator
+        let cellTowers: any CellTowerData
     }
 
     /// Demo mode runs the whole app without an iPhone, using simulated services.
@@ -17,17 +19,23 @@ enum ServiceFactory {
     }
 
     static func make() -> Services {
-        // Routes and movement are real in both modes: demo mode only fakes the
-        // phone and the tunnel, so Preview shows the genuine movement engine.
+        let location: any LocationService
+        let tunnel: any TunnelProvider
         if isDemoMode {
-            let tunnel = MockTunnelProvider()
-            let location = MockLocationService(tunnel: tunnel)
-            return Services(location: location, tunnel: tunnel, routePlanner: ValhallaRoutePlanner(),
-                            routePlayer: RoutePlayer(locationService: location))
+            let demoTunnel = MockTunnelProvider()
+            tunnel = demoTunnel
+            location = MockLocationService(tunnel: demoTunnel)
+        } else {
+            tunnel = TunnelManager()
+            location = EngineLocationService()
         }
-        let location = EngineLocationService()
-        return Services(location: location, tunnel: TunnelManager(),
-                        routePlanner: ValhallaRoutePlanner(),
-                        routePlayer: RoutePlayer(locationService: location))
+
+        // Demo mode keeps a fake tower store (no Keychain, no downloads); the
+        // estimator is real in both modes so Preview shows genuine signal levels.
+        let store: any CellTowerData = isDemoMode ? MockCellTowerData() : OpenCellIDStore()
+        let estimator = LocalSignalEstimator(towers: store)
+        return Services(location: location, tunnel: tunnel, routePlanner: ValhallaRoutePlanner(),
+                        routePlayer: RoutePlayer(locationService: location),
+                        signalEstimator: estimator, cellTowers: store)
     }
 }

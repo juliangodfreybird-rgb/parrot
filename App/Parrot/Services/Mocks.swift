@@ -168,7 +168,8 @@ struct MockRoutePlanner: RoutePlanner {
         let distance = MockRoutePath(path).distance
         return PlannedRoute(mode: mode, waypoints: waypoints, path: path,
                             segments: [RouteSegment(startIndex: 0, endIndex: path.count - 1,
-                                                    typicalSpeedMps: speed)],
+                                                    typicalSpeedMps: speed,
+                                                    speedLimitMps: mode == .drive ? speed : nil)],
                             distanceMeters: distance, expectedDuration: distance / speed,
                             source: .straightLine)
     }
@@ -185,6 +186,8 @@ actor MockRoutePlayer: RoutePlaying {
     private let fixFeed: AsyncStream<AcknowledgedRouteFix>.Continuation
     private let locationService: any LocationService
     private var worker: Task<Void, Never>?
+    private var settings = MovementSettings()
+    private var movingTimeBeforeResume: TimeInterval = 0
     private var elapsedBeforeResume: TimeInterval = 0
     private var resumedAt: ContinuousClock.Instant = .now
 
@@ -203,6 +206,8 @@ actor MockRoutePlayer: RoutePlaying {
         }
 
         lastAcknowledgedFix = nil
+        self.settings = settings
+        movingTimeBeforeResume = 0
         elapsedBeforeResume = 0
         resumedAt = .now
         publish(.playing(target))
@@ -212,7 +217,7 @@ actor MockRoutePlayer: RoutePlaying {
             let clock = ContinuousClock()
             var nextTick = clock.now
             while !Task.isCancelled {
-                guard await self?.tick(path: path, route: route, settings: settings, target: target) == true else {
+                guard await self?.tick(path: path, route: route, target: target) == true else {
                     return
                 }
                 nextTick += interval
@@ -226,7 +231,7 @@ actor MockRoutePlayer: RoutePlaying {
 
     func pause() {
         guard case let .playing(target) = state else { return }
-        elapsedBeforeResume = elapsed(for: target)
+        accumulateTime(for: target)
         publish(.paused(target))
     }
 
@@ -234,6 +239,14 @@ actor MockRoutePlayer: RoutePlaying {
         guard case let .paused(target) = state else { return }
         resumedAt = .now
         publish(.playing(target))
+    }
+
+    func update(settings: MovementSettings) {
+        if case let .playing(target) = state { accumulateTime(for: target) }
+        let range = MovementSettings.speedPercentRange
+        self.settings.speedPercent = min(range.upperBound, max(range.lowerBound, settings.speedPercent))
+        self.settings.signal = settings.signal
+        self.settings.gpsWobble = settings.gpsWobble
     }
 
     func stop() async {
@@ -245,29 +258,36 @@ actor MockRoutePlayer: RoutePlaying {
     }
 
     private func tick(path: MockRoutePath, route: PlannedRoute,
-                      settings: MovementSettings, target: PlaybackTarget) async -> Bool {
+                      target: PlaybackTarget) async -> Bool {
         if case .paused = state { return true }
         guard state == .playing(target) else { return false }
 
-        let elapsed = elapsed(for: target)
+        let delta = timeSinceResume(for: target)
+        let elapsed = elapsedBeforeResume + delta
+        let movingTime = movingTimeBeforeResume + delta * speedMultiplier
         let duration = route.expectedDuration
-        let finished = duration <= 0 || (settings.repeatMode == .once && elapsed >= duration)
+        let finished = duration <= 0 || (settings.repeatMode == .once && movingTime >= duration)
         let progress: Double
         let returning: Bool
         if finished {
             progress = 1
             returning = false
         } else if settings.repeatMode == .backAndForth {
-            let cycle = elapsed.truncatingRemainder(dividingBy: duration * 2)
+            let cycle = movingTime.truncatingRemainder(dividingBy: duration * 2)
             returning = cycle >= duration
             progress = (returning ? cycle - duration : cycle) / duration
         } else {
             returning = false
-            progress = elapsed.truncatingRemainder(dividingBy: duration) / duration
+            progress = movingTime.truncatingRemainder(dividingBy: duration) / duration
         }
 
         let position = path.position(at: returning ? 1 - progress : progress)
-        let sampleElapsed = finished ? duration : elapsed
+        let sampleElapsed = elapsed
+        let segment = route.segments.first { $0.startIndex <= position.edge && position.edge < $0.endIndex }
+        let signal: SignalLevel = switch settings.signal {
+        case .auto: segment?.signalEstimate ?? .three
+        case let .manual(level): level
+        }
         var reported = position.coordinate
         if settings.gpsWobble {
             reported.latitude = min(90, max(-90, reported.latitude + sin(sampleElapsed / 6) * 0.000027))
@@ -286,11 +306,12 @@ actor MockRoutePlayer: RoutePlaying {
         }
         guard !Task.isCancelled else { return false }
         sampleFeed.yield(MovementSample(onPath: position.coordinate, reported: reported,
-                                        speedMps: finished ? 0 : path.distance / duration,
+                                        speedMps: finished ? 0 : path.distance / duration * speedMultiplier,
                                         headingDegrees: (position.heading + (returning ? 180 : 0))
                                             .truncatingRemainder(dividingBy: 360),
                                         progress: progress, distanceCoveredMeters: progress * path.distance,
-                                        elapsed: sampleElapsed, finished: finished))
+                                        elapsed: sampleElapsed, finished: finished,
+                                        speedLimitMps: segment?.speedLimitMps, signalLevel: signal))
         if finished {
             publish(.finished(target))
             return false
@@ -298,10 +319,19 @@ actor MockRoutePlayer: RoutePlaying {
         return true
     }
 
-    private func elapsed(for target: PlaybackTarget) -> TimeInterval {
+    private var speedMultiplier: Double { Double(settings.speedPercent) / 100 }
+
+    private func accumulateTime(for target: PlaybackTarget) {
+        let delta = timeSinceResume(for: target)
+        elapsedBeforeResume += delta
+        movingTimeBeforeResume += delta * speedMultiplier
+        resumedAt = .now
+    }
+
+    private func timeSinceResume(for target: PlaybackTarget) -> TimeInterval {
         let time = resumedAt.duration(to: .now).components
         let seconds = Double(time.seconds) + Double(time.attoseconds) / 1e18
-        return elapsedBeforeResume + seconds * target.timeScale
+        return seconds * target.timeScale
     }
 
     private func publish(_ value: PlaybackState) {
@@ -334,8 +364,8 @@ private struct MockRoutePath {
 
     var distance: Double { cumulativeDistances.last ?? 0 }
 
-    func position(at fraction: Double) -> (coordinate: Coordinate, heading: Double) {
-        guard distance > 0 else { return (points[0], 0) }
+    func position(at fraction: Double) -> (coordinate: Coordinate, heading: Double, edge: Int) {
+        guard distance > 0 else { return (points[0], 0, 0) }
         let offset = distance * fraction
         let endIndex = cumulativeDistances.indices.dropFirst().first {
             cumulativeDistances[$0] >= offset && cumulativeDistances[$0] > cumulativeDistances[$0 - 1]
@@ -346,8 +376,8 @@ private struct MockRoutePath {
         let start = points[startIndex]
         let end = points[endIndex]
         let heading = start.heading(to: end)
-        if fraction == 1 { return (points[endIndex], heading) }
-        return (start.interpolated(to: end, fraction: legFraction), heading)
+        if fraction == 1 { return (points[endIndex], heading, startIndex) }
+        return (start.interpolated(to: end, fraction: legFraction), heading, startIndex)
     }
 }
 
@@ -381,4 +411,82 @@ private extension Coordinate {
 
 private func wrappedLongitude(_ longitude: Double) -> Double {
     (longitude + 540).truncatingRemainder(dividingBy: 360) - 180
+}
+
+struct MockSignalEstimator: SignalEstimator {
+    func annotate(_ route: PlannedRoute) async -> PlannedRoute {
+        var annotated = route
+        let pattern: [SignalLevel] = [.four, .three, .two, .three, .four, .three, .one, .two]
+        if route.segments.count == 1, let segment = route.segments.first,
+           segment.endIndex > segment.startIndex {
+            let edges = segment.endIndex - segment.startIndex
+            let parts = min(edges, pattern.count)
+            annotated.segments = (0..<parts).map { part in
+                var section = segment
+                section.startIndex = segment.startIndex + edges * part / parts
+                section.endIndex = segment.startIndex + edges * (part + 1) / parts
+                return section
+            }
+        }
+        for index in annotated.segments.indices {
+            let level: SignalLevel = switch annotated.segments[index].roadKind {
+            case .tunnel: .one
+            case .ferry, .track: .two
+            default: pattern[index % pattern.count]
+            }
+            annotated.segments[index].signalEstimate = level
+        }
+        return annotated
+    }
+}
+
+actor MockCellTowerData: CellTowerData {
+    nonisolated let availableCountries = [
+        CellTowerCountry(isoCode: "AU", name: "Australia", mobileCountryCodes: [505]),
+        CellTowerCountry(isoCode: "CA", name: "Canada", mobileCountryCodes: [302]),
+        CellTowerCountry(isoCode: "FR", name: "France", mobileCountryCodes: [208]),
+        CellTowerCountry(isoCode: "DE", name: "Germany", mobileCountryCodes: [262]),
+        CellTowerCountry(isoCode: "GB", name: "United Kingdom", mobileCountryCodes: [234, 235]),
+        CellTowerCountry(isoCode: "US", name: "United States", mobileCountryCodes: Array(310...316)),
+    ]
+
+    private var tokenSaved = false
+    private var installed: [String: CellTowerCountry] = [:]
+
+    func installedCountries() -> [CellTowerCountry] {
+        availableCountries.compactMap { installed[$0.id] }
+    }
+
+    func hasToken() -> Bool { tokenSaved }
+
+    func setToken(_ token: String?) {
+        tokenSaved = token?.isEmpty == false
+    }
+
+    func download(countryCode: String, progress: @escaping @Sendable (Double?) -> Void) async throws(ParrotError) {
+        guard tokenSaved else {
+            throw ParrotError(code: "missing_token", message: "Save your OpenCelliD token before downloading.")
+        }
+        guard var country = availableCountries.first(where: { $0.id == countryCode }) else {
+            throw ParrotError(code: "unknown_country", message: "Choose a country to download.")
+        }
+
+        progress(nil)
+        for step in 1...20 {
+            do {
+                try await Task.sleep(for: .milliseconds(120))
+                try Task.checkCancellation()
+            } catch {
+                throw ParrotError(code: "cancelled", message: "Download cancelled.")
+            }
+            progress(Double(step) / 20)
+        }
+        country.towerCount = country.mobileCountryCodes.count * 18_426
+        country.downloadedAt = .now
+        installed[countryCode] = country
+    }
+
+    func remove(countryCode: String) {
+        installed.removeValue(forKey: countryCode)
+    }
 }

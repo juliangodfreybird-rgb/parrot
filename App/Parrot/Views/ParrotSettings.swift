@@ -1,0 +1,187 @@
+import ParrotCore
+import SwiftUI
+
+struct ParrotSettings: View {
+    @Bindable var route: RouteModel
+    let cellTowers: any CellTowerData
+
+    @State private var token = ""
+    @State private var tokenSaved = false
+    @State private var countryCode = ""
+    @State private var installed: [CellTowerCountry] = []
+    @State private var progress: Double?
+    @State private var downloadTask: Task<Void, Never>?
+    @State private var downloadID: UUID?
+    @State private var isCancelling = false
+    @State private var changingTowers = false
+    @State private var error: ParrotError?
+
+    var body: some View {
+        Form {
+            Section("Route") {
+                Picker("Units", selection: $route.units) {
+                    ForEach(RouteUnits.allCases) { units in
+                        Text(units.speedLabel).tag(units)
+                    }
+                }
+                Toggle("Advanced controls", isOn: $route.advancedControls)
+            }
+
+            Section("Cell towers") {
+                Text("Parrot can use the free OpenCelliD cell-tower map to estimate signal more accurately. Your route is never sent to OpenCelliD — Parrot downloads the towers for a country once and looks everything up on this Mac.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Link(destination: URL(string: "https://opencellid.org")!) {
+                    Label("Sign up at OpenCelliD", systemImage: "arrow.up.right")
+                }
+                .buttonStyle(.bordered)
+
+                tokenControls
+                    .disabled(changingTowers || downloadTask != nil)
+                downloadControls
+                ForEach(installed) { country in
+                    installedRow(country)
+                }
+
+                if let error {
+                    Label(error.message, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.red)
+                }
+                Text("Cell data © OpenCelliD contributors, CC BY-SA 4.0")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 540, height: 510)
+        .task {
+            changingTowers = true
+            tokenSaved = await cellTowers.hasToken()
+            await refreshCountries()
+            changingTowers = false
+        }
+        .onDisappear { token = "" }
+    }
+
+    private var tokenControls: some View {
+        HStack {
+            if tokenSaved {
+                Label("Token saved", systemImage: "checkmark.circle")
+                Spacer()
+                Button("Remove", role: .destructive) { saveToken(nil) }
+                    .accessibilityLabel("Remove access token")
+            } else {
+                SecureField("Access token", text: $token)
+                Button("Save") { saveToken(token.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    private var downloadableCountries: [CellTowerCountry] {
+        cellTowers.availableCountries.filter { country in !installed.contains { $0.id == country.id } }
+    }
+
+    private var downloadControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Picker("Country", selection: $countryCode) {
+                    if downloadableCountries.isEmpty { Text("No countries available").tag("") }
+                    ForEach(downloadableCountries) { country in
+                        Text(country.name).tag(country.id)
+                    }
+                }
+                .disabled(changingTowers || downloadTask != nil || downloadableCountries.isEmpty)
+                Button("Download towers", action: startDownload)
+                    .disabled(!tokenSaved || countryCode.isEmpty || downloadTask != nil || changingTowers)
+            }
+            if downloadTask != nil {
+                HStack {
+                    if let progress {
+                        ProgressView(value: progress) { Text("Downloading towers…") }
+                    } else {
+                        ProgressView { Text("Preparing download…") }
+                    }
+                    Button(isCancelling ? "Cancelling…" : "Cancel") {
+                        isCancelling = true
+                        downloadTask?.cancel()
+                    }
+                    .disabled(isCancelling)
+                }
+            }
+        }
+    }
+
+    private func installedRow(_ country: CellTowerCountry) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(country.name)
+                HStack(spacing: 6) {
+                    if let count = country.towerCount { Text("\(count.formatted()) towers") }
+                    if let date = country.downloadedAt { Text(date, format: .dateTime.year().month().day()) }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Remove", role: .destructive) {
+                changingTowers = true
+                error = nil
+                Task {
+                    await cellTowers.remove(countryCode: country.id)
+                    await refreshCountries()
+                    changingTowers = false
+                }
+            }
+            .accessibilityLabel("Remove towers for \(country.name)")
+            .disabled(changingTowers || downloadTask != nil)
+        }
+    }
+
+    private func saveToken(_ value: String?) {
+        changingTowers = true
+        error = nil
+        token = ""
+        Task {
+            defer { changingTowers = false }
+            do throws(ParrotError) {
+                try await cellTowers.setToken(value)
+                tokenSaved = await cellTowers.hasToken()
+            } catch {
+                self.error = error
+            }
+        }
+    }
+
+    private func startDownload() {
+        let id = UUID()
+        let code = countryCode
+        downloadID = id
+        error = nil
+        progress = nil
+        downloadTask = Task {
+            defer {
+                downloadID = nil
+                downloadTask = nil
+                isCancelling = false
+            }
+            do throws(ParrotError) {
+                try await cellTowers.download(countryCode: code) { value in
+                    Task { @MainActor in
+                        guard downloadID == id, !isCancelling else { return }
+                        progress = value
+                    }
+                }
+            } catch {
+                if !Task.isCancelled { self.error = error }
+            }
+            await refreshCountries()
+        }
+    }
+
+    private func refreshCountries() async {
+        installed = await cellTowers.installedCountries()
+        if !downloadableCountries.contains(where: { $0.id == countryCode }) {
+            countryCode = downloadableCountries.first?.id ?? ""
+        }
+    }
+}

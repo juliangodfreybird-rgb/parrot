@@ -6,6 +6,33 @@ struct RouteWaypoint: Identifiable {
     let pin: MapPin
 }
 
+enum RouteUnits: String, CaseIterable, Identifiable {
+    case kilometers, miles
+
+    var id: Self { self }
+    var speedLabel: String { self == .kilometers ? "km/h" : "mph" }
+
+    static func forLocale(_ locale: Locale) -> Self {
+        locale.measurementSystem == .metric ? .kilometers : .miles
+    }
+
+    func speed(_ metersPerSecond: Double) -> Double {
+        metersPerSecond * (self == .kilometers ? 3.6 : 3600 / 1609.344)
+    }
+}
+
+// INTEGRATION: When the real estimator can report tower use, forward that
+// result here so the map attributes only estimates based on OpenCelliD data.
+protocol AttributedSignalEstimator: SignalEstimator {
+    func annotateWithAttribution(_ route: PlannedRoute) async -> (route: PlannedRoute, usedTowerData: Bool)
+}
+
+extension AttributedSignalEstimator {
+    func annotate(_ route: PlannedRoute) async -> PlannedRoute {
+        await annotateWithAttribution(route).route
+    }
+}
+
 enum PreviewSpeed: Int, CaseIterable {
     case normal = 1
     case fast = 5
@@ -18,6 +45,7 @@ final class RouteModel {
     private let defaults: UserDefaults
     private let roadPlanner: (any RoutePlanner)?
     private(set) var followRealRoads: Bool?
+    private let signalEstimator: (any SignalEstimator)?
     private let player: (any RoutePlaying)?
     private var planTask: Task<Void, Never>?
     private var stateTask: Task<Void, Never>?
@@ -27,6 +55,30 @@ final class RouteModel {
     private var forwardedFix: LocationSessionID?
     private var commandTask: Task<Void, Never>?
     private var commandID = UUID()
+    private var settingsTask: Task<Void, Never>?
+    private var pendingSettings: MovementSettings?
+
+    private enum PreferenceKey {
+        static let units = "routeUnits"
+        static let advanced = "advancedRouteControls"
+        static let speedPercent = "routeSpeedPercent"
+        static let signal = "routeManualSignal"
+    }
+
+    var units: RouteUnits {
+        didSet { defaults.set(units.rawValue, forKey: PreferenceKey.units) }
+    }
+    var advancedControls: Bool {
+        didSet {
+            defaults.set(advancedControls, forKey: PreferenceKey.advanced)
+            if advancedControls != oldValue { updatePlaybackSettings() }
+        }
+    }
+    private(set) var speedPercent: Int
+    private(set) var signalSetting: SignalSetting
+    private var plannedRouteUsesTowers = false
+    private var playingRouteUsesTowers = false
+    var usesCellTowerData: Bool { playingRoute == nil ? plannedRouteUsesTowers : playingRouteUsesTowers }
 
     var mode: TravelMode = .walk {
         didSet { if mode != oldValue { replan() } }
@@ -49,11 +101,63 @@ final class RouteModel {
     private(set) var sample: MovementSample?
     private(set) var commandInProgress = false
 
-    init(planner: (any RoutePlanner)?, player: (any RoutePlaying)?, defaults: UserDefaults = .standard) {
+    init(planner: (any RoutePlanner)?, player: (any RoutePlaying)?,
+         signalEstimator: (any SignalEstimator)? = nil, defaults: UserDefaults = .standard) {
         self.defaults = defaults
         roadPlanner = planner
         self.player = player
+        self.signalEstimator = signalEstimator
+        units = (defaults.object(forKey: PreferenceKey.units) as? String)
+            .flatMap(RouteUnits.init(rawValue:)) ?? .forLocale(.current)
+        advancedControls = defaults.object(forKey: PreferenceKey.advanced) as? Bool ?? false
+        speedPercent = Self.clampedPercent(defaults.object(forKey: PreferenceKey.speedPercent) as? Int ?? 100)
+        let manualLevel = (defaults.object(forKey: PreferenceKey.signal) as? Int).flatMap(SignalLevel.init(rawValue:))
+        signalSetting = manualLevel.map(SignalSetting.manual) ?? .auto
         followRealRoads = defaults.object(forKey: Self.routePrivacyKey) as? Bool
+    }
+
+    var effectiveSettings: MovementSettings {
+        var result = settings
+        result.speedPercent = advancedControls ? speedPercent : 100
+        result.signal = advancedControls ? signalSetting : .auto
+        return result
+    }
+
+    func setSpeedPercent(_ percent: Int) {
+        let percent = Self.clampedPercent(percent)
+        guard speedPercent != percent else { return }
+        speedPercent = percent
+        defaults.set(percent, forKey: PreferenceKey.speedPercent)
+        updatePlaybackSettings()
+    }
+
+    func setSignal(_ signal: SignalSetting) {
+        guard signalSetting != signal else { return }
+        signalSetting = signal
+        let value = if case let .manual(level) = signal { level.rawValue } else { 0 }
+        defaults.set(value, forKey: PreferenceKey.signal)
+        updatePlaybackSettings()
+    }
+
+    private static func clampedPercent(_ value: Int) -> Int {
+        let range = MovementSettings.speedPercentRange
+        return min(range.upperBound, max(range.lowerBound, value))
+    }
+
+    private func updatePlaybackSettings() {
+        guard let player, playingRoute != nil else { return }
+        pendingSettings = effectiveSettings
+        guard settingsTask == nil else { return }
+        settingsTask = Task { [weak self] in
+            guard let self else { return }
+            defer { settingsTask = nil }
+            while pendingSettings != nil {
+                await commandTask?.value
+                guard let latest = pendingSettings, playingRoute != nil else { return }
+                pendingSettings = nil
+                await player.update(settings: latest)
+            }
+        }
     }
 
     func chooseRealRoads(_ enabled: Bool) {
@@ -109,20 +213,29 @@ final class RouteModel {
         planTask?.cancel()
         plannedRoute = nil
         planningError = nil
+        plannedRouteUsesTowers = false
         let points = waypoints.map(\.pin.coordinate)
         isPlanning = false
         guard points.count >= 2, let followRealRoads else { return }
         let planner: (any RoutePlanner)? = followRealRoads ? roadPlanner : StraightLineRoutePlanner()
         guard let planner else { return }
         isPlanning = true
-        planTask = Task { [weak self, mode] in
+        planTask = Task { [weak self, mode, signalEstimator] in
             do {
                 try await Task.sleep(for: .milliseconds(500))
             } catch { return }
             do throws(ParrotError) {
                 let result = try await planner.plan(mode: mode, waypoints: points)
                 guard !Task.isCancelled else { return }
-                self?.plannedRoute = result
+                let annotation: (route: PlannedRoute, usedTowerData: Bool)
+                if let estimator = signalEstimator as? any AttributedSignalEstimator {
+                    annotation = await estimator.annotateWithAttribution(result)
+                } else {
+                    annotation = (await signalEstimator?.annotate(result) ?? result, false)
+                }
+                guard !Task.isCancelled else { return }
+                self?.plannedRouteUsesTowers = annotation.usedTowerData
+                self?.plannedRoute = annotation.route
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.planningError = error
@@ -164,10 +277,11 @@ final class RouteModel {
 
     func start(target: PlaybackTarget) async {
         guard canStart, let plannedRoute else { return }
+        playingRouteUsesTowers = plannedRouteUsesTowers
         playingRoute = plannedRoute
         self.target = target
         sample = nil
-        await perform { [settings] player in
+        await perform { [settings = effectiveSettings] player in
             await player.start(route: plannedRoute, settings: settings, target: target)
         }
     }
@@ -187,6 +301,7 @@ final class RouteModel {
 
     func stop() async {
         await commandTask?.value
+        pendingSettings = nil
         await perform { await $0.stop() }
     }
 
@@ -226,6 +341,7 @@ final class RouteModel {
         if writeFenceIsUncertain { phoneFixIsUncertain = true }
         switch state {
         case .idle, .failed:
+            pendingSettings = nil
             playingRoute = nil
             target = nil
             sample = nil

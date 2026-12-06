@@ -1,15 +1,19 @@
 import AppKit
+import ParrotCore
 import SwiftUI
 
 @main
 struct ParrotApp: App {
     @NSApplicationDelegateAdaptor(ParrotAppDelegate.self) private var delegate
     private let model: AppModel
+    private let cellTowers: any CellTowerData
 
     init() {
         let services = ServiceFactory.make()
+        cellTowers = services.cellTowers
         model = AppModel(locationService: services.location, tunnel: services.tunnel,
-                         routePlanner: services.routePlanner, routePlayer: services.routePlayer)
+                         routePlanner: services.routePlanner, routePlayer: services.routePlayer,
+                         signalEstimator: services.signalEstimator)
     }
 
     var body: some Scene {
@@ -20,6 +24,10 @@ struct ParrotApp: App {
         .defaultSize(width: 1050, height: 690)
         .windowResizability(.contentMinSize)
         .commands { ParrotCommands(model: model) }
+
+        Settings {
+            ParrotSettings(route: model.route, cellTowers: cellTowers)
+        }
 
         MenuBarExtra("Parrot", systemImage: "location.circle") {
             ParrotMenu(model: model)

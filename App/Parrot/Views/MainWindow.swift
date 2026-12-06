@@ -72,9 +72,19 @@ struct MainWindow: View {
                                 phoneLocation: model.phoneLocationMarker,
                                 waypoints: mode == .route ? model.route.waypoints : [],
                                 route: model.route.playingRoute ?? (mode == .route ? model.route.plannedRoute : nil),
+                                usesCellTowerData: model.route.usesCellTowerData,
                                 travelMode: model.route.mode,
                                 previewPosition: model.route.previewPosition,
                                 destination: mapDestination, onDropPin: dropPin)
+                    .overlay(alignment: .bottomLeading) {
+                        if let activeRoute = model.route.playingRoute {
+                            RouteHUD(route: model.route, mode: activeRoute.mode, compact: true)
+                                .fixedSize()
+                                .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
+                                .padding(.leading, 12)
+                                .padding(.bottom, 28)
+                        }
+                    }
                 } else {
                     ContentUnavailableView {
                         Label(mode.rawValue, systemImage: mode.symbol)

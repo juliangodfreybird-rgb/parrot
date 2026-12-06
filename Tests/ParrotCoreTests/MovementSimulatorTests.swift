@@ -29,6 +29,56 @@ struct MovementSimulatorTests {
         #expect(abs(sample.headingDegrees - 90) < 0.001)
     }
 
+    @Test func decodesSettingsAndRouteSegmentsCreatedBeforeSpeedAndSignal() throws {
+        let decoder = JSONDecoder()
+        let settings = try decoder.decode(MovementSettings.self, from: Data(#"{"repeatMode":"loop","gpsWobble":false}"#.utf8))
+        #expect(settings == MovementSettings(repeatMode: .loop, gpsWobble: false))
+        let segment = try decoder.decode(RouteSegment.self, from: Data(#"{"startIndex":0,"endIndex":8,"typicalSpeedMps":11}"#.utf8))
+        #expect(segment == RouteSegment(startIndex: 0, endIndex: 8, typicalSpeedMps: 11))
+        let updated = MovementSettings(speedPercent: 225, signal: .manual(.two))
+        #expect(try decoder.decode(MovementSettings.self, from: JSONEncoder().encode(updated)) == updated)
+    }
+
+    @Test func liveSpeedChangesAreEasedAndClampedWithoutMovingTheTraveller() {
+        let route = movementTestRoute(mode: .drive, meters: 5_000)
+        var simulator = MovementSimulator(route: route, settings: .init(), seed: 21)
+        let before = simulator.advance(by: 30.023)
+        simulator.update(settings: .init(speedPercent: 900))
+        #expect(simulator.advance(by: 0) == before)
+        let accelerating = simulator.advance(by: 0.2)
+        #expect(accelerating.speedMps > before.speedMps)
+        #expect(accelerating.speedMps - before.speedMps <= 0.400_001)
+        let fast = simulator.advance(by: 30)
+        #expect((2.7...3.001).contains(fast.speedMps / TravelMode.drive.defaultSpeedMps))
+
+        simulator.update(settings: .init(repeatMode: .loop, speedPercent: -20))
+        let braking = simulator.advance(by: 0.2)
+        #expect(braking.speedMps < fast.speedMps)
+        #expect(fast.speedMps - braking.speedMps <= 0.600_001)
+        let slow = simulator.advance(by: 30)
+        #expect((0.09...0.101).contains(slow.speedMps / TravelMode.drive.defaultSpeedMps))
+        #expect(simulator.advance(by: 5_000).finished)
+    }
+
+    @Test func boostedDrivingStillBrakesForTurnsAndReportsSegmentLimits() throws {
+        let start = Coordinate(latitude: 0, longitude: 0)
+        let corner = MovementGeodesy.offset(from: start, east: 400, north: 0)
+        let end = MovementGeodesy.offset(from: corner, east: 0, north: 400)
+        let route = movementTestRoute(mode: .drive, path: [start, corner, end], segments: [
+            RouteSegment(startIndex: 0, endIndex: 1, typicalSpeedMps: 15, speedLimitMps: 17.2),
+            RouteSegment(startIndex: 1, endIndex: 2, typicalSpeedMps: 10, speedLimitMps: 12.7)
+        ])
+        var simulator = MovementSimulator(route: route, settings: .init(), seed: 9)
+        #expect(simulator.advance(by: 0).speedLimitMps == 17.2)
+        simulator.update(settings: .init(speedPercent: 300))
+        let samples = (0..<1_600).map { _ in simulator.advance(by: 0.05) }
+        let turning = try #require(samples.last { $0.distanceCoveredMeters < 400 })
+        #expect(turning.speedMps < 4.4)
+        #expect(turning.speedLimitMps == 17.2)
+        #expect(samples.contains { $0.distanceCoveredMeters > 410 && $0.speedLimitMps == 12.7 })
+        #expect(samples.last?.speedLimitMps == 12.7)
+    }
+
     @Test func drivingBrakesBeforeSlowerSegmentsAndSharpTurns() throws {
         let start = Coordinate(latitude: 0, longitude: 0)
         let turn = MovementGeodesy.offset(from: start, east: 200, north: 0)
@@ -136,6 +186,75 @@ struct MovementSimulatorTests {
         #expect(zip(samples, samples.dropFirst()).allSatisfy {
             MovementGeodesy.distance(from: $0.onPath, to: $1.onPath) <= 0.55
         })
+    }
+
+    @Test func weakSignalHoldsFixesWithoutChangingMotion() {
+        let route = movementTestRoute(mode: .walk, meters: 5_000)
+        var weak = MovementSimulator(route: route, settings: .init(gpsWobble: false, signal: .manual(.one)), seed: 5)
+        var replay = weak
+        var strong = MovementSimulator(route: route, settings: .init(gpsWobble: false, signal: .manual(.four)), seed: 5)
+        var weakFix = weak.advance(by: 0).reported
+        var lastWeakFix = 0
+        var longestGap = 0
+        var strongReports = 0
+        for tick in 1...250 {
+            let sample = weak.advance(by: 1)
+            let strongSample = strong.advance(by: 1)
+            #expect(sample == replay.advance(by: 1))
+            #expect(sample.onPath == strongSample.onPath)
+            #expect(sample.speedMps == strongSample.speedMps)
+            #expect(sample.signalLevel == .one)
+            if sample.lagging {
+                #expect(sample.reported == weakFix)
+            } else {
+                #expect(sample.reported == sample.onPath)
+                if lastWeakFix > 0 {
+                    #expect((5...30).contains(tick - lastWeakFix))
+                    longestGap = max(longestGap, tick - lastWeakFix)
+                }
+                weakFix = sample.reported
+                lastWeakFix = tick
+            }
+            if !strongSample.lagging { strongReports += 1 }
+        }
+        #expect(longestGap >= 10)
+        #expect(strongReports >= 230)
+    }
+
+    @Test func autoSignalKeepsItsLevelDuringHoldsAndChangesByOneBar() {
+        let start = Coordinate(latitude: 0, longitude: 0)
+        let boundary = MovementGeodesy.offset(from: start, east: 10, north: 0)
+        let end = MovementGeodesy.offset(from: start, east: 5_000, north: 0)
+        let route = movementTestRoute(mode: .drive, path: [start, boundary, end], segments: [
+            RouteSegment(startIndex: 0, endIndex: 1, typicalSpeedMps: 10, signalEstimate: .one),
+            RouteSegment(startIndex: 1, endIndex: 2, typicalSpeedMps: 10, signalEstimate: .four)
+        ])
+        var simulator = MovementSimulator(route: route, settings: .init(), seed: 5)
+        var previous = simulator.advance(by: 0)
+        #expect(previous.signalLevel == .one)
+        var heldPastBoundary = false
+        for _ in 1...60 {
+            let current = simulator.advance(by: 1)
+            if current.lagging {
+                #expect(current.signalLevel == previous.signalLevel)
+                if current.distanceCoveredMeters > 10 && current.signalLevel == .one { heldPastBoundary = true }
+            }
+            #expect(abs(current.signalLevel.rawValue - previous.signalLevel.rawValue) <= 1)
+            previous = current
+        }
+        #expect(heldPastBoundary)
+        #expect(previous.signalLevel == .four)
+    }
+
+    @Test func weakSignalKeepsReleasingFixesAtTheEndWithinTheWobbleBounds() {
+        let route = movementTestRoute(mode: .drive, meters: 2)
+        var simulator = MovementSimulator(route: route, settings: .init(signal: .manual(.one)), seed: 12)
+        let samples = (0..<100).map { _ in simulator.advance(by: 1) }.dropFirst(5)
+        #expect(samples.allSatisfy { $0.finished && $0.onPath == route.path.last })
+        #expect(samples.contains { $0.lagging })
+        let reports = samples.filter { !$0.lagging }
+        #expect(reports.count > 3)
+        #expect(reports.allSatisfy { MovementGeodesy.distance(from: $0.onPath, to: $0.reported) <= 30.000_001 })
     }
 
     @Test func tickSizeDoesNotChangeTheSimulation() {

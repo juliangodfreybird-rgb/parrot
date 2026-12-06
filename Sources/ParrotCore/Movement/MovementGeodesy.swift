@@ -1,7 +1,7 @@
 import Foundation
 
 enum MovementGeodesy {
-    private static let earthRadius = 6_371_008.8
+    static let earthRadius = 6_371_008.8
     private static let radians = Double.pi / 180
 
     static func distance(from start: Coordinate, to end: Coordinate) -> Double {

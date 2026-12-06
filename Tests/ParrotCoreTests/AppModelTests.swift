@@ -17,6 +17,57 @@ import Testing
 
     deinit { try? FileManager.default.removeItem(at: placesFile) }
 
+    @Test func routePreferencesPersistAndAdvancedOffForcesAutomaticSettings() {
+        let suite = "ParrotRoutePreferences-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let route = RouteModel(planner: nil, player: nil, defaults: defaults)
+        #expect(route.units == .forLocale(.current))
+        #expect(!route.advancedControls)
+        route.units = .miles
+        route.advancedControls = true
+        route.setSpeedPercent(Int.max)
+        route.setSignal(.manual(.one))
+
+        let reloaded = RouteModel(planner: nil, player: nil, defaults: defaults)
+        #expect(reloaded.units == .miles)
+        #expect(reloaded.advancedControls)
+        #expect(reloaded.effectiveSettings.speedPercent == MovementSettings.speedPercentRange.upperBound)
+        #expect(reloaded.effectiveSettings.signal == .manual(.one))
+
+        reloaded.advancedControls = false
+        reloaded.setSpeedPercent(Int.min)
+        #expect(reloaded.effectiveSettings.speedPercent == 100)
+        #expect(reloaded.effectiveSettings.signal == .auto)
+        reloaded.advancedControls = true
+        #expect(reloaded.effectiveSettings.speedPercent == MovementSettings.speedPercentRange.lowerBound)
+        #expect(reloaded.effectiveSettings.signal == .manual(.one))
+    }
+
+    @Test func routeUsesAnnotationsAndAppliesAdvancedChangesDuringPreview() async throws {
+        let service = TestLocationService(phones: [])
+        let player = RoutePlayer(locationService: service, seed: 1)
+        let route = RouteModel(planner: nil, player: player,
+                               signalEstimator: TestSignalEstimator(), defaults: MemoryDefaults())
+        route.startListening { _ in }
+        route.chooseRealRoads(false)
+        route.add(pin)
+        route.add(MapPin(coordinate: Coordinate(latitude: 1.02, longitude: 2), name: "Destination"))
+        try await waitUntil { route.canStart }
+        let planned = try #require(route.plannedRoute)
+        #expect(planned.segments.allSatisfy { $0.signalEstimate == .two })
+
+        await route.start(target: .preview(timeScale: 20))
+        try await waitUntil { route.sample?.signalLevel == .two }
+        route.advancedControls = true
+        route.setSignal(.manual(.four))
+        try await waitUntil { route.sample?.signalLevel == .four }
+        route.advancedControls = false
+        try await waitUntil { route.sample?.signalLevel == .two }
+        await route.shutdown()
+    }
+
     @Test func timedOutFirstSetRetainsTheCleanupPhoneAfterDisconnectAndSelectionChange() async throws {
         let (model, service, _) = try await makeModel()
         await service.queueSet(.failure(ParrotError(code: "timed_out", message: "Timed out.")))
@@ -296,6 +347,14 @@ import Testing
             try await Task.sleep(for: .milliseconds(5))
         }
         try #require(condition())
+    }
+}
+
+private struct TestSignalEstimator: SignalEstimator {
+    func annotate(_ route: PlannedRoute) async -> PlannedRoute {
+        var result = route
+        for index in result.segments.indices { result.segments[index].signalEstimate = .two }
+        return result
     }
 }
 

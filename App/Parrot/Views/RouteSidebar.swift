@@ -132,7 +132,7 @@ struct RouteSidebar: View {
         if let planned = route.plannedRoute {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
-                    Label(RouteDisplay.distance(planned.distanceMeters), systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                    Label(RouteDisplay.distance(planned.distanceMeters, units: route.units), systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                     Spacer(minLength: 4)
                     Label(RouteDisplay.estimate(planned.expectedDuration), systemImage: "clock")
                         .accessibilityLabel("Estimated time \(RouteDisplay.estimate(planned.expectedDuration))")
@@ -176,7 +176,8 @@ struct RouteSidebar: View {
 
     private var playbackControls: some View {
         VStack(alignment: .leading, spacing: 9) {
-            if route.playingRoute != nil {
+            if let activeRoute = route.playingRoute {
+                RouteHUD(route: route, mode: activeRoute.mode)
                 playbackProgress
                 HStack {
                     Button {
@@ -331,20 +332,15 @@ extension TravelMode {
 }
 
 private enum RouteDisplay {
-    private static var usesMetric: Bool { Locale.current.measurementSystem == .metric }
-
-    static func distance(_ meters: Double) -> String {
+    static func distance(_ meters: Double, units: RouteUnits) -> String {
         Measurement(value: meters, unit: UnitLength.meters)
-            .converted(to: usesMetric ? .kilometers : .miles)
+            .converted(to: units == .kilometers ? .kilometers : .miles)
             .formatted(.measurement(width: .abbreviated, usage: .asProvided,
                                     numberFormatStyle: .number.precision(.fractionLength(0...2))))
     }
 
-    static func speed(_ metersPerSecond: Double) -> String {
-        Measurement(value: metersPerSecond, unit: UnitSpeed.metersPerSecond)
-            .converted(to: usesMetric ? .kilometersPerHour : .milesPerHour)
-            .formatted(.measurement(width: .abbreviated, usage: .asProvided,
-                                    numberFormatStyle: .number.precision(.fractionLength(0...1))))
+    static func speed(_ metersPerSecond: Double, units: RouteUnits) -> String {
+        "\(units.speed(metersPerSecond).formatted(.number.precision(.fractionLength(0...1)))) \(units.speedLabel)"
     }
 
     static func estimate(_ seconds: TimeInterval) -> String {
@@ -364,7 +360,7 @@ extension AppModel {
         let name = planned.mode.routeName
         let title = if case .preview = target { "\(name) preview" } else { name }
         return switch route.playbackState {
-        case .playing: "\(title) — \(RouteDisplay.speed(route.sample?.speedMps ?? 0))"
+        case .playing: "\(title) — \(RouteDisplay.speed(route.sample?.speedMps ?? 0, units: route.units))"
         case .paused: "\(title) paused"
         case .finished: "\(title) finished"
         case .idle: "Starting route…"

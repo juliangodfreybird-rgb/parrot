@@ -98,11 +98,12 @@ final class AppModel {
 
     init(locationService: LocationService, tunnel: TunnelProvider, places: PlacesStore = PlacesStore(),
          routePlanner: (any RoutePlanner)? = nil, routePlayer: (any RoutePlaying)? = nil,
-         routeDefaults: UserDefaults = .standard) {
+         signalEstimator: (any SignalEstimator)? = nil, routeDefaults: UserDefaults = .standard) {
         self.locationService = locationService
         self.tunnel = tunnel
         self.places = places
-        route = RouteModel(planner: routePlanner, player: routePlayer, defaults: routeDefaults)
+        route = RouteModel(planner: routePlanner, player: routePlayer,
+                           signalEstimator: signalEstimator, defaults: routeDefaults)
         lastError = places.loadError
     }
 

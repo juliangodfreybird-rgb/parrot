@@ -40,6 +40,25 @@ struct MovementPlayerTests {
         #expect(await states.next() == .idle)
     }
 
+    @Test func updatesWhilePausedApplyAfterResumeWithoutRestarting() async throws {
+        let player = RoutePlayer(locationService: MovementLocationFake(), seed: 25)
+        let target = PlaybackTarget.preview(timeScale: 100)
+        let route = movementTestRoute(mode: .walk, meters: 500)
+        var samples = player.samples.makeAsyncIterator()
+        await player.start(route: route, settings: .init(gpsWobble: false), target: target)
+        _ = await samples.next()
+        let before = try #require(await samples.next())
+        await player.pause()
+        await player.update(settings: .init(repeatMode: .loop, gpsWobble: false, speedPercent: 200))
+        #expect(await player.state == .paused(target))
+        await player.resume()
+        let after = try #require(await samples.next())
+        #expect(after.elapsed == before.elapsed + 10)
+        #expect(after.distanceCoveredMeters > before.distanceCoveredMeters)
+        #expect(after.speedMps > before.speedMps * 1.5)
+        await player.stop()
+    }
+
     @Test func detachingBeforeTheFirstTickFailsEvenWhilePaused() async throws {
         let service = MovementLocationFake()
         let player = RoutePlayer(locationService: service, seed: 12)
@@ -107,6 +126,37 @@ struct MovementPlayerTests {
         #expect(calls.prefix(2).map(\.udid) == ["old", "new"])
         #expect(await service.maxInFlight == 1)
         #expect(await player.state == .playing(replacement))
+        await player.stop()
+    }
+
+    @Test(arguments: [SignalLevel.one, .four])
+    func phoneSkipsLaggingTicksAndSendsTheRecoveredFix(_ level: SignalLevel) async throws {
+        let service = MovementLocationFake()
+        let player = RoutePlayer(locationService: service, seed: 5)
+        let route = movementTestRoute(mode: .walk, meters: 500)
+        var samples = player.samples.makeAsyncIterator()
+        await player.start(route: route, settings: .init(gpsWobble: false, signal: .manual(level)),
+                           target: .phone(udid: "test"))
+        _ = await samples.next()
+        let first = try #require(await samples.next())
+        #expect(!first.lagging)
+        #expect(try await eventually { await service.completed == 1 })
+        let second = try #require(await samples.next())
+        let third = try #require(await samples.next())
+        if level == .one {
+            #expect(second.lagging && third.lagging)
+            #expect(third.reported == first.reported)
+            #expect(await service.calls.count == 1)
+            await player.update(settings: .init(gpsWobble: false, signal: .manual(.four)))
+            let recovered = try #require(await samples.next())
+            #expect(!recovered.lagging)
+            #expect(recovered.reported == recovered.onPath)
+            #expect(try await eventually { await service.completed == 2 })
+            #expect(await service.calls.map(\.coordinate) == [first.reported, recovered.reported])
+        } else {
+            #expect(!second.lagging && !third.lagging)
+            #expect(try await eventually { await service.completed >= 3 })
+        }
         await player.stop()
     }
 

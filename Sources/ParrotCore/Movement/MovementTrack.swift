@@ -6,21 +6,24 @@ struct MovementTrack: Sendable {
         let end: Coordinate
         let length: Double
         let cruiseSpeed: Double
+        let segment: RouteSegment?
         let departureHeading: Double
         let arrivalHeading: Double
 
-        init(start: Coordinate, end: Coordinate, length: Double, cruiseSpeed: Double) {
+        init(start: Coordinate, end: Coordinate, length: Double, cruiseSpeed: Double,
+             segment: RouteSegment? = nil) {
             self.start = start
             self.end = end
             self.length = length
             self.cruiseSpeed = cruiseSpeed
+            self.segment = segment
             departureHeading = MovementGeodesy.bearing(from: start, to: end)
             arrivalHeading = (MovementGeodesy.bearing(from: end, to: start) + 180)
                 .truncatingRemainder(dividingBy: 360)
         }
 
         var reversed: Leg {
-            Leg(start: end, end: start, length: length, cruiseSpeed: cruiseSpeed)
+            Leg(start: end, end: start, length: length, cruiseSpeed: cruiseSpeed, segment: segment)
         }
     }
 
@@ -28,43 +31,53 @@ struct MovementTrack: Sendable {
         let leg: Leg
         let startDistance: Double
         let endDistance: Double
-        let endSpeed: Double
+        let turnLimit: Double
+        var endSpeed: Double
     }
 
-    let edges: [Edge]
+    private(set) var edges: [Edge]
     let length: Double
     let passLength: Double
+    private let closed: Bool
 
-    init(legs: [Leg], mode: TravelMode, deceleration: Double, closed: Bool, passLength: Double) {
+    init(legs: [Leg], mode: TravelMode, deceleration: Double, closed: Bool,
+         passLength: Double, speedMultiplier: Double) {
         self.passLength = passLength
-        guard let first = legs.first, let last = legs.last else {
-            edges = []
-            length = 0
-            return
+        self.closed = closed
+        var distance = 0.0
+        edges = legs.indices.map { index in
+            let leg = legs[index]
+            let next = index + 1
+            let turnLimit = next < legs.count || closed
+                ? Self.turnLimit(from: leg, to: legs[next % legs.count], mode: mode) : 0
+            let startDistance = distance
+            distance += leg.length
+            return Edge(leg: leg, startDistance: startDistance, endDistance: distance,
+                        turnLimit: turnLimit, endSpeed: 0)
         }
+        length = distance
+        updateBrakingSpeeds(multiplier: speedMultiplier, deceleration: deceleration)
+    }
 
-        var endSpeeds = zip(legs, legs.dropFirst()).map { Self.turnSpeed(from: $0, to: $1, mode: mode) }
-        endSpeeds.append(closed ? Self.turnSpeed(from: last, to: first, mode: mode) : 0)
+    mutating func updateBrakingSpeeds(multiplier: Double, deceleration: Double) {
+        for index in edges.indices {
+            let successor = (index + 1) % edges.count
+            let cruiseLimit = min(edges[index].leg.cruiseSpeed, edges[successor].leg.cruiseSpeed) * multiplier
+            edges[index].endSpeed = min(edges[index].turnLimit, cruiseLimit)
+        }
 
         // Work backward from each turn, slower stretch and stop to find where braking must start.
         // A second pass on a closed track accounts for constraints just after the seam.
         for _ in 0..<(closed ? 2 : 1) {
-            for index in legs.indices.reversed() {
+            for index in edges.indices.reversed() {
                 let next = index + 1
-                if next == legs.count && !closed { continue }
-                let successor = next % legs.count
-                let brakingSpeed = sqrt(pow(endSpeeds[successor], 2) + 2 * deceleration * legs[successor].length)
-                endSpeeds[index] = min(endSpeeds[index], brakingSpeed)
+                if next == edges.count && !closed { continue }
+                let successor = next % edges.count
+                let edge = edges[successor]
+                let brakingSpeed = sqrt(edge.endSpeed * edge.endSpeed + 2 * deceleration * edge.leg.length)
+                edges[index].endSpeed = min(edges[index].endSpeed, brakingSpeed)
             }
         }
-
-        var distance = 0.0
-        edges = zip(legs, endSpeeds).map { leg, endSpeed in
-            let startDistance = distance
-            distance += leg.length
-            return Edge(leg: leg, startDistance: startDistance, endDistance: distance, endSpeed: endSpeed)
-        }
-        length = distance
     }
 
     func edge(at position: Double) -> Edge {
@@ -81,15 +94,14 @@ struct MovementTrack: Sendable {
         return edges[lower]
     }
 
-    private static func turnSpeed(from incoming: Leg, to outgoing: Leg, mode: TravelMode) -> Double {
-        let cruiseLimit = min(incoming.cruiseSpeed, outgoing.cruiseSpeed)
+    private static func turnLimit(from incoming: Leg, to outgoing: Leg, mode: TravelMode) -> Double {
         let turn = abs(incoming.arrivalHeading - outgoing.departureHeading)
         let angle = min(turn, 360 - turn)
-        guard mode != .walk, angle > 12 else { return cruiseLimit }
+        guard mode != .walk, angle > 12 else { return .infinity }
 
         let lateralAcceleration = mode == .bike ? 1.5 : 2.2
         let turnLength = min(incoming.length, outgoing.length, mode == .bike ? 5 : 12)
         let radius = turnLength / (angle * .pi / 180)
-        return min(cruiseLimit, sqrt(lateralAcceleration * radius))
+        return sqrt(lateralAcceleration * radius)
     }
 }

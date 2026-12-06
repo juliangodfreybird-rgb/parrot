@@ -1,0 +1,340 @@
+import AppKit
+import ParrotCore
+import SwiftUI
+
+struct RouteHUD: View {
+    let route: RouteModel
+    let mode: TravelMode
+    var compact = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 8 : 12) {
+            HStack(spacing: 12) {
+                speedReadout
+                Divider().frame(height: 28)
+                signalReadout
+            }
+            if route.advancedControls {
+                Divider()
+                HStack(alignment: .top, spacing: 14) {
+                    percentControl
+                    Spacer(minLength: 0)
+                    signalControl
+                }
+            }
+        }
+        .controlSize(.small)
+        .padding(compact ? 9 : 11)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.2))
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var speedReadout: some View {
+        HStack(spacing: 8) {
+            if mode == .drive {
+                if let limit = route.sample?.speedLimitMps {
+                    SpeedLimitSign(metersPerSecond: limit, units: route.units)
+                }
+            } else {
+                Image(systemName: mode.symbol)
+                    .font(.title3)
+                    .foregroundStyle(mode.color)
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                if let speed = route.sample?.speedMps {
+                    Text(route.units.speed(speed), format: .number.precision(.fractionLength(0...1)))
+                        .contentTransition(.numericText())
+                } else {
+                    Text("—")
+                }
+                Text(route.units.speedLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .font((compact ? Font.title2 : .title).weight(.semibold).monospacedDigit())
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Live speed")
+            .accessibilityValue(route.sample.map {
+                "\(route.units.speed($0.speedMps).formatted(.number.precision(.fractionLength(0...1)))) \(route.units.speedLabel)"
+            } ?? "Waiting")
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var signalReadout: some View {
+        let level = route.sample?.signalLevel
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .bottom, spacing: 3) {
+                ForEach(SignalLevel.allCases) { bar in
+                    barShape(bar, filled: level.map { bar <= $0 } ?? false)
+                }
+            }
+            Text(level?.label ?? "Signal")
+                .font(.caption.weight(.medium))
+            if route.sample?.lagging == true {
+                LagIndicator()
+            }
+        }
+        .foregroundStyle(level?.indicatorColor ?? .secondary)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(level?.label ?? "Waiting for signal")\(route.sample?.lagging == true ? ", lagging" : "")")
+    }
+
+    private var percentControl: some View {
+        VStack(spacing: 4) {
+            let range = MovementSettings.speedPercentRange
+            HStack(spacing: 4) {
+                PercentButton(symbol: "minus", label: "Lower speed", enabled: route.speedPercent > range.lowerBound) {
+                    route.setSpeedPercent(route.speedPercent - $0)
+                }
+                .frame(width: 26, height: 22)
+                Text(route.speedPercent.formatted(.number) + "%")
+                    .font(.callout.weight(.semibold).monospacedDigit())
+                    .frame(minWidth: 42)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { route.setSpeedPercent(100) }
+                    .help("Double-click to reset to 100%")
+                    .accessibilityAction(named: "Reset to 100%") { route.setSpeedPercent(100) }
+                PercentButton(symbol: "plus", label: "Raise speed", enabled: route.speedPercent < range.upperBound) {
+                    route.setSpeedPercent(route.speedPercent + $0)
+                }
+                .frame(width: 26, height: 22)
+            }
+            Text("% of automatic speed")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .fixedSize()
+    }
+
+    private var signalControl: some View {
+        let manualLevel = if case let .manual(level) = route.signalSetting { level } else { nil as SignalLevel? }
+        return HStack(spacing: 1) {
+            Button {
+                route.setSignal(.auto)
+            } label: {
+                Text("Auto")
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 6)
+                    .frame(height: 23)
+                    .background(manualLevel == nil ? Color.accentColor.opacity(0.19) : .clear,
+                                in: RoundedRectangle(cornerRadius: 4))
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Automatic signal")
+            .accessibilityAddTraits(manualLevel == nil ? .isSelected : [])
+
+            Divider().frame(height: 13).padding(.horizontal, 2)
+
+            HStack(alignment: .bottom, spacing: 0) {
+                ForEach(SignalLevel.allCases) { bar in
+                    Button {
+                        route.setSignal(.manual(bar))
+                    } label: {
+                        barShape(bar, filled: manualLevel.map { bar <= $0 } ?? false)
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 13, height: 23, alignment: .bottom)
+                            .padding(.bottom, 4)
+                            .contentShape(Rectangle())
+                    }
+                    .help(bar.label)
+                    .accessibilityLabel(bar.label)
+                    .accessibilityAddTraits(manualLevel == bar ? .isSelected : [])
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(2)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+        .fixedSize()
+    }
+
+    private func barShape(_ bar: SignalLevel, filled: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 1.25)
+            .opacity(filled ? 1 : 0.23)
+            .frame(width: 5, height: CGFloat(3 + bar.rawValue * 3))
+    }
+}
+
+private struct PercentButton: NSViewRepresentable {
+    let symbol: String
+    let label: String
+    let enabled: Bool
+    let step: (Int) -> Void
+
+    func makeNSView(context: Context) -> RepeatButton {
+        let button = RepeatButton()
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        button.setAccessibilityLabel(label)
+        button.toolTip = label
+        button.controlSize = .small
+        button.bezelStyle = .rounded
+        button.target = button
+        button.action = #selector(RepeatButton.click)
+        return button
+    }
+
+    func updateNSView(_ button: RepeatButton, context: Context) {
+        button.isEnabled = enabled
+        if !enabled { button.endPress() }
+        button.step = step
+    }
+
+    final class RepeatButton: NSButton {
+        var step: ((Int) -> Void)?
+        private var repeatTask: Task<Void, Never>?
+        private var repeated = false
+
+        override func mouseDown(with event: NSEvent) {
+            guard isEnabled else { return }
+            highlight(true)
+            repeated = false
+            let start = ContinuousClock.now
+            repeatTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                while let self, !Task.isCancelled {
+                    repeated = true
+                    let held = start.duration(to: .now)
+                    step?(held >= .seconds(2) ? 3 : 1)
+                    let delay = if held >= .seconds(2) {
+                        25
+                    } else if held >= .seconds(1) {
+                        70
+                    } else {
+                        160
+                    }
+                    try? await Task.sleep(for: .milliseconds(delay))
+                }
+            }
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            if !contains(event) { endPress() }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            let singleClick = repeatTask != nil && !repeated && contains(event)
+            endPress()
+            if singleClick { click() }
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { endPress() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        @objc func click() {
+            if isEnabled { step?(1) }
+        }
+
+        func endPress() {
+            repeatTask?.cancel()
+            repeatTask = nil
+            highlight(false)
+        }
+
+        private func contains(_ event: NSEvent) -> Bool {
+            bounds.contains(convert(event.locationInWindow, from: nil))
+        }
+    }
+}
+
+private struct SpeedLimitSign: View {
+    let metersPerSecond: Double
+    let units: RouteUnits
+
+    var body: some View {
+        let increment = units == .miles ? 5.0 : 10.0
+        let limit = (units.speed(metersPerSecond) / increment).rounded() * increment
+        Group {
+            if units == .miles {
+                VStack(spacing: 1) {
+                    Text("SPEED LIMIT")
+                        .font(.system(size: 6, weight: .black))
+                    Text(limit, format: .number.precision(.fractionLength(0)))
+                        .font(.system(size: 17, weight: .black, design: .monospaced))
+                }
+                .frame(width: 45, height: 34)
+                .background(.white, in: RoundedRectangle(cornerRadius: 3))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 3).inset(by: 2).strokeBorder(.black, lineWidth: 1)
+                }
+            } else {
+                Text(limit, format: .number.precision(.fractionLength(0)))
+                    .font(.system(size: 15, weight: .black, design: .monospaced))
+                    .frame(width: 35, height: 35)
+                    .background(.white, in: Circle())
+                    .overlay { Circle().strokeBorder(.red, lineWidth: 3) }
+            }
+        }
+        .foregroundStyle(.black)
+        .help("Estimated from typical road speed")
+        .accessibilityLabel("Estimated speed limit \(limit.formatted(.number)) \(units.speedLabel)")
+    }
+}
+
+private struct LagIndicator: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulsing = false
+
+    var body: some View {
+        Label {
+            Text("Lagging")
+        } icon: {
+            Circle()
+                .fill(.orange)
+                .frame(width: 5, height: 5)
+                .opacity(pulsing ? 0.35 : 1)
+        }
+        .font(.caption2.weight(.medium))
+        .foregroundStyle(.secondary)
+        .onChange(of: reduceMotion, initial: true) { _, reduced in
+            withAnimation(reduced ? nil : .easeInOut(duration: 0.65).repeatForever()) {
+                pulsing = !reduced
+            }
+        }
+    }
+}
+
+extension SignalLevel {
+    var label: String {
+        switch self {
+        case .four: "Strong signal"
+        case .three: "Good signal"
+        case .two: "Weak signal"
+        case .one: "Very weak signal"
+        }
+    }
+
+    var indicatorColor: Color {
+        switch self {
+        case .four, .three: .primary
+        case .two: .orange
+        case .one: .red
+        }
+    }
+
+    func mapColor(for mode: TravelMode) -> Color {
+        switch self {
+        case .four: mode.color
+        case .three: mode.color.mixWithWhite
+        case .two: Color(red: 0.92, green: 0.62, blue: 0.16)
+        case .one: Color(red: 0.81, green: 0.25, blue: 0.30)
+        }
+    }
+}
+
+private extension Color {
+    var mixWithWhite: Color {
+        let rgb = NSColor(self).usingColorSpace(.deviceRGB)
+        guard let rgb else { return opacity(0.65) }
+        let white = 0.4
+        return Color(red: rgb.redComponent * (1 - white) + white,
+                     green: rgb.greenComponent * (1 - white) + white,
+                     blue: rgb.blueComponent * (1 - white) + white)
+    }
+}

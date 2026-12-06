@@ -71,6 +71,37 @@ struct MovementPlannerTests {
         checkSpacing(route.path)
     }
 
+    @Test(arguments: [
+        (TravelMode.drive, #", "highway":true"#, 10.0, RoadKind.highway, 10.0 / 0.85),
+        (.drive, "", 32.0, .highway, 36.0),
+        (.drive, "", 16.0, .ruralRoad, 16.0 / 0.85),
+        (.drive, "", 12.1, .urbanStreet, 12.1 / 0.85),
+        (.drive, #", "rough":true"#, 6.0, .track, 8.0),
+        (.drive, #", "tunnel":true,"highway":true"#, 20.0, .tunnel, 20.0 / 0.85),
+        (.walk, #", "travel_type":"footway""#, 1.5, .footpath, nil),
+        (.bike, #", "ferry":true"#, 8.0, .ferry, nil)
+    ] as [(TravelMode, String, Double, RoadKind, Double?)])
+    func readsRoadKindAndEstimatesDriveLimits(
+        mode: TravelMode, attributes: String, speed: Double, kind: RoadKind, limit: Double?
+    ) async throws {
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"???wQ","maneuvers":[
+              {"begin_shape_index":0,"end_shape_index":1,"length":\(speed / 1000),"time":1\(attributes)}
+            ]}]}}
+            """))
+        let route = try await stub.planner.plan(mode: mode, waypoints: [start, through])
+        let segment = try #require(route.segments.first)
+        #expect(stub.requests.count == 1)
+        #expect(route.source == .roads)
+        #expect(segment.roadKind == kind)
+        #expect(segment.endIndex == route.path.count - 1)
+        if let limit {
+            #expect(abs((segment.speedLimitMps ?? 0) - limit) < 1e-9)
+        } else {
+            #expect(segment.speedLimitMps == nil)
+        }
+    }
+
     @Test(arguments: [TravelMode.walk, .drive])
     func fallsBackWithoutRetryingOnNetworkAndRoutingFailures(_ mode: TravelMode) async throws {
         for response in [PlannerStub.Response.networkError, .http(503, ""), .http(200, #"{"trip":{"legs":[]}}"#),

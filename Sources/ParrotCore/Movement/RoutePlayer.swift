@@ -22,6 +22,7 @@ public actor RoutePlayer: RoutePlaying {
     private var driver: Task<Void, Never>?
     private var delivery: Delivery?
     private var holdTicks = 0
+    private var heldLastTick = false
     private var bindingPhone: String?
     private var phoneToFence: (udid: String, binding: RouteLocationBinding)?
     private var acknowledgedSession: LocationSessionID?
@@ -78,6 +79,7 @@ public actor RoutePlayer: RoutePlaying {
         lastAcknowledgedFix = nil
         simulator = MovementSimulator(route: route, settings: settings, seed: seed)
         holdTicks = 0
+        heldLastTick = false
         updateState(.playing(target))
         if let sample = simulator?.advance(by: 0) {
             sampleContinuation.yield(sample)
@@ -165,6 +167,10 @@ public actor RoutePlayer: RoutePlaying {
         updateState(.playing(target))
     }
 
+    public func update(settings: MovementSettings) {
+        simulator?.update(settings: settings)
+    }
+
     public func stop() async {
         let operation = UUID()
         transition = operation
@@ -229,10 +235,13 @@ public actor RoutePlayer: RoutePlaying {
         if sample.finished && !holding {
             updateState(.finished(target))
         }
-        guard let phoneFixes else { return !sample.finished }
+        guard let phoneFixes else { return true }
 
+        let recovered = heldLastTick && !sample.lagging
+        heldLastTick = sample.lagging
+        if sample.lagging { return true }
         if holding { holdTicks += 1 }
-        if (!holding || holdTicks.isMultiple(of: 2)) && delivery == nil {
+        if (!holding || recovered || holdTicks.isMultiple(of: 2)) && delivery == nil {
             delivery = .queued
             phoneFixes.yield(sample.reported)
         }

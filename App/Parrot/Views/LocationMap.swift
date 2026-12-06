@@ -7,6 +7,7 @@ struct LocationMap: View {
     let phoneLocation: PhoneLocationMarker?
     let waypoints: [RouteWaypoint]
     let route: PlannedRoute?
+    let usesCellTowerData: Bool
     let travelMode: TravelMode
     let previewPosition: Coordinate?
     let destination: MapDestination?
@@ -19,8 +20,20 @@ struct LocationMap: View {
         MapReader { proxy in
             Map(position: $camera) {
                 if let route, route.path.count >= 2 {
-                    MapPolyline(coordinates: route.path.map(\.mapCoordinate))
-                        .stroke(route.mode.color, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+                    if route.segments.isEmpty {
+                        MapPolyline(coordinates: route.path.map(\.mapCoordinate))
+                            .stroke(route.mode.color, style: routeStroke)
+                    } else {
+                        ForEach(route.segments.indices, id: \.self) { index in
+                            let segment = route.segments[index]
+                            if route.path.indices.contains(segment.startIndex),
+                               route.path.indices.contains(segment.endIndex),
+                               segment.startIndex < segment.endIndex {
+                                MapPolyline(coordinates: route.path[segment.startIndex...segment.endIndex].map(\.mapCoordinate))
+                                    .stroke((segment.signalEstimate ?? .three).mapColor(for: route.mode), style: routeStroke)
+                            }
+                        }
+                    }
                 }
                 ForEach(Array(waypoints.enumerated()), id: \.element.id) { index, waypoint in
                     Annotation("Point \(index + 1), \(waypoint.pin.name)",
@@ -96,10 +109,40 @@ struct LocationMap: View {
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
                 .padding(12)
             }
+            .overlay(alignment: .topLeading) {
+                if let route, route.segments.contains(where: { $0.signalEstimate != nil }) {
+                    signalLegend(mode: route.mode)
+                        .padding(.leading, 12)
+                        .padding(.top, 55)
+                        .allowsHitTesting(false)
+                }
+            }
         }
         .onChange(of: destination, initial: true) { _, target in
             if let target { center(on: target.pin) }
         }
+    }
+
+    private var routeStroke: StrokeStyle {
+        StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round)
+    }
+
+    private func signalLegend(mode: TravelMode) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 9) {
+                ForEach(SignalLevel.allCases.reversed()) { level in
+                    Label {
+                        Text(level.label)
+                    } icon: {
+                        Capsule().fill(level.mapColor(for: mode)).frame(width: 11, height: 4)
+                    }
+                }
+            }
+            if usesCellTowerData { Text("Cell data © OpenCelliD").foregroundStyle(.secondary) }
+        }
+        .font(.caption2)
+        .padding(7)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
     }
 
     private func center(on pin: MapPin) {
