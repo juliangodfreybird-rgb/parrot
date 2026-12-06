@@ -42,16 +42,30 @@ public final class EngineLocationService: LocationService {
         try await sendLocation(.setLocation, coordinate, udid: udid)
     }
 
+    public func bindRouteLocation(udid: String) async throws(ParrotError) -> RouteLocationBinding {
+        do {
+            let (result, session): (RouteBindingResult, LocationSessionID) = try await client.requestWithSession(
+                .bindRouteLocation, udid: udid, deadline: .now + .seconds(3)
+            )
+            return RouteLocationBinding(session: session, usbDeviceID: result.usbDeviceID)
+        } catch {
+            throw Self.parrotError(error)
+        }
+    }
+
     public func setRouteLocation(
-        _ coordinate: Coordinate, udid: String, continuing previousSession: LocationSessionID?,
+        _ coordinate: Coordinate, udid: String, binding: RouteLocationBinding,
+        continuing previousSession: LocationSessionID?,
         onSubmit: @escaping @Sendable (LocationSessionID) -> Void
     ) async throws(ParrotError) -> LocationSessionID {
-        try await sendLocation(.setRouteLocation, coordinate, udid: udid, continuing: previousSession, onSubmit: onSubmit)
+        try await sendLocation(.setRouteLocation, coordinate, udid: udid, continuing: previousSession,
+                               binding: binding, onSubmit: onSubmit)
     }
 
     private func sendLocation(
         _ command: EngineCommand, _ coordinate: Coordinate, udid: String,
         continuing previousSession: LocationSessionID? = nil,
+        binding: RouteLocationBinding? = nil,
         onSubmit: (@Sendable (LocationSessionID) -> Void)? = nil
     ) async throws(ParrotError) -> LocationSessionID {
         guard coordinate.isValid else {
@@ -63,7 +77,7 @@ public final class EngineLocationService: LocationService {
         do {
             let (_, session): (EmptyResult, LocationSessionID) = try await client.requestWithSession(
                 command, udid: udid, lat: coordinate.latitude, lon: coordinate.longitude,
-                deadline: .now + .seconds(30), continuing: previousSession, onSubmit: onSubmit
+                deadline: .now + .seconds(30), continuing: previousSession, binding: binding, onSubmit: onSubmit
             )
             return session
         } catch {
@@ -71,12 +85,8 @@ public final class EngineLocationService: LocationService {
         }
     }
 
-    public func fenceLocationWrites(udid: String) async throws(ParrotError) {
-        do {
-            try await client.fenceLocationWrites(udid: udid)
-        } catch {
-            throw Self.parrotError(error)
-        }
+    public func fenceLocationWrites(udid: String, binding: RouteLocationBinding) async -> LocationWriteFence {
+        await client.fenceLocationWrites(udid: udid, binding: binding)
     }
 
     public func clearLocation(udid: String) async throws(ParrotError) {

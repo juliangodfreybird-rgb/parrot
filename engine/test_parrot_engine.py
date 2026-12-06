@@ -2,8 +2,13 @@ import asyncio
 import time
 import unittest
 from contextlib import AsyncExitStack, asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
-from parrot_engine import Engine, EngineError, LocationSession, exc
+from pymobiledevice3.dtx import DTXConnection
+from pymobiledevice3.dtx.channel import DTXChannel
+
+from parrot_engine import DeviceClass, Engine, EngineError, LocationChannel, LocationSession, exc
 
 
 class RecordingEngine(Engine):
@@ -14,7 +19,7 @@ class RecordingEngine(Engine):
         self.set_release = asyncio.Event()
         self.set_release.set()
 
-    async def set_location(self, udid, lat, lon, request_id, deadline_ms, **options):
+    async def set_location(self, udid, lat, lon, request_id, deadline_ms, check_current, **options):
         self.set_started.set()
         await self.set_release.wait()
         self.writes.append(("set", lat, lon))
@@ -73,19 +78,122 @@ class WriteFenceTests(unittest.IsolatedAsyncioTestCase):
             await stale
 
 
+class DispatchFenceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.engine = Engine(lambda event: None)
+        self.writer = Mock(drain=AsyncMock())
+        self.connection = DTXConnection(asyncio.StreamReader(), self.writer)
+        channel = DTXChannel(1, LocationChannel.IDENTIFIER, self.connection)
+        self.engine.session = LocationSession("phone", AsyncExitStack(), LocationChannel({"channel": channel}), 1, 7)
+        self.checked_usb = asyncio.Event()
+
+        async def session_has_usb(session):
+            self.checked_usb.set()
+            return True
+
+        self.engine.session_has_usb = session_has_usb
+        self.deadline = time.time_ns() // 1_000_000 + 3_000
+
+    def command(self, cmd, **fields):
+        return self.engine.dispatch({"id": 2, "cmd": cmd, "udid": "phone", **fields}, self.deadline)
+
+    async def test_timed_out_fence_still_invalidates_set_waiting_for_dtx_send(self):
+        async with self.connection._send_lock:
+            pending = asyncio.create_task(self.command("set_location", lat=1, lon=2))
+            await self.checked_usb.wait()
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(self.command("fence_location_writes"), 0.01)
+
+        with self.assertRaisesRegex(EngineError, "cancelled this write"):
+            await pending
+        self.writer.write.assert_not_called()
+        self.assertFalse(self.engine.uncertain_locations)
+
+    async def test_fence_is_uncertain_after_a_sent_write_times_out(self):
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(self.command("set_location", lat=1, lon=2), 0.01)
+        self.writer.write.assert_called()
+        self.assertEqual(await self.command("fence_location_writes"), {"location_uncertain": True})
+
+        self.engine.clear_location = AsyncMock()
+        await self.command("clear_location")
+        self.engine.clear_location.assert_awaited_once()
+        self.assertEqual(await self.command("fence_location_writes"), {"location_uncertain": False})
+
+
+    async def test_a_new_acknowledged_set_clears_write_uncertainty(self):
+        self.engine.uncertain_locations.add("phone")
+
+        async def acknowledge(lat, lon, before_send):
+            before_send()
+
+        self.engine.session.channel.send_location = AsyncMock(side_effect=acknowledge)
+        await self.command("set_route_location", lat=1, lon=2, usb_device_id=7)
+        self.assertEqual(await self.command("fence_location_writes"), {"location_uncertain": False})
+
+
 class RouteSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_route_write_rejects_detach_or_reattach_during_usb_open(self):
+        for replacement_during_open in (False, True):
+            with self.subTest(replacement_during_open=replacement_during_open):
+                engine = Engine(lambda event: None)
+                deadline = time.time_ns() // 1_000_000 + 3_000
+                original = SimpleNamespace(serial="phone", devid=7)
+                replacement = SimpleNamespace(serial="phone", devid=8)
+                client = AsyncMock()
+                client.__aenter__.return_value = client
+                client.device_class = DeviceClass.IPHONE
+                client.identifier = "phone"
+                client.service.mux_device = replacement
+                with patch("parrot_engine.usb_devices", AsyncMock(return_value=[original])) as usb, \
+                     patch("parrot_engine.create_using_usbmux", AsyncMock(return_value=client)) as open_usb, \
+                     patch("parrot_engine.require_developer_access", AsyncMock()) as require_access:
+                    binding = await engine.dispatch({"id": 1, "cmd": "bind_route_location", "udid": "phone"}, deadline)
+                    try:
+                        self.assertEqual(binding, {"usb_device_id": 7})
+                        if not replacement_during_open:
+                            usb.return_value = [replacement]
+                        with self.assertRaises(EngineError) as failure:
+                            await engine.dispatch({"id": 2, "cmd": "set_route_location", "udid": "phone",
+                                                   "lat": 1, "lon": 2, **binding}, deadline)
+                        self.assertEqual(failure.exception.code, "device_disconnected")
+                        self.assertEqual(open_usb.await_count, int(replacement_during_open))
+                        require_access.assert_not_awaited()
+                        self.assertIsNone(engine.session)
+                    finally:
+                        await engine.shutdown(None, deadline)
+
+    async def test_route_binding_reports_usb_loss_before_opening_a_location_channel(self):
+        events = []
+        lost = asyncio.Event()
+
+        def record(event):
+            events.append(event)
+            lost.set()
+
+        engine = Engine(record)
+        deadline = time.time_ns() // 1_000_000 + 3_000
+        with patch("parrot_engine.usb_devices", AsyncMock(side_effect=[
+            [SimpleNamespace(serial="phone", devid=7)], [SimpleNamespace(serial="phone", devid=8)],
+        ])):
+            await engine.dispatch({"id": 1, "cmd": "bind_route_location", "udid": "phone"}, deadline)
+            await asyncio.wait_for(lost.wait(), 0.5)
+        self.assertEqual([(event["event"], event["id"]) for event in events], [("session_lost", 1)])
+        self.assertIsNone(engine.session)
+
     async def test_lost_channel_during_route_set_is_reported_without_reopening(self):
         events = []
 
         class DroppedChannel:
             closed = False
 
-            async def simulate_location_with_latitude_longitude_(self, lat, lon):
+            async def send_location(self, lat, lon, before_send):
+                before_send()
                 raise exc.ChannelClosedError()
 
         class TestEngine(Engine):
             @asynccontextmanager
-            async def open_location(self, udid):
+            async def open_location(self, udid, usb_device_id=None):
                 raise AssertionError("A route write tried to reopen the channel")
                 yield
 
@@ -96,7 +204,7 @@ class RouteSessionTests(unittest.IsolatedAsyncioTestCase):
         engine.session = LocationSession("phone", AsyncExitStack(), DroppedChannel(), 1, 7)
         deadline = time.time_ns() // 1_000_000 + 3_000
         request = {"id": 2, "cmd": "set_route_location", "udid": "phone", "lat": 1, "lon": 2,
-                   "previous_location_id": 1}
+                   "previous_location_id": 1, "usb_device_id": 7}
         with self.assertRaises(exc.ChannelClosedError):
             await engine.dispatch(request, deadline)
         self.assertEqual([(event["event"], event["id"]) for event in events], [("session_lost", 2)])

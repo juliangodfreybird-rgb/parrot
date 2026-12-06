@@ -61,12 +61,15 @@ struct MainWindow: View {
             .accessibilityIdentifier("Parrot sidebar")
         } detail: {
             VStack(spacing: 0) {
+                if !showingSetup, let uncertainty = model.locationUncertainty {
+                    ErrorBanner(message: uncertainty.message)
+                }
                 if !showingSetup, let error = model.lastError {
                     ErrorBanner(message: error.message) { model.lastError = nil }
                 }
                 if mode == .teleport || mode == .route {
                     LocationMap(pin: mode == .teleport ? model.selectedPin : nil,
-                                held: model.confirmedLocation?.pin,
+                                phoneLocation: model.phoneLocationMarker,
                                 waypoints: mode == .route ? model.route.waypoints : [],
                                 route: model.route.playingRoute ?? (mode == .route ? model.route.plannedRoute : nil),
                                 travelMode: model.route.mode,
@@ -252,7 +255,7 @@ struct PhonePicker: View {
 
 struct ErrorBanner: View {
     let message: String
-    let dismiss: () -> Void
+    var dismiss: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -262,12 +265,14 @@ struct ErrorBanner: View {
             Text(message)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Button(action: dismiss) {
-                Image(systemName: "xmark")
+            if let dismiss {
+                Button(action: dismiss) {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Dismiss message")
+                .help("Dismiss message")
             }
-            .buttonStyle(.borderless)
-            .accessibilityLabel("Dismiss message")
-            .help("Dismiss message")
         }
         .padding(12)
         .background(.orange.opacity(0.13))

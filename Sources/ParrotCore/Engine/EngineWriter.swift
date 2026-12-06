@@ -21,12 +21,14 @@ final class EngineWriter: Sendable {
 
     func enqueue(
         _ data: Data,
-        deadline: ContinuousClock.Instant,
+        deadline: ContinuousClock.Instant?,
         completion: @escaping @Sendable (WriteOutcome) -> Void
     ) -> Bool {
-        guard slots.wait(timeout: .now()) == .success else { return false }
+        // Fences have no writer deadline or slot limit. Keeping them in wire order
+        // ensures every earlier frame is covered by the helper's invalidation.
+        if deadline != nil, slots.wait(timeout: .now()) != .success { return false }
         queue.async {
-            defer { self.slots.signal() }
+            defer { if deadline != nil { self.slots.signal() } }
             let result = self.write(data, deadline: deadline)
             if case .failed = result { self.close() }
             completion(result)
@@ -49,14 +51,14 @@ final class EngineWriter: Sendable {
         case sent, expired, failed
     }
 
-    private func write(_ data: Data, deadline: ContinuousClock.Instant) -> WriteOutcome {
+    private func write(_ data: Data, deadline: ContinuousClock.Instant?) -> WriteOutcome {
         let descriptor = input.fileDescriptor
         return data.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return .failed }
             var offset = 0
             while offset < bytes.count {
                 if stopped.withLock({ $0 }) { return .failed }
-                if ContinuousClock.now >= deadline {
+                if let deadline, ContinuousClock.now >= deadline {
                     // A partial frame cannot be abandoned while keeping the stream in use.
                     return offset == 0 ? .expired : .failed
                 }

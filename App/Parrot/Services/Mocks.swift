@@ -115,8 +115,15 @@ actor MockLocationService: LocationService {
         return LocationSessionID(generation: generation, requestID: requestID)
     }
 
+    func bindRouteLocation(udid: String) async throws(ParrotError) -> RouteLocationBinding {
+        _ = try await readiness(udid: udid)
+        requestID += 1
+        return RouteLocationBinding(session: LocationSessionID(generation: generation, requestID: requestID), usbDeviceID: 1)
+    }
+
     func setRouteLocation(
-        _ coordinate: Coordinate, udid: String, continuing previousSession: LocationSessionID?,
+        _ coordinate: Coordinate, udid: String, binding: RouteLocationBinding,
+        continuing previousSession: LocationSessionID?,
         onSubmit: @escaping @Sendable (LocationSessionID) -> Void
     ) async throws(ParrotError) -> LocationSessionID {
         let session = try await setLocation(coordinate, udid: udid)
@@ -124,7 +131,7 @@ actor MockLocationService: LocationService {
         return session
     }
 
-    func fenceLocationWrites(udid: String) async throws(ParrotError) {}
+    func fenceLocationWrites(udid: String, binding: RouteLocationBinding) async -> LocationWriteFence { .settled }
 
     func clearLocation(udid: String) async throws(ParrotError) {
         _ = try await readiness(udid: udid)

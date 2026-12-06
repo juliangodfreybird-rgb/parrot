@@ -25,6 +25,9 @@ from urllib3.exceptions import ReadTimeoutError
 
 from pymobiledevice3 import exceptions as exc
 from pymobiledevice3.common import get_home_folder
+from pymobiledevice3.dtx.exceptions import DTXNsError, DTXProtocolError
+from pymobiledevice3.dtx.message import DTXMessage
+from pymobiledevice3.dtx.structs import DTXMessageType, DTXTransportFlags
 from pymobiledevice3.lockdown import DeviceClass, create_using_usbmux
 from pymobiledevice3.osu.os_utils import get_os_utils
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
@@ -104,13 +107,14 @@ def seconds_left(deadline_ms):
 
 
 @asynccontextmanager
-async def usb_iphone(udid):
+async def usb_iphone(udid, usb_device_id=None):
     for device in await usb_devices():
-        if device.serial.casefold() != udid.casefold():
+        if device.serial.casefold() != udid.casefold() or (usb_device_id is not None and device.devid != usb_device_id):
             continue
         client = await create_using_usbmux(serial=device.serial, connection_type="USB", autopair=False)
         async with client:
-            if client.device_class == DeviceClass.IPHONE and client.identifier.casefold() == udid.casefold():
+            if (client.device_class == DeviceClass.IPHONE and client.identifier.casefold() == udid.casefold()
+                    and (usb_device_id is None or client.service.mux_device.devid == usb_device_id)):
                 yield client
                 return
         break
@@ -508,9 +512,37 @@ def coordinate(request, key, limit):
     return float(value)
 
 
+class LocationWriteMessage(DTXMessage):
+    def __init__(self, channel_code, lat, lon, before_send):
+        super().__init__(type=DTXMessageType.DISPATCH, channel_code=channel_code,
+                         transport_flags=DTXTransportFlags.EXPECTS_REPLY)
+        self.payload = "simulateLocationWithLatitude:longitude:"
+        self.aux = (lat, lon)
+        self.before_send = before_send
+
+    def chunks(self):
+        chunks = super().chunks()
+        # pymobiledevice3 11.69.1 serializes here under its DTX send lock. This
+        # small, single-fragment message goes to writer.write without yielding.
+        self.before_send()
+        return chunks
+
+
 class LocationChannel(LocationSimulationService):
     closed = False
     report_loss = None
+
+    async def send_location(self, lat, lon, before_send):
+        channel = self._channel
+        channel._check_open()
+        message = LocationWriteMessage(channel.code, lat, lon, before_send)
+        try:
+            await channel._connection._send_message(message)
+        except DTXProtocolError as error:
+            if isinstance(error.__cause__, (EngineError, TimeoutError, *DROPPED_CHANNEL)):
+                raise error.__cause__ from None
+            raise
+        await channel._unwrap_reply(message.identifier, self.IDENTIFIER)
 
     def on_closed(self, reason=""):
         self.closed = True
@@ -535,6 +567,9 @@ class Engine:
         self.session = None
         self.held_udid = None
         self.setting_location = False
+        # A sent write may have taken effect even if its reply was lost.
+        self.uncertain_locations = set()
+        self.route_watchers = {}
         self.device_commands = WeakValueDictionary()
         self.location_commands = DeviceCommands()
         self.mounting = set()
@@ -555,9 +590,9 @@ class Engine:
             yield await developer_provider(stack, client)
 
     @asynccontextmanager
-    async def open_location(self, udid):
+    async def open_location(self, udid, usb_device_id=None):
         async with AsyncExitStack() as stack:
-            client = await stack.enter_async_context(usb_iphone(udid))
+            client = await stack.enter_async_context(usb_iphone(udid, usb_device_id))
             await require_developer_access(client)
             provider = await developer_provider(stack, client)
             dvt = await stack.enter_async_context(DvtProvider(provider))
@@ -579,14 +614,17 @@ class Engine:
         await connection.wait_disconnected()
         self.session_lost(session, "DTX transport disconnected")
 
-    async def session_has_usb(self, session):
+    async def attachment_connected(self, udid, usb_device_id):
         try:
             async with asyncio.timeout(2):
                 connected = await usb_devices()
         except (TimeoutError, OSError, EngineError, exc.MuxException):
             connected = []
-        if any(device.devid == session.usb_device_id and device.serial.casefold() == session.udid.casefold()
-               for device in connected):
+        return any(device.devid == usb_device_id and device.serial.casefold() == udid.casefold()
+                   for device in connected)
+
+    async def session_has_usb(self, session):
+        if await self.attachment_connected(session.udid, session.usb_device_id):
             return not session.lost
         self.session_lost(session, "USB detached")
         return False
@@ -594,6 +632,17 @@ class Engine:
     async def watch_usb(self, session):
         while await self.session_has_usb(session):
             await asyncio.sleep(0.5)
+
+    def stop_watching_route(self, udid):
+        watcher = self.route_watchers.pop(udid.casefold(), None)
+        if watcher is not None:
+            watcher.cancel()
+
+    async def watch_route_attachment(self, udid, device_id, request_id):
+        while await self.attachment_connected(udid, device_id):
+            await asyncio.sleep(0.5)
+        self.route_watchers.pop(udid.casefold(), None)
+        self.emit({"event": "session_lost", "id": request_id, "udid": udid, "reason": DISCONNECTED})
 
     async def close_session(self):
         session, self.session = self.session, None
@@ -604,26 +653,30 @@ class Engine:
             with suppress(*DROPPED_CHANNEL):
                 await session.stack.aclose()
 
-    async def set_location(self, udid, lat, lon, request_id, deadline_ms, *, route=False, previous_id=None):
+    async def set_location(self, udid, lat, lon, request_id, deadline_ms, check_current, *,
+                           route_device_id=None, previous_id=None):
         if self.held_udid is not None:
             if self.held_udid.casefold() != udid.casefold():
                 raise EngineError("device_error", "Clear the location on the iPhone already simulating before selecting another iPhone.")
             udid = self.held_udid
 
+        session = self.session
         if previous_id is not None:
-            session = self.session
             if (session is None or session.lost or session.channel.closed
                     or session.request_id != previous_id or session.udid.casefold() != udid.casefold()):
                 raise EngineError("device_disconnected", DISCONNECTED)
 
         # A standalone teleport can retry. An active route must fail on channel loss.
-        attempts = 1 if route else 2
+        attempts = 1 if route_device_id is not None else 2
         for attempt in range(attempts):
-            if self.session is not None and self.session.lost:
+            check_current()
+            if self.session is not None and (self.session.lost or self.session.udid.casefold() != udid.casefold()):
                 await self.close_session()
             if self.session is None:
                 async with AsyncExitStack() as stack:
-                    channel, connection, device_id = await stack.enter_async_context(self.open_location(udid))
+                    channel, connection, device_id = await stack.enter_async_context(
+                        self.open_location(udid, route_device_id),
+                    )
                     seconds_left(deadline_ms)
                     session = LocationSession(udid, stack.pop_all(), channel, request_id, device_id)
                     self.session = session
@@ -635,21 +688,42 @@ class Engine:
 
             seconds_left(deadline_ms)
             session = self.session
-            session.request_id = request_id
+            if route_device_id is not None and session.usb_device_id != route_device_id:
+                raise EngineError("device_disconnected", DISCONNECTED)
+            sent = False
+            acknowledged = False
+
+            def before_send():
+                nonlocal sent
+                check_current()
+                seconds_left(deadline_ms)
+                if session.lost or session.channel.closed:
+                    raise exc.ChannelClosedError()
+                session.request_id = request_id
+                self.held_udid = session.udid
+                sent = True
+
             try:
                 if session.channel.closed or not await self.session_has_usb(session):
                     raise exc.ChannelClosedError()
-                seconds_left(deadline_ms)
-                # iOS may apply the set before a reply arrives, or before stdout delivers it.
-                self.held_udid = session.udid
-                await session.channel.simulate_location_with_latitude_longitude_(lat, lon)
+                await session.channel.send_location(lat, lon, before_send)
+                acknowledged = True
+                if route_device_id is not None:
+                    self.stop_watching_route(udid)
                 if session.lost:
                     raise exc.ChannelClosedError()
+                self.uncertain_locations.discard(udid.casefold())
                 return
+            except (DTXNsError, exc.UnrecognizedSelectorError):
+                acknowledged = True
+                raise
             except DROPPED_CHANNEL:
                 self.session_lost(session, "Location command lost its channel")
                 if attempt == attempts - 1:
                     raise
+            finally:
+                if sent and not acknowledged:
+                    self.uncertain_locations.add(udid.casefold())
 
     async def clear_location(self, udid, deadline_ms):
         clearing_held = self.held_udid is not None and self.held_udid.casefold() == udid.casefold()
@@ -676,6 +750,9 @@ class Engine:
                 self.held_udid = None
 
     async def shutdown(self, udid, deadline_ms):
+        for watcher in self.route_watchers.values():
+            watcher.cancel()
+        self.route_watchers.clear()
         try:
             target = self.held_udid or udid
             if target is not None:
@@ -685,13 +762,23 @@ class Engine:
         finally:
             await self.close_session()
 
-    async def dispatch(self, request, deadline_ms):
+    def location_write_order(self, request):
+        command, udid = request.get("cmd"), request.get("udid")
+        if command not in (*LOCATION_SETS, *WRITE_BARRIERS) or not isinstance(udid, str) or not udid.strip():
+            return None
+        commands = self.commands_for(udid)
+        if command in WRITE_BARRIERS:
+            commands.write_epoch += 1
+            self.stop_watching_route(udid)
+        return commands, commands.write_epoch
+
+    async def dispatch(self, request, deadline_ms, write_order=None):
         command = request.get("cmd")
         if command == "ping":
             return {"pong": True}
         if command == "devices":
             return await list_iphones()
-        if command not in ("status", "mount", "reveal_developer_mode", *LOCATION_SETS, *WRITE_BARRIERS):
+        if command not in ("status", "mount", "reveal_developer_mode", "bind_route_location", *LOCATION_SETS, *WRITE_BARRIERS):
             raise EngineError("unknown_command", "This command is not supported.")
         udid = request.get("udid")
         if not isinstance(udid, str) or not udid.strip():
@@ -715,35 +802,49 @@ class Engine:
                 reporting = False
                 self.mounting.remove(key)
 
-        # Dispatch starts in wire order. Capture/invalidate the epoch before any
-        # lock wait, and recheck it after both locks before starting a set.
-        commands = self.commands_for(udid)
-        if command in WRITE_BARRIERS:
-            commands.write_epoch += 1
-        write_epoch = commands.write_epoch
+        # The reader captures the epoch in wire order before any command can wait.
+        commands, write_epoch = write_order or self.location_write_order(request) or (self.commands_for(udid), None)
+
+        def check_current():
+            if write_epoch != commands.write_epoch:
+                raise EngineError("cancelled", "A newer location command cancelled this write.")
+
         if command == "fence_location_writes":
             # A readiness check can hold the device lock with no set executing.
             async with self.location_commands.hold(clear=True):
-                return {}
+                return {"location_uncertain": udid.casefold() in self.uncertain_locations}
 
         clearing = command == "clear_location"
         async with commands.hold(clear=clearing):
+            if command == "bind_route_location":
+                for device in await usb_devices():
+                    if device.serial.casefold() == udid.casefold():
+                        self.stop_watching_route(udid)
+                        self.route_watchers[udid.casefold()] = asyncio.create_task(
+                            self.watch_route_attachment(udid, device.devid, request["id"]),
+                        )
+                        return {"usb_device_id": device.devid}
+                raise EngineError("device_disconnected", DISCONNECTED)
             if command in (*LOCATION_SETS, "clear_location"):
                 async with self.location_commands.hold(clear=clearing):
                     if clearing:
                         await self.clear_location(udid, deadline_ms)
+                        self.uncertain_locations.discard(udid.casefold())
                     else:
-                        if write_epoch != commands.write_epoch:
-                            raise EngineError("cancelled", "A newer location command cancelled this write.")
+                        check_current()
                         lat, lon = coordinate(request, "lat", 90), coordinate(request, "lon", 180)
                         route = command == "set_route_location"
+                        route_device_id = request.get("usb_device_id") if route else None
+                        if route and type(route_device_id) is not int:
+                            raise EngineError("invalid_request", "Provide a valid USB attachment identifier.")
                         previous_id = request.get("previous_location_id") if route else None
                         if previous_id is not None and type(previous_id) is not int:
                             raise EngineError("invalid_request", "Provide a valid location session identifier.")
                         self.setting_location = not route
                         try:
                             await self.set_location(
-                                udid, lat, lon, request["id"], deadline_ms, route=route, previous_id=previous_id,
+                                udid, lat, lon, request["id"], deadline_ms, check_current,
+                                route_device_id=route_device_id, previous_id=previous_id,
                             )
                         finally:
                             self.setting_location = False
@@ -836,11 +937,13 @@ async def serve(input_fd, output_fd):
                 loop.remove_reader(input_fd)
                 stopped.set()
                 break
-            limit = MAX_PENDING + (request.get("cmd") in WRITE_BARRIERS)
-            if len(active) >= limit:
+            write_order = engine.location_write_order(request)
+            command = request.get("cmd")
+            limit = MAX_PENDING + (command == "clear_location")
+            if command != "fence_location_writes" and len(active) >= limit:
                 emit(error_response(request["id"], EngineError("timed_out", "Parrot is busy. Try again in a moment.")))
                 continue
-            task = asyncio.create_task(process_request(request))
+            task = asyncio.create_task(process_request(request, write_order))
             active.add(task)
             task.add_done_callback(active.discard)
         if len(input_buffer) > MAX_REQUEST_BYTES:
@@ -848,7 +951,7 @@ async def serve(input_fd, output_fd):
 
     engine = Engine(emit)
 
-    async def process_request(request):
+    async def process_request(request, write_order):
         if stopped.is_set():
             return
         request_id = request["id"]
@@ -858,7 +961,7 @@ async def serve(input_fd, output_fd):
             if type(deadline_ms) is not int or not -(2**63) <= deadline_ms < 2**63:
                 raise EngineError("invalid_request", "Provide a valid request deadline.")
             async with asyncio.timeout(seconds_left(deadline_ms)):
-                data = await engine.dispatch(request, deadline_ms)
+                data = await engine.dispatch(request, deadline_ms, write_order)
             emit({"id": request_id, "ok": True, "data": data})
         except Exception as error:
             if not isinstance(error, (EngineError, TimeoutError)):

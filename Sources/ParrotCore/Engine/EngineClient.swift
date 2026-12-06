@@ -32,6 +32,12 @@ public actor EngineClient {
         let writer: EngineWriter
     }
 
+    private struct Retirement {
+        let helperID: UUID
+        let task: Task<Void, Never>
+        var deadline: ContinuousClock.Instant
+    }
+
     private struct Pending {
         let helperID: UUID
         let timer: Task<Void, Never>
@@ -46,7 +52,8 @@ public actor EngineClient {
     private let engineDirectory: URL
     private let log: @Sendable (String) -> Void
     private var helper: Helper?
-    private var retirement: Task<Void, Never>?
+    private var retirement: Retirement?
+    private var fencedBindings: [String: Int] = [:]
     private var closed = false
     private var shutdownTask: Task<Bool, Never>?
     private var shutdownDeadline: ContinuousClock.Instant?
@@ -99,6 +106,7 @@ public actor EngineClient {
         deadline: ContinuousClock.Instant,
         progress: (@Sendable (Double?) -> Void)? = nil,
         continuing previousSession: LocationSessionID? = nil,
+        binding: RouteLocationBinding? = nil,
         onSubmit: (@Sendable (LocationSessionID) -> Void)? = nil
     ) async throws -> (Payload, LocationSessionID) {
         let (seconds, attoseconds) = ContinuousClock.now.duration(to: deadline).components
@@ -106,24 +114,31 @@ public actor EngineClient {
         let timeoutMilliseconds = Double(seconds) * 1_000 + Double(attoseconds) / 1e15
         let deadlineMs = Int64(exactly: (epochMilliseconds + timeoutMilliseconds).rounded(.up)) ?? .max
         let helper: Helper
-        if let previousSession {
-            guard let current = self.helper, current.id == previousSession.generation, shutdownTask == nil else {
+        if let generation = binding?.session.generation ?? previousSession?.generation {
+            guard let current = self.helper, current.id == generation, shutdownTask == nil,
+                  previousSession == nil || previousSession?.generation == generation else {
                 throw EngineClientError.stopped
             }
             helper = current
         } else {
             helper = try await startIfNeeded(command: command, deadline: deadline)
         }
+        let isFence = command == .fenceLocationWrites
         // A cancelled set must either already be in the FIFO writer or never enter it.
-        try Task.checkCancellation()
+        if !isFence { try Task.checkCancellation() }
         guard self.helper?.id == helper.id else { throw EngineClientError.stopped }
-        guard pending.count < 32 else { throw EngineClientError.busy }
+        if command == .setRouteLocation, let udid, let binding,
+           let fenced = fencedBindings[udid.lowercased()], binding.session.requestID <= fenced {
+            throw CancellationError()
+        }
+        guard isFence || pending.count < 32 else { throw EngineClientError.busy }
 
         nextID += 1
         let id = nextID
         let request = EngineRequest(
             id: id, cmd: command, udid: udid, lat: lat, lon: lon, deadlineMs: deadlineMs,
-            previousLocationID: previousSession?.requestID
+            previousLocationID: previousSession?.requestID,
+            usbDeviceID: command == .setRouteLocation ? binding?.usbDeviceID : nil
         )
         var line = try JSONEncoder().encode(request)
         line.append(0x0A)
@@ -153,7 +168,7 @@ public actor EngineClient {
                     routeUDID: command == .setRouteLocation ? udid : nil
                 )
 
-                if !helper.writer.enqueue(frame, deadline: deadline, completion: { [weak self] outcome in
+                if !helper.writer.enqueue(frame, deadline: isFence ? nil : deadline, completion: { [weak self] outcome in
                     switch outcome {
                     case .sent:
                         break
@@ -170,16 +185,35 @@ public actor EngineClient {
             }
         } onCancel: {
             // A submitted route write can still be acknowledged before the fence.
-            if command != .setRouteLocation {
+            if command != .setRouteLocation && !isFence {
                 Task { await self.fail(id, helperID: helper.id, error: CancellationError()) }
             }
         }
     }
 
-    func fenceLocationWrites(udid: String) async throws {
-        let (_, fence): (EmptyResult, LocationSessionID) = try await requestWithSession(
-            .fenceLocationWrites, udid: udid, deadline: .now + .seconds(3)
-        )
+    func fenceLocationWrites(
+        udid: String, binding: RouteLocationBinding, deadline: ContinuousClock.Instant = .now + .seconds(3)
+    ) async -> LocationWriteFence {
+        let helperID = binding.session.generation
+        if helper?.id == helperID {
+            let key = udid.lowercased()
+            fencedBindings[key] = max(fencedBindings[key] ?? 0, binding.session.requestID)
+        }
+        let result: WriteFenceResult
+        let fence: LocationSessionID
+        do {
+            (result, fence) = try await requestWithSession(
+                .fenceLocationWrites, udid: udid, deadline: deadline, binding: binding
+            )
+            guard ContinuousClock.now < deadline else { throw EngineClientError.timeout(.fenceLocationWrites) }
+        } catch {
+            connectionFailed(helperID: helperID, error: .stopped)
+            if let retiring = retirement, retiring.helperID == helperID {
+                retirement?.deadline = min(retiring.deadline, .now + .milliseconds(500))
+                await retiring.task.value
+            }
+            return .locationUncertain
+        }
         let discarded = pending.keys.filter { id in
             guard id < fence.requestID, let request = pending[id], request.helperID == fence.generation else {
                 return false
@@ -191,6 +225,7 @@ public actor EngineClient {
         for id in discarded {
             fail(id, helperID: fence.generation, error: CancellationError())
         }
+        return result.locationUncertain ? .locationUncertain : .settled
     }
 
     /// Reserve the end of the quit deadline for the child to exit after its clear window.
@@ -289,6 +324,7 @@ public actor EngineClient {
 
         let helper = Helper(id: helperID, process: child, writer: writer)
         self.helper = helper
+        fencedBindings.removeAll()
         let responses = Self.lines(from: stdout.fileHandleForReading, requireNewline: true)
         Task { [weak self] in
             do {
@@ -364,40 +400,35 @@ public actor EngineClient {
     }
 
     private func retire(
-        _ helper: Helper, error: EngineClientError, deadline: ContinuousClock.Instant = .now + .seconds(8)
+        _ helper: Helper, error: EngineClientError, deadline: ContinuousClock.Instant
     ) {
         self.helper = nil
         helper.writer.close()
         for id in Array(pending.keys) {
             fail(id, helperID: helper.id, error: error)
         }
-        retirement = Task { [weak self] in
-            await Self.waitForExit(helper.process, deadline: deadline)
-            await self?.finishedRetiring()
+        let task = Task {
+            await waitForExit(helper.process)
+            retirement = nil
         }
+        retirement = Retirement(helperID: helper.id, task: task, deadline: deadline)
     }
 
-    private func finishedRetiring() {
-        retirement = nil
-    }
-
-    nonisolated private static func waitForExit(_ process: Process, deadline: ContinuousClock.Instant) async {
-        let terminate = deadline - .milliseconds(500)
-        let kill = deadline - .milliseconds(150)
+    private func waitForExit(_ process: Process) async {
         var sentTerminate = false
         var sentKill = false
-        while process.isRunning {
+        while process.isRunning, let deadline = retirement?.deadline {
             let now = ContinuousClock.now
-            if now >= kill && !sentKill {
-                sentKill = true
-                Darwin.kill(process.processIdentifier, SIGKILL)
-            } else if now >= terminate && !sentTerminate {
+            if !sentTerminate && now >= deadline - .milliseconds(500) {
                 sentTerminate = true
                 process.terminate()
+            } else if !sentKill && now >= deadline - .milliseconds(150) {
+                sentKill = true
+                Darwin.kill(process.processIdentifier, SIGKILL)
             }
-            if now >= deadline { return }
-            try? await Task.sleep(until: min(now + .milliseconds(10), deadline), clock: .continuous)
+            try? await Task.sleep(for: .milliseconds(10))
         }
+        process.waitUntilExit()
     }
 
     /// Frame bytes off the actor so a blocking pipe read cannot delay request handling.

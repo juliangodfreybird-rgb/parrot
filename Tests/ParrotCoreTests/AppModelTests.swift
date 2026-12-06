@@ -22,6 +22,7 @@ import Testing
         await service.queueSet(.failure(ParrotError(code: "timed_out", message: "Timed out.")))
         await model.teleport(to: pin.coordinate)
         #expect(model.spoofState == .possiblySimulating(HeldLocation(pin: pin, phone: first)))
+        #expect(model.phoneLocationMarker == nil)
         #expect(model.restoreUnavailable == nil)
 
         await service.setPhones([second])
@@ -55,6 +56,7 @@ import Testing
 
         await service.emit(.engineStopped(generation: current.generation))
         try await waitUntil { model.spoofState == .possiblySimulating(HeldLocation(pin: pin, phone: first)) }
+        #expect(model.phoneLocationMarker == PhoneLocationMarker(pin: pin, isConfirmed: false))
         #expect(model.restoreUnavailable == nil)
     }
 
@@ -66,6 +68,7 @@ import Testing
         ])
         await model.teleport(to: pin.coordinate)
         try await waitUntil { model.spoofState == .possiblySimulating(HeldLocation(pin: pin, phone: first)) }
+        #expect(model.phoneLocationMarker == PhoneLocationMarker(pin: pin, isConfirmed: false))
         #expect(model.restoreUnavailable == nil)
     }
 
@@ -99,6 +102,7 @@ import Testing
         try await startRoute(model)
         try await waitForRouteWrites(1, service: service)
         #expect(model.confirmedLocation == nil)
+        #expect(model.phoneLocationMarker == nil)
         #expect(model.restoreUnavailable == nil)
 
         let initial = try #require(await service.routeWrites.first)
@@ -116,10 +120,13 @@ import Testing
         await stopping.value
         #expect(model.route.playbackState == .idle)
         #expect(model.confirmedLocation?.pin.coordinate == second.coordinate)
+        #expect(model.phoneLocationMarker?.pin.coordinate == second.coordinate)
+        #expect(model.phoneLocationMarker?.isConfirmed == true)
 
         await model.restoreRealLocation()
         #expect(await service.clearTargets == [first.udid])
         #expect(model.confirmedLocation == nil)
+        #expect(model.phoneLocationMarker == nil)
     }
 
     @Test func engineLossReachesTheRouteAndKeepsRestoreAvailable() async throws {
@@ -139,6 +146,110 @@ import Testing
         await service.acknowledgeRouteWrite(success: false)
         await model.restoreRealLocation()
         #expect(await service.clearTargets == [first.udid])
+    }
+
+    @Test func previewCannotCallTheRoadPlannerBeforeThePrivacyChoice() async throws {
+        let planner = CountingRoadPlanner()
+        let (model, service, _) = try await makeModel(planner: planner)
+        model.route.add(pin)
+        model.route.add(MapPin(coordinate: Coordinate(latitude: 1.01, longitude: 2), name: "End"))
+        await model.previewRoute()
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(model.route.followRealRoads == nil)
+        #expect(model.route.playbackState == .idle)
+        #expect(await planner.requests == 0)
+        model.route.chooseRealRoads(false)
+        try await waitUntil { model.route.canStart }
+        await model.previewRoute()
+        #expect(model.route.playbackState == .playing(.preview(timeScale: 1)))
+        #expect(await planner.requests == 0)
+        #expect(await service.routeWrites.isEmpty)
+        await model.stopRoute()
+    }
+
+    @Test func uncertainFenceKeepsRestoreAvailableAfterTheRestoreWasSent() async throws {
+        let (model, service, _) = try await makeModel()
+        try await startRoute(model)
+        try await waitForRouteWrites(1, service: service)
+        await service.acknowledgeRouteWrite()
+        try await waitUntil { model.confirmedLocation != nil }
+        await service.failNextFence()
+        await model.restoreRealLocation()
+        #expect(await service.clearTargets == [first.udid])
+        #expect(model.locationUncertainty == AppModel.restoreUnconfirmed)
+        #expect(model.confirmedLocation == nil)
+        #expect(model.phoneLocationMarker?.isConfirmed == false)
+        #expect(model.restoreUnavailable == nil)
+
+        await model.restoreRealLocation()
+        #expect(await service.clearTargets == [first.udid, first.udid])
+        #expect(model.spoofState == .idle)
+        #expect(model.locationUncertainty == nil)
+        #expect(model.lastError == nil)
+    }
+
+    @Test func uncertainStopAllowsPreviewAndClearsBeforeAReplacementRoute() async throws {
+        let (model, service, _) = try await makeModel()
+        try await startRoute(model)
+        try await waitForRouteWrites(1, service: service)
+        await service.failNextFence()
+        await model.stopRoute()
+        #expect(model.locationUncertainty?.code == "location_uncertain")
+        #expect(await service.clearTargets.isEmpty)
+
+        await model.previewRoute()
+        #expect(model.route.playbackState == .playing(.preview(timeScale: 1)))
+        #expect(model.locationUncertainty?.code == "location_uncertain")
+        #expect(await service.clearTargets.isEmpty)
+        await model.stopRoute()
+
+        await service.failNextClear()
+        await model.startPhoneRoute()
+        #expect(await service.clearTargets == [first.udid])
+        #expect(model.route.playbackState == .idle)
+        #expect(model.locationUncertainty?.code == "location_uncertain")
+
+        await model.startPhoneRoute()
+        #expect(await service.clearTargets == [first.udid, first.udid])
+        #expect(model.route.playbackState == .playing(.phone(udid: first.udid)))
+        #expect(model.locationUncertainty == AppModel.restoreUnconfirmed)
+        try await waitForRouteWrites(2, service: service)
+        let newFix = try #require(await service.routeWrites.last)
+        await service.acknowledgeRouteWrite()
+        try await waitUntil { model.confirmedLocation?.pin.coordinate == newFix.coordinate }
+        #expect(model.locationUncertainty == nil)
+        await model.stopRoute()
+    }
+
+    @Test func quittingReportsUncertainFenceEvenAfterSendingTheRestore() async throws {
+        let (model, service, _) = try await makeModel()
+        try await startRoute(model)
+        await service.failNextFence()
+        #expect(await !model.shutdown(deadline: .now + .seconds(8)))
+        #expect(await service.shutdownTarget == first.udid)
+        #expect(model.lastError == AppModel.restoreUnconfirmed)
+    }
+
+    @Test(arguments: [false, true])
+    func lossAfterStoppingMarksTheHeldRouteFixAsLastConfirmed(_ helperStopped: Bool) async throws {
+        let (model, service, _) = try await makeModel()
+        try await startRoute(model)
+        try await waitForRouteWrites(1, service: service)
+        let write = try #require(await service.routeWrites.first)
+        await service.acknowledgeRouteWrite()
+        try await waitUntil { model.confirmedLocation != nil }
+        await model.stopRoute()
+        #expect(model.confirmedLocation != nil)
+        if helperStopped {
+            await service.emit(.engineStopped(generation: write.session.generation))
+        } else {
+            await service.emit(.sessionLost(udid: first.udid, session: write.session, reason: "USB detached."))
+        }
+        try await waitUntil { model.confirmedLocation == nil }
+        #expect(model.heldLocation?.pin.coordinate == write.coordinate)
+        #expect(model.phoneLocationMarker?.pin.coordinate == write.coordinate)
+        #expect(model.phoneLocationMarker?.isConfirmed == false)
+        #expect(model.restoreUnavailable == nil)
     }
 
     private func startRoute(_ model: AppModel) async throws {
@@ -165,11 +276,11 @@ import Testing
         try #require(await service.fenceIsWaiting)
     }
 
-    private func makeModel() async throws -> (AppModel, TestLocationService, TestTunnelProvider) {
+    private func makeModel(planner: (any RoutePlanner)? = nil) async throws -> (AppModel, TestLocationService, TestTunnelProvider) {
         let service = TestLocationService(phones: [first])
         let tunnel = TestTunnelProvider()
         let model = AppModel(locationService: service, tunnel: tunnel, places: PlacesStore(file: placesFile),
-                             routePlayer: RoutePlayer(locationService: service, seed: 1),
+                             routePlanner: planner, routePlayer: RoutePlayer(locationService: service, seed: 1),
                              routeDefaults: MemoryDefaults())
         model.startListening()
         try await waitUntil { model.connectionReady }
@@ -199,6 +310,7 @@ private actor TestLocationService: LocationService {
     private(set) var routeWrites: [RouteWrite] = []
     private var routeReply: CheckedContinuation<Bool, Never>?
     private var fenceReply: CheckedContinuation<Void, Never>?
+    private var fenceFails = false
     var fenceIsWaiting: Bool { fenceReply != nil }
     private let feed: AsyncStream<EngineEvent>.Continuation
     private var phones: [PhoneSummary]
@@ -246,8 +358,13 @@ private actor TestLocationService: LocationService {
     }
 
     func failNextClear() { clearFails = true }
+    func bindRouteLocation(udid: String) -> RouteLocationBinding {
+        RouteLocationBinding(session: LocationSessionID(generation: routeGeneration, requestID: 0), usbDeviceID: 7)
+    }
+
     func setRouteLocation(
-        _ coordinate: Coordinate, udid: String, continuing previousSession: LocationSessionID?,
+        _ coordinate: Coordinate, udid: String, binding: RouteLocationBinding,
+        continuing previousSession: LocationSessionID?,
         onSubmit: @escaping @Sendable (LocationSessionID) -> Void
     ) async throws(ParrotError) -> LocationSessionID {
         let session = LocationSessionID(generation: routeGeneration, requestID: routeWrites.count + 1)
@@ -267,8 +384,16 @@ private actor TestLocationService: LocationService {
         routeReply = nil
     }
 
-    func fenceLocationWrites(udid: String) async throws(ParrotError) {
+    func failNextFence() { fenceFails = true }
+
+    func fenceLocationWrites(udid: String, binding: RouteLocationBinding) async -> LocationWriteFence {
+        if fenceFails {
+            fenceFails = false
+            acknowledgeRouteWrite(success: false)
+            return .locationUncertain
+        }
         if routeReply != nil { await withCheckedContinuation { fenceReply = $0 } }
+        return .settled
     }
 
     func clearLocation(udid: String) throws(ParrotError) {

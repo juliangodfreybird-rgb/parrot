@@ -11,6 +11,11 @@ struct HeldLocation: Equatable {
     let phone: PhoneSummary
 }
 
+struct PhoneLocationMarker: Equatable {
+    let pin: MapPin
+    let isConfirmed: Bool
+}
+
 enum SpoofState: Equatable {
     case idle
     case moving(HeldLocation)
@@ -45,8 +50,27 @@ final class AppModel {
     private let tunnel: TunnelProvider
     let places: PlacesStore
     let route: RouteModel
-    private var routeHeldLocation: HeldLocation?
+    static let restoreUnconfirmed = ParrotError(code: "restore_unconfirmed", message:
+        "Parrot sent the restore, but couldn’t confirm your iPhone received it. If your location still looks wrong, press Restore again or unplug and replug your iPhone.")
+
+    private enum RouteUncertainty {
+        case needsClear(ParrotError)
+        case clearSent
+    }
+
+    private var routeHeld: (location: HeldLocation, session: LocationSessionID)?
     private var routeRestoreLocation: HeldLocation?
+    private var routeUncertainty: RouteUncertainty?
+    private var lastAcknowledgedLocation: HeldLocation?
+    private var startingPhoneRoute = false
+
+    var locationUncertainty: ParrotError? {
+        switch routeUncertainty {
+        case .needsClear(let error): error
+        case .clearSent: Self.restoreUnconfirmed
+        case nil: nil
+        }
+    }
 
     private(set) var tunnelStatus: TunnelStatus = .notInstalled
     private(set) var phones: [PhoneSummary] = []
@@ -93,11 +117,21 @@ final class AppModel {
         return connectionReady
     }
 
-    var heldLocation: HeldLocation? { spoofState.held ?? routeHeldLocation ?? routeRestoreLocation }
-    var confirmedLocation: HeldLocation? { spoofState.confirmedLocation ?? routeHeldLocation }
+    var heldLocation: HeldLocation? { spoofState.held ?? routeHeld?.location ?? routeRestoreLocation }
+    var confirmedLocation: HeldLocation? {
+        if let location = spoofState.confirmedLocation { return location }
+        guard spoofState == .idle, let routeHeld, routeUncertainty == nil,
+              !route.phoneFixIsUncertain, !wasLost(routeHeld.session) else { return nil }
+        return routeHeld.location
+    }
+
+    var phoneLocationMarker: PhoneLocationMarker? {
+        guard let location = lastAcknowledgedLocation else { return nil }
+        return PhoneLocationMarker(pin: location.pin, isConfirmed: confirmedLocation == location)
+    }
 
     private var phoneActionUnavailable: String? {
-        if quitting || spoofState.isBusy || route.commandInProgress {
+        if quitting || spoofState.isBusy || startingPhoneRoute || route.commandInProgress {
             return "Wait for Parrot to finish changing your location."
         }
         if let held = heldLocation, let selectedPhoneID, held.phone.id != selectedPhoneID {
@@ -117,7 +151,7 @@ final class AppModel {
     }
 
     var restoreUnavailable: String? {
-        if quitting || spoofState.isBusy || route.commandInProgress {
+        if quitting || spoofState.isBusy || startingPhoneRoute || route.commandInProgress {
             return "Wait for Parrot to finish changing your location."
         }
         if heldLocation == nil { return "Your iPhone is already using its real location." }
@@ -128,8 +162,10 @@ final class AppModel {
         guard engineTask == nil, !quitting else { return }
         route.startListening { [weak self] fix in
             guard let self, let phone = routeRestoreLocation?.phone, phone.id == fix.udid else { return }
-            routeHeldLocation = HeldLocation(pin: MapPin(coordinate: fix.coordinate, name: "Route position"),
-                                             phone: phone)
+            let location = HeldLocation(pin: MapPin(coordinate: fix.coordinate, name: "Route position"), phone: phone)
+            routeHeld = (location, fix.session)
+            lastAcknowledgedLocation = location
+            if !wasLost(fix.session) { routeUncertainty = nil }
         }
         engineTask = Task { [weak self, locationService] in
             for await event in locationService.events {
@@ -263,14 +299,19 @@ final class AppModel {
         let location = HeldLocation(pin: pin, phone: phone)
         let previous = spoofState
         spoofState = .moving(location)
-        await route.stop()
+        await stopPlayback()
         guard !quitting else { return }
-        if case let .failed(error) = route.playbackState {
-            spoofState = previous
-            lastError = error
+        do {
+            try await sendPendingRouteClear(to: phone.id)
+        } catch {
+            if !quitting {
+                spoofState = previous
+                lastError = error
+            }
             return
         }
-        routeHeldLocation = nil
+        guard !quitting else { return }
+        routeHeld = nil
         routeRestoreLocation = nil
         defer {
             lostSessions.removeAll()
@@ -279,11 +320,13 @@ final class AppModel {
         do {
             let session = try await locationService.setLocation(coordinate, udid: phone.id)
             guard !quitting else { return }
-            if lostSessions.contains(session) || stoppedGenerations.contains(session.generation) {
+            lastAcknowledgedLocation = location
+            if wasLost(session) {
                 spoofState = .possiblySimulating(location)
                 return
             }
             spoofState = .holding(location, session)
+            routeUncertainty = nil
         } catch {
             guard !quitting else { return }
             spoofState = .possiblySimulating(location)
@@ -298,17 +341,27 @@ final class AppModel {
     func restoreRealLocation() async {
         guard restoreUnavailable == nil, let held = heldLocation else { return }
         spoofState = .restoring(held)
-        await route.stop()
+        await stopPlayback()
         guard !quitting else { return }
         do {
-            try await locationService.clearLocation(udid: held.phone.id)
-            guard !quitting else { return }
-            routeHeldLocation = nil
-            routeRestoreLocation = nil
-            spoofState = .idle
+            if case .needsClear = routeUncertainty {
+                try await sendPendingRouteClear(to: held.phone.id)
+                guard !quitting else { return }
+                spoofState = .possiblySimulating(routeHeld?.location ?? held)
+            } else {
+                try await locationService.clearLocation(udid: held.phone.id)
+                guard !quitting else { return }
+                routeHeld = nil
+                routeRestoreLocation = nil
+                routeUncertainty = nil
+                lastAcknowledgedLocation = nil
+                lostSessions.removeAll()
+                stoppedGenerations.removeAll()
+                spoofState = .idle
+            }
         } catch {
             guard !quitting else { return }
-            spoofState = .possiblySimulating(routeHeldLocation ?? held)
+            spoofState = .possiblySimulating(routeHeld?.location ?? held)
             lastError = error
         }
     }
@@ -316,17 +369,31 @@ final class AppModel {
     var phoneRouteUnavailable: String? { phoneActionUnavailable }
 
     func previewRoute() async {
-        guard !quitting, !spoofState.isBusy else { return }
+        guard !quitting, !spoofState.isBusy, !startingPhoneRoute, route.canStart else { return }
         startListening()
+        if case .failed = route.playbackState { await stopPlayback() }
+        guard !quitting else { return }
         await route.start(target: .preview(timeScale: Double(route.previewSpeed.rawValue)))
     }
 
     func startPhoneRoute() async {
-        guard phoneRouteUnavailable == nil, route.canStart, let phone = selectedPhone,
-              let first = route.waypoints.first else { return }
+        guard phoneRouteUnavailable == nil, route.canStart, let phone = selectedPhone else { return }
+        startingPhoneRoute = true
+        defer { startingPhoneRoute = false }
         startListening()
+        await stopPlayback()
+        guard !quitting else { return }
+        do {
+            try await sendPendingRouteClear(to: phone.id)
+        } catch {
+            if !quitting { lastError = error }
+            return
+        }
+        guard !quitting, selectedPhoneID == phone.id, route.canStart, let first = route.waypoints.first else { return }
         routeRestoreLocation = HeldLocation(pin: first.pin, phone: phone)
-        routeHeldLocation = confirmedLocation
+        if case let .holding(location, session) = spoofState {
+            routeHeld = (location, session)
+        }
         spoofState = .idle
         await route.start(target: .phone(udid: phone.id))
     }
@@ -337,9 +404,25 @@ final class AppModel {
     }
 
     func stopRoute() async {
-        guard !quitting, !spoofState.isBusy, !route.commandInProgress else { return }
+        guard !quitting, !spoofState.isBusy, !startingPhoneRoute, !route.commandInProgress else { return }
+        await stopPlayback()
+    }
+
+    private func stopPlayback() async {
         await route.stop()
-        if case let .failed(error) = route.playbackState { lastError = error }
+        rememberFenceUncertainty()
+    }
+
+    private func rememberFenceUncertainty() {
+        if case let .failed(error) = route.playbackState, error.code == "location_uncertain" {
+            routeUncertainty = .needsClear(error)
+        }
+    }
+
+    private func sendPendingRouteClear(to udid: String) async throws(ParrotError) {
+        guard case .needsClear = routeUncertainty else { return }
+        try await locationService.clearLocation(udid: udid)
+        routeUncertainty = .clearSent
     }
 
     func shutdown(deadline: ContinuousClock.Instant) async -> Bool {
@@ -349,14 +432,37 @@ final class AppModel {
         engineTask?.cancel()
         tunnelTask?.cancel()
         await route.shutdown()
+        rememberFenceUncertainty()
+        let uncertain: Bool
+        if case .needsClear = routeUncertainty { uncertain = true }
+        else { uncertain = false }
         let stopFallback = await tunnel.status == .runningWithPasswordFallback
         let engineDeadline = stopFallback ? deadline - .milliseconds(400) : deadline
-        let restored = await locationService.shutdown(restoring: target?.phone.id, deadline: engineDeadline)
+        let cleanupSucceeded = await locationService.shutdown(restoring: target?.phone.id, deadline: engineDeadline)
         if stopFallback { await tunnel.stop() }
-        return restored || target == nil
+        if uncertain, cleanupSucceeded, target != nil {
+            lastError = Self.restoreUnconfirmed
+        } else if lastError == Self.restoreUnconfirmed {
+            lastError = nil
+        }
+        return !uncertain && (cleanupSucceeded || target == nil)
+    }
+
+    private func wasLost(_ session: LocationSessionID) -> Bool {
+        lostSessions.contains(session) || stoppedGenerations.contains(session.generation)
     }
 
     private func handle(_ event: EngineEvent) async {
+        if let phone = routeRestoreLocation?.phone {
+            switch event {
+            case let .sessionLost(udid, session, _) where phone.id.caseInsensitiveCompare(udid) == .orderedSame:
+                lostSessions.insert(session)
+            case let .engineStopped(generation):
+                stoppedGenerations.insert(generation)
+            default:
+                break
+            }
+        }
         switch (spoofState, event) {
         case (.moving(let location), .sessionLost(let id, let session, _))
             where location.phone.id.caseInsensitiveCompare(id) == .orderedSame:

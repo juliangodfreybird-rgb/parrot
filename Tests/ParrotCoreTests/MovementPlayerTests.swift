@@ -40,6 +40,25 @@ struct MovementPlayerTests {
         #expect(await states.next() == .idle)
     }
 
+    @Test func detachingBeforeTheFirstTickFailsEvenWhilePaused() async throws {
+        let service = MovementLocationFake()
+        let player = RoutePlayer(locationService: service, seed: 12)
+        let target = PlaybackTarget.phone(udid: "test-phone")
+        await player.start(route: movementTestRoute(mode: .walk, meters: 500), settings: .init(), target: target)
+        await player.pause()
+        #expect(await player.state == .paused(target))
+        let binding = await service.bindRouteLocation(udid: "test-phone")
+        await player.handleEngineEvent(.sessionLost(udid: "test-phone", session: binding.session, reason: "USB detached"))
+        await player.resume()
+        guard case let .failed(error) = await player.state else {
+            Issue.record("Expected paused playback to fail when its USB attachment detached.")
+            return
+        }
+        #expect(error.code == "device_disconnected")
+        #expect(await service.calls.isEmpty)
+        await player.stop()
+    }
+
     @Test func phoneHoldsACompletedRouteWithWobbleUntilStopped() async throws {
         let service = MovementLocationFake()
         let player = RoutePlayer(locationService: service, seed: 42)
@@ -188,11 +207,16 @@ private actor MovementLocationFake: LocationService {
     }
 
     func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
-        try await setRouteLocation(coordinate, udid: udid, continuing: nil) { _ in }
+        try await setRouteLocation(coordinate, udid: udid, binding: bindRouteLocation(udid: udid), continuing: nil) { _ in }
+    }
+
+    func bindRouteLocation(udid: String) -> RouteLocationBinding {
+        RouteLocationBinding(session: LocationSessionID(generation: generation, requestID: 0), usbDeviceID: 7)
     }
 
     func setRouteLocation(
-        _ coordinate: Coordinate, udid: String, continuing previousSession: LocationSessionID?,
+        _ coordinate: Coordinate, udid: String, binding: RouteLocationBinding,
+        continuing previousSession: LocationSessionID?,
         onSubmit: @escaping @Sendable (LocationSessionID) -> Void
     ) async throws(ParrotError) -> LocationSessionID {
         calls.append(Call(coordinate: coordinate, udid: udid, time: ContinuousClock().now))
@@ -217,11 +241,12 @@ private actor MovementLocationFake: LocationService {
         return session
     }
 
-    func fenceLocationWrites(udid: String) async throws(ParrotError) {
+    func fenceLocationWrites(udid: String, binding: RouteLocationBinding) async -> LocationWriteFence {
         fencedPhones.append(udid)
         if firstRequest != nil {
             await withCheckedContinuation { fenceWaiter = $0 }
         }
+        return .settled
     }
 
     func releaseFirst() {

@@ -39,6 +39,11 @@ final class RouteModel {
     var previewSpeed: PreviewSpeed = .normal
 
     private(set) var playbackState: PlaybackState = .idle
+    private(set) var phoneFixIsUncertain = false
+    var writeFenceIsUncertain: Bool {
+        if case let .failed(error) = playbackState { return error.code == "location_uncertain" }
+        return false
+    }
     private(set) var playingRoute: PlannedRoute?
     private(set) var target: PlaybackTarget?
     private(set) var sample: MovementSample?
@@ -196,6 +201,7 @@ final class RouteModel {
     private func acceptPhoneFix(_ fix: AcknowledgedRouteFix) {
         guard forwardedFix != fix.session else { return }
         forwardedFix = fix.session
+        phoneFixIsUncertain = false
         onPhoneFix?(fix)
     }
 
@@ -216,6 +222,8 @@ final class RouteModel {
 
     private func applyPlaybackState(_ state: PlaybackState) {
         playbackState = state
+        if case .failed = state, case .phone? = target { phoneFixIsUncertain = true }
+        if writeFenceIsUncertain { phoneFixIsUncertain = true }
         switch state {
         case .idle, .failed:
             playingRoute = nil

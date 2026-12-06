@@ -98,7 +98,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
             let decoded = Polyline6.decode(leg.shape, limit: remaining + 1)
             try checkPlanningCancellation()
             guard let points = decoded, let first = points.first, points.count >= 2 else { return nil }
-            if let last = shape.last, MovementGeodesy.distance(from: last, to: first) > 25 {
+            if let last = shape.last, MovementGeodesy.distance(from: last, to: first) > 1.5 {
                 return nil
             }
             let joinsPreviousLeg = shape.last == first

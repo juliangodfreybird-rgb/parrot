@@ -18,6 +18,9 @@ struct SetupWizard: View {
             }
             .padding(20)
 
+            if let uncertainty = model.locationUncertainty {
+                ErrorBanner(message: uncertainty.message)
+            }
             if let error = model.lastError {
                 ErrorBanner(message: error.message) { model.lastError = nil }
             }

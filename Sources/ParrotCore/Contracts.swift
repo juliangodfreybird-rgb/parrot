@@ -92,15 +92,31 @@ public struct LocationSessionID: Sendable, Hashable {
     }
 }
 
+/// Identifies the helper and USB attachment captured when a phone route starts.
+public struct RouteLocationBinding: Sendable, Equatable {
+    public let session: LocationSessionID
+    public let usbDeviceID: Int
+
+    public init(session: LocationSessionID, usbDeviceID: Int) {
+        self.session = session
+        self.usbDeviceID = usbDeviceID
+    }
+}
+
 /// Asynchronous things the engine reports without being asked.
 public enum EngineEvent: Sendable, Equatable {
-    /// The phone holding a simulated location disconnected or its channel dropped.
+    /// A route's bound USB attachment or a location channel disconnected.
     /// The app can no longer confirm the simulated location.
     case sessionLost(udid: String, session: LocationSessionID, reason: String)
     /// A helper connection was retired. A later generation may already be active.
     case engineStopped(generation: UUID)
     /// A diagnostic line for the log viewer (never shown as an alert).
     case log(String)
+}
+
+public enum LocationWriteFence: Sendable, Equatable {
+    case settled
+    case locationUncertain
 }
 
 // MARK: - LocationService (implemented by the engine layer)
@@ -128,25 +144,30 @@ public protocol LocationService: AnyObject, Sendable {
     /// Calling again moves the held location without a gap.
     func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID
 
-    /// Sends a route fix without retrying a lost channel. A continuation requires the prior session.
+    /// Captures the current USB attachment and helper without opening a location channel.
+    func bindRouteLocation(udid: String) async throws(ParrotError) -> RouteLocationBinding
+
+    /// Sends a route fix on the bound attachment without retrying a lost channel.
+    /// A continuation also requires the prior location session.
     /// Reports the submitted request identity so a loss can be matched before the reply arrives.
     func setRouteLocation(
-        _ coordinate: Coordinate, udid: String, continuing previousSession: LocationSessionID?,
+        _ coordinate: Coordinate, udid: String, binding: RouteLocationBinding,
+        continuing previousSession: LocationSessionID?,
         onSubmit: @escaping @Sendable (LocationSessionID) -> Void
     ) async throws(ParrotError) -> LocationSessionID
 
-    /// Discards pending sets and waits for an executing set to settle, with a bounded deadline.
-    /// A successful fence also settles the callers of the fenced route writes.
-    func fenceLocationWrites(udid: String) async throws(ParrotError)
+    /// Quiesces the bound writer, either by acknowledgment or by reaping its helper.
+    /// The result describes whether a previously submitted write may have gone unacknowledged.
+    func fenceLocationWrites(udid: String, binding: RouteLocationBinding) async -> LocationWriteFence
 
-    /// Stops simulating so the phone returns to its real location.
+    /// Sends the one-way command to restore the phone’s real location.
     func clearLocation(udid: String) async throws(ParrotError)
 
     /// Unsolicited events. Single consumer (the app model).
     var events: AsyncStream<EngineEvent> { get }
 
     /// Restore the specified phone if needed and stop the helper within the quit deadline.
-    /// Returns whether restoration was confirmed.
+    /// Returns whether the helper completed cleanup and sent any requested restore.
     func shutdown(restoring udid: String?, deadline: ContinuousClock.Instant) async -> Bool
 }
 

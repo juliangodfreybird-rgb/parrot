@@ -55,7 +55,7 @@ final class MemoryDefaults: UserDefaults, @unchecked Sendable {
     override func set(_ value: Bool, forKey defaultName: String) { values[defaultName] = value }
 }
 
-private actor CountingRoadPlanner: RoutePlanner {
+actor CountingRoadPlanner: RoutePlanner {
     private(set) var requests = 0
 
     func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {

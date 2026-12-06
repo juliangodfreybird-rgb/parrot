@@ -22,7 +22,8 @@ public actor RoutePlayer: RoutePlaying {
     private var driver: Task<Void, Never>?
     private var delivery: Delivery?
     private var holdTicks = 0
-    private var phoneToFence: String?
+    private var bindingPhone: String?
+    private var phoneToFence: (udid: String, binding: RouteLocationBinding)?
     private var acknowledgedSession: LocationSessionID?
     private var submittedSession: LocationSessionID?
     private var lostSessions: Set<LocationSessionID> = []
@@ -51,9 +52,26 @@ public actor RoutePlayer: RoutePlaying {
         transition = operation
         let failure = await settlePlayback()
         guard transition == operation else { return }
-        if let failure {
+        if let failure, case .phone = target {
             updateState(.failed(failure))
             return
+        }
+        if case let .phone(udid) = target {
+            bindingPhone = udid
+            do throws(ParrotError) {
+                let binding = try await locationService.bindRouteLocation(udid: udid)
+                guard transition == operation else { return }
+                bindingPhone = nil
+                phoneToFence = (udid, binding)
+                if wasLost(binding.session) {
+                    failPlayback(Self.disconnected)
+                    return
+                }
+            } catch {
+                guard transition == operation else { return }
+                failPlayback(Self.playbackError(error))
+                return
+            }
         }
         let id = UUID()
         generation = id
@@ -73,7 +91,7 @@ public actor RoutePlayer: RoutePlaying {
                 }
             }
         case let .phone(udid):
-            phoneToFence = udid
+            guard let binding = phoneToFence?.binding else { return }
             let (fixes, continuation) = AsyncStream<Coordinate>.makeStream(bufferingPolicy: .bufferingNewest(1))
             driver = Task { [weak self, locationService] in
                 await withTaskGroup(of: Void.self) { group in
@@ -90,7 +108,7 @@ public actor RoutePlayer: RoutePlaying {
                             let result: Result<LocationSessionID, ParrotError>
                             do throws(ParrotError) {
                                 let session = try await locationService.setRouteLocation(
-                                    coordinate, udid: udid, continuing: write.previous
+                                    coordinate, udid: udid, binding: binding, continuing: write.previous
                                 ) { [weak self] session in
                                     Task { await self?.submitted(session, write: write.token, id: id) }
                                 }
@@ -111,20 +129,27 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     public func handleEngineEvent(_ event: EngineEvent) {
-        guard generation != nil, let udid = phoneToFence else { return }
+        if let bindingPhone {
+            switch event {
+            case let .sessionLost(udid, session, _) where udid.caseInsensitiveCompare(bindingPhone) == .orderedSame:
+                lostSessions.insert(session)
+            case let .engineStopped(engine):
+                stoppedEngines.insert(engine)
+            default:
+                break
+            }
+            return
+        }
+        guard generation != nil, let (udid, binding) = phoneToFence else { return }
         switch event {
         case let .sessionLost(phone, session, _) where phone.caseInsensitiveCompare(udid) == .orderedSame:
-            if session == acknowledgedSession || session == submittedSession {
+            if session == binding.session || session == acknowledgedSession || session == submittedSession {
                 failPlayback(Self.disconnected)
             } else if case .sending = delivery, submittedSession == nil {
                 lostSessions.insert(session)
             }
         case let .engineStopped(engine):
-            if engine == acknowledgedSession?.generation || engine == submittedSession?.generation {
-                failPlayback(Self.disconnected)
-            } else if case .sending = delivery, submittedSession == nil {
-                stoppedEngines.insert(engine)
-            }
+            if engine == binding.session.generation { failPlayback(Self.disconnected) }
         default:
             break
         }
@@ -150,7 +175,7 @@ public actor RoutePlayer: RoutePlaying {
 
     private func settlePlayback() async -> ParrotError? {
         cancelPlayback()
-        guard let udid = phoneToFence else {
+        guard let (udid, binding) = phoneToFence else {
             driver = nil
             return nil
         }
@@ -159,14 +184,13 @@ public actor RoutePlayer: RoutePlaying {
             task = fenceTask
         } else {
             task = Task { [locationService, driver] in
-                do {
-                    try await locationService.fenceLocationWrites(udid: udid)
-                    await driver?.value
-                    return nil
-                } catch {
+                let result = await locationService.fenceLocationWrites(udid: udid, binding: binding)
+                await driver?.value
+                if result == .locationUncertain {
                     return ParrotError(code: "location_uncertain", message:
-                        "Parrot couldn’t confirm that route writes stopped. Your iPhone’s location is uncertain. Try Restore real location.")
+                        "Parrot did not receive confirmation of every route write. Your iPhone’s location is uncertain. Try Restore real location.")
                 }
+                return nil
             }
             fenceTask = task
         }
@@ -174,11 +198,9 @@ public actor RoutePlayer: RoutePlaying {
         let failure = await task.value
         if transition == operation {
             fenceTask = nil
-            if failure == nil {
-                phoneToFence = nil
-                driver = nil
-                delivery = nil
-            }
+            phoneToFence = nil
+            driver = nil
+            delivery = nil
         }
         return failure
     }
@@ -255,8 +277,7 @@ public actor RoutePlayer: RoutePlaying {
                 acknowledgedSession = session
             }
         case let .failure(error):
-            let disconnected = ["device_disconnected", "engine_crashed", "no_device"].contains(error.code)
-            failPlayback(disconnected ? Self.disconnected : error)
+            failPlayback(Self.playbackError(error))
         }
         submittedSession = nil
         lostSessions.removeAll()
@@ -265,6 +286,10 @@ public actor RoutePlayer: RoutePlaying {
 
     private func wasLost(_ session: LocationSessionID) -> Bool {
         lostSessions.contains(session) || stoppedEngines.contains(session.generation)
+    }
+
+    private static func playbackError(_ error: ParrotError) -> ParrotError {
+        ["device_disconnected", "engine_crashed", "no_device"].contains(error.code) ? disconnected : error
     }
 
     private static let disconnected = ParrotError(code: "device_disconnected", message:
@@ -277,6 +302,7 @@ public actor RoutePlayer: RoutePlaying {
 
     private func cancelPlayback() {
         driver?.cancel()
+        bindingPhone = nil
         generation = nil
         simulator = nil
         if case .queued = delivery { delivery = nil }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import Testing
@@ -52,6 +53,30 @@ import Testing
         }
     }
 
+    @Test func firstRouteWriteAndFenceRejectAReplacementHelper() async throws {
+        try await withHelper { client, _ in
+            let (attachment, initialSession): (RouteBindingResult, LocationSessionID) = try await client.requestWithSession(
+                .bindRouteLocation, udid: "echo", deadline: .now + .seconds(3)
+            )
+            let binding = RouteLocationBinding(session: initialSession, usbDeviceID: attachment.usbDeviceID)
+            #expect(await stops(client, udid: "die-now"))
+            let (_, replacement): (Echo, LocationSessionID) = try await client.requestWithSession(
+                .ping, udid: "echo", deadline: .now + .seconds(3)
+            )
+            #expect(replacement.generation != initialSession.generation)
+
+            do {
+                let _: (Echo, LocationSessionID) = try await client.requestWithSession(
+                    .setRouteLocation, udid: "echo", deadline: .now + .seconds(3), binding: binding
+                )
+                Issue.record("The first write must stay on the bound helper.")
+            } catch EngineClientError.stopped {}
+            #expect(await client.fenceLocationWrites(udid: "echo", binding: binding) == .locationUncertain)
+            let reply: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            #expect(reply.udid == "echo")
+        }
+    }
+
     @Test func deliversUnsolicitedEventsAndRequestProgress() async throws {
         try await withHelper { client, _ in
             let progress = OSAllocatedUnfairLock(initialState: [Double?]())
@@ -88,18 +113,22 @@ import Testing
     func fenceSettlesCancelledRouteRequestsAndPreservesCompletedAcknowledgements(_ applied: Bool) async throws {
         try await withHelper { client, _ in
             let mode = applied ? "fence-applied" : "fence-discarded"
+            let (attachment, boundSession): (RouteBindingResult, LocationSessionID) = try await client.requestWithSession(
+                .bindRouteLocation, udid: mode, deadline: .now + .seconds(3)
+            )
+            let binding = RouteLocationBinding(session: boundSession, usbDeviceID: attachment.usbDeviceID)
             let (submissions, submitted) = AsyncStream<LocationSessionID>.makeStream()
             let routeWrite = Task {
                 let result: (Echo, LocationSessionID) = try await client.requestWithSession(
                     .setRouteLocation, udid: mode, deadline: .now + .seconds(10),
-                    onSubmit: { submitted.yield($0) }
+                    binding: binding, onSubmit: { submitted.yield($0) }
                 )
                 return result
             }
             var iterator = submissions.makeAsyncIterator()
             let session = try #require(await iterator.next())
             routeWrite.cancel()
-            try await client.fenceLocationWrites(udid: mode)
+            #expect(await client.fenceLocationWrites(udid: mode, binding: binding) == .settled)
             switch await routeWrite.result {
             case let .success((reply, acknowledged)):
                 #expect(applied)
@@ -109,6 +138,89 @@ import Testing
                 #expect(!applied)
                 #expect(error is CancellationError)
             }
+        }
+    }
+
+    @Test func fenceBypassesTheFullPendingQueue() async throws {
+        try await withHelper { client, _ in
+            let binding = try await bind(client, udid: "echo")
+            try await withFullQueue(client, udid: "held") {
+                #expect(await client.fenceLocationWrites(udid: "echo", binding: binding) == .settled)
+            }
+            do {
+                let _: (Echo, LocationSessionID) = try await client.requestWithSession(
+                    .setRouteLocation, udid: "echo", deadline: .now + .seconds(3), binding: binding
+                )
+                Issue.record("The fenced binding must reject later writes.")
+            } catch is CancellationError {}
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func fenceDeadlineReapsTheUnresponsiveHelper(_ blockedWriter: Bool) async throws {
+        try await withHelper { client, directory in
+            let binding = try await bind(client, udid: "echo")
+            let child: Echo = try await client.request(
+                .ping, udid: blockedWriter ? "block-reader" : "block-reply", timeout: .seconds(3)
+            )
+            let checkFence = {
+                let deadline = ContinuousClock.now + .milliseconds(300)
+                #expect(await client.fenceLocationWrites(
+                    udid: "echo", binding: binding, deadline: deadline
+                ) == .locationUncertain)
+                #expect(ContinuousClock.now >= deadline)
+                let probe = kill(pid_t(child.pid), 0)
+                let probeError = errno
+                #expect(probe == -1)
+                #expect(probeError == ESRCH)
+                let files = FileManager.default
+                #expect(files.fileExists(atPath: directory.appendingPathComponent("term").path))
+                #expect(files.fileExists(atPath: directory.appendingPathComponent("fence-seen").path) == !blockedWriter)
+                #expect(!files.fileExists(atPath: directory.appendingPathComponent("late-write").path))
+            }
+            if blockedWriter {
+                // Enough queued bytes to fill the pipe while the helper has stopped reading.
+                try await withFullQueue(client, udid: String(repeating: "x", count: 12_000), run: checkFence)
+            } else {
+                await checkFence()
+            }
+            let replacement: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+            #expect(replacement.pid != child.pid)
+        }
+    }
+
+    private func bind(_ client: EngineClient, udid: String) async throws -> RouteLocationBinding {
+        let (result, session): (RouteBindingResult, LocationSessionID) = try await client.requestWithSession(
+            .bindRouteLocation, udid: udid, deadline: .now + .seconds(3)
+        )
+        return RouteLocationBinding(session: session, usbDeviceID: result.usbDeviceID)
+    }
+
+    private func withFullQueue(
+        _ client: EngineClient, udid: String, run: () async throws -> Void
+    ) async throws {
+        let (submissions, submitted) = AsyncStream<Bool>.makeStream()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<32 {
+                group.addTask {
+                    do {
+                        let _: (Echo, LocationSessionID) = try await client.requestWithSession(
+                            .ping, udid: udid, deadline: .now + .seconds(10),
+                            onSubmit: { _ in submitted.yield(true) }
+                        )
+                    } catch {
+                        submitted.yield(false)
+                    }
+                }
+            }
+            defer { group.cancelAll() }
+            var iterator = submissions.makeAsyncIterator()
+            for _ in 0..<32 { try #require(await iterator.next() == true) }
+            do {
+                let _: Echo = try await client.request(.ping, udid: "echo")
+                Issue.record("The normal request queue should be full.")
+            } catch EngineClientError.busy {}
+            try await run()
         }
     }
 
@@ -221,6 +333,7 @@ import Testing
         import json
         import os
         from pathlib import Path
+        import signal
         import sys
         import time
 
@@ -228,6 +341,7 @@ import Testing
         exit_requests = []
         silent_request = None
         route_write = None
+        block_reply = False
 
         def send(message, end="\n"):
             print(json.dumps(message), end=end, flush=True)
@@ -236,6 +350,13 @@ import Testing
             send({"id": request["id"], "ok": True, "data": {
                 "id": request["id"], "udid": request.get("udid"), "pid": os.getpid()
             }})
+
+        def ignore_term(signum, frame):
+            Path("term").touch()
+
+        def stall():
+            time.sleep(2)
+            Path("late-write").touch()
 
         for line in sys.stdin:
             request = json.loads(line)
@@ -259,6 +380,10 @@ import Testing
                     Path("cleared-udid").write_text(mode or "")
                     send({"id": request["id"], "ok": True, "data": {}})
                 break
+            elif request["cmd"] == "bind_route_location":
+                send({"id": request["id"], "ok": True, "data": {"usb_device_id": 7}})
+            elif mode == "die-now":
+                os._exit(9)
             elif mode in {"first", "second"}:
                 assert 0 < request["deadline_ms"] - time.time_ns() // 1_000_000 <= 3_100
                 paired_requests.append(request)
@@ -267,12 +392,24 @@ import Testing
                     for item in reversed(paired_requests):
                         echo(item)
             elif request["cmd"] == "set_route_location" and mode in {"fence-applied", "fence-discarded"}:
+                assert request["usb_device_id"] == 7
                 route_write = request
-            elif request["cmd"] == "fence_location_writes" and mode in {"fence-applied", "fence-discarded"}:
-                assert route_write is not None
+            elif request["cmd"] == "fence_location_writes":
                 if mode == "fence-applied":
                     echo(route_write)
-                send({"id": request["id"], "ok": True, "data": {}})
+                if block_reply:
+                    Path("fence-seen").touch()
+                    stall()
+                send({"id": request["id"], "ok": True, "data": {"location_uncertain": False}})
+            elif mode in {"block-reader", "block-reply"}:
+                signal.signal(signal.SIGTERM, ignore_term)
+                echo(request)
+                if mode == "block-reader":
+                    stall()
+                else:
+                    block_reply = True
+            elif mode == "held":
+                pass
             elif mode == "silent":
                 silent_request = request
             elif mode in {"die", "waiting"}:

@@ -45,7 +45,8 @@ final class ParrotAppDelegate: NSObject, NSApplicationDelegate {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
                 alert.messageText = "Parrot couldn’t confirm your real location was restored"
-                alert.informativeText = "Restart your iPhone to return to your real location."
+                alert.informativeText = model.lastError == AppModel.restoreUnconfirmed
+                    ? AppModel.restoreUnconfirmed.message : "Restart your iPhone to return to your real location."
                 alert.addButton(withTitle: "Quit Parrot")
                 alert.runModal()
             }

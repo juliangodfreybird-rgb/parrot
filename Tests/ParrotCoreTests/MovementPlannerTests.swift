@@ -121,9 +121,10 @@ struct MovementPlannerTests {
         checkSpacing(route.path)
     }
 
-    @Test func widelySeparatedLegsUseTheLocalFallback() async throws {
+    @Test(arguments: ["gE", "wQ"])
+    func separatedLegsUseTheLocalFallback(_ latitude: String) async throws {
         let stub = PlannerStub(.http(200, """
-            {"trip":{"legs":[{"shape":"???wQ"},{"shape":"wQwQ?wQ"}]}}
+            {"trip":{"legs":[{"shape":"???wQ"},{"shape":"\(latitude)wQ?wQ"}]}}
             """))
         let route = try await stub.planner.plan(mode: .walk, waypoints: [start, through, end])
         #expect(stub.requests.count == 1)
@@ -136,12 +137,12 @@ struct MovementPlannerTests {
         let stub = PlannerStub(.http(200, """
             {"trip":{"summary":{"length":99,"time":999},"legs":[
               {"shape":"???wQ","maneuvers":[{"begin_shape_index":0,"end_shape_index":1,"length":0.03,"time":10}]},
-              {"shape":"gEwQ?wQ","maneuvers":[{"begin_shape_index":0,"end_shape_index":1,"length":0.04,"time":10}]}
+              {"shape":"WwQ?wQ","maneuvers":[{"begin_shape_index":0,"end_shape_index":1,"length":0.04,"time":10}]}
             ]}}
             """))
         let route = try await stub.planner.plan(mode: .walk, waypoints: [start, through, end])
         #expect(route.source == .roads)
-        #expect(route.path.contains(Coordinate(latitude: 0.0001, longitude: 0.0003)))
+        #expect(route.path.contains(Coordinate(latitude: 0.000012, longitude: 0.0003)))
         #expect(route.path.last == end)
         #expect(route.segments.map(\.typicalSpeedMps) == [3, nil, 4, nil])
         checkPathMetrics(route)
