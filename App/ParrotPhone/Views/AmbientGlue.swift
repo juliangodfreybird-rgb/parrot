@@ -36,7 +36,7 @@ import ParrotCore
 
     static func movement(_ session: PhoneSession) -> MovementSettings {
         MovementSettings(repeatMode: .once, gpsWobble: true, speedPercent: 100,
-                         signal: session.settings.signalSetting)
+                         signal: session.settings.preferredSignal)
     }
 
     /// Returns true if it started.

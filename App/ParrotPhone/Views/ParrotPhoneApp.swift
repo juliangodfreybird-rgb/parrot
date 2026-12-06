@@ -6,16 +6,24 @@ struct ParrotPhoneApp: App {
     @State private var session: PhoneSession
 
     init() {
-        let settings = AppSettings()
         let environment = ProcessInfo.processInfo.environment
         let demo = environment["PARROT_DEMO"] == "1"
         _session = State(initialValue: PhoneSession(
             control: Self.makeControl(environment: environment),
             startSpots: StartSpotStore(locator: demo ? DemoLocator() : CoreLocationOneShot()),
-            settings: settings,
+            settings: AppSettings(defaults: Self.settingsDefaults(demo: demo)),
             // The demo uses the real planner too (still gated by "Use real roads"), so it shows real routes.
             keepAlive: demo ? nil : KeepAlive()
         ))
+    }
+
+    static func settingsDefaults(demo: Bool) -> UserDefaults {
+        #if DEBUG
+        if demo {
+            return UserDefaults(suiteName: "app.parrot.demo.\(UUID().uuidString)")!
+        }
+        #endif
+        return .standard
     }
 
     @MainActor private static func makeControl(environment: [String: String]) -> any PhoneLocationControl {

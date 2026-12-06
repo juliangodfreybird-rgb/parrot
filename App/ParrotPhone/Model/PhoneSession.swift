@@ -382,10 +382,10 @@ final class PhoneSession {
                                  streetSource: OverpassStreets(consent: settings.consent))
         self.player = player
 
-        settings.onMovementPreferencesChanged = { [weak self] in
+        settings.onMovementPreferencesChanged = { [weak self] signal in
             guard let self else { return }
             var next = requestedMovement
-            next.signal = self.settings.signalSetting
+            if let signal { next.signal = signal }
             updateMovement(next)
         }
 
@@ -447,6 +447,12 @@ final class PhoneSession {
         switch state {
         case .playing, .paused, .finished: true
         case .idle, .failed: false
+        }
+    }
+    var canAdjustPlaybackMovement: Bool {
+        switch state {
+        case .playing, .paused: true
+        case .idle, .finished, .failed: false
         }
     }
     var currentSpeed: Double {
@@ -522,14 +528,14 @@ final class PhoneSession {
     }
 
     func setSpeedPercent(_ percent: Int) {
-        guard settings.advancedControls else { return }
+        guard settings.advancedControls, canAdjustPlaybackMovement else { return }
         var next = requestedMovement
         next.speedPercent = percent
         updateMovement(next)
     }
 
     func setSignal(_ signal: SignalSetting) {
-        guard settings.advancedControls, playbackID != nil else { return }
+        guard settings.advancedControls, canAdjustPlaybackMovement, playbackID != nil else { return }
         settings.manualBars = if case let .manual(level) = signal { level.rawValue } else { 0 }
     }
 
@@ -547,7 +553,7 @@ final class PhoneSession {
                 await withCommand {
                     let requestedID = pendingMovementID
                     pendingMovementID = nil
-                    guard requestedID == self.playbackID, requestedID != nil, hasPlayback else { return }
+                    guard requestedID == self.playbackID, requestedID != nil, canAdjustPlaybackMovement else { return }
                     await player.update(settings: movement)
                 }
             }
@@ -555,7 +561,16 @@ final class PhoneSession {
     }
 
     func pause() async { await withCommand { await player.pause(); await syncState() } }
-    func resume() async { await withCommand { await player.resume(); await syncState() } }
+    func resume() async {
+        await withCommand {
+            if case .paused = state {
+                pendingMovementID = nil
+                await player.update(settings: movement)
+            }
+            await player.resume()
+            await syncState()
+        }
+    }
 
     func stop() async {
         await withCommand {
@@ -743,7 +758,7 @@ final class PhoneSession {
         guard goHomePhase == .confirming, let route = pendingRoute else { return }
         goHomePhase = .driving
         let movement = MovementSettings(repeatMode: .once, gpsWobble: false, speedPercent: 100,
-                                        signal: settings.signalSetting)
+                                        signal: settings.preferredSignal)
         await start(route: route, settings: movement, drivingHome: true)
     }
 

@@ -24,7 +24,7 @@ struct RouteTab: View {
     }
 
     private var header: some View {
-        RouteHeader(session: session, draft: draft, settings: effectiveSettings, changeSpeedPercent: changeSpeedPercent)
+        RouteHeader(session: session, draft: draft, settings: requestedSettings, changeSpeedPercent: changePlayingSpeedPercent)
     }
 
     var body: some View {
@@ -49,10 +49,10 @@ struct RouteTab: View {
         }
     }
 
-    private var effectiveSettings: MovementSettings {
+    private var requestedSettings: MovementSettings {
         var result = draft.movement
-        result.speedPercent = session.settings.advancedControls ? draft.speedPercent : 100
-        result.signal = session.settings.signalSetting
+        result.speedPercent = draft.speedPercent
+        result.signal = session.settings.preferredSignal
         return result
     }
 
@@ -155,12 +155,11 @@ struct RouteTab: View {
             Toggle("Realistic GPS wobble", isOn: $draft.movement.gpsWobble)
                 .disabled(!canEdit)
             if session.settings.advancedControls {
-                HStack {
-                    Text("Speed")
-                    Spacer()
-                    PhoneSpeedPercentControl(percent: speedPercent, changePercent: changeSpeedPercent)
+                if canChangePlayingSpeed {
+                    speedRow(percent: session.movement.speedPercent, change: changePlayingSpeedPercent)
+                } else if canEdit {
+                    speedRow(percent: draft.speedPercent, change: changeDraftSpeedPercent)
                 }
-                .disabled(!canEdit && !canChangePlayingSpeed)
             }
         } header: {
             Label("Options", systemImage: "slider.horizontal.3")
@@ -172,19 +171,26 @@ struct RouteTab: View {
     }
 
     private var canChangePlayingSpeed: Bool {
-        session.playingRoute != nil && session.hasPlayback
+        session.playingRoute != nil && session.canAdjustPlaybackMovement
     }
 
-    private var speedPercent: Int {
-        canChangePlayingSpeed ? session.movement.speedPercent : draft.speedPercent
+    private func speedRow(percent: Int, change: @escaping (Int) -> Void) -> some View {
+        HStack {
+            Text("Speed")
+            Spacer()
+            PhoneSpeedPercentControl(percent: percent, changePercent: change)
+        }
     }
 
-    private func changeSpeedPercent(_ delta: Int) {
-        guard session.settings.advancedControls, canEdit || canChangePlayingSpeed else { return }
+    private func changePlayingSpeedPercent(_ delta: Int) {
+        guard canChangePlayingSpeed else { return }
+        session.setSpeedPercent(session.movement.speedPercent + delta)
+    }
+
+    private func changeDraftSpeedPercent(_ delta: Int) {
+        guard session.settings.advancedControls, canEdit else { return }
         let range = MovementSettings.speedPercentRange
-        let next = min(range.upperBound, max(range.lowerBound, speedPercent + delta))
-        draft.speedPercent = next
-        if canChangePlayingSpeed { session.setSpeedPercent(next) }
+        draft.speedPercent = min(range.upperBound, max(range.lowerBound, draft.speedPercent + delta))
     }
 }
 

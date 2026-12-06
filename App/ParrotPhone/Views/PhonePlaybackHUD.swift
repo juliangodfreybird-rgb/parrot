@@ -20,7 +20,7 @@ struct PhonePlaybackHUD: View {
                 Spacer(minLength: 0)
                 HUDTrafficStop(redLight: session.isStoppedAtRedLight, stopSign: session.isStoppedAtStopSign)
             }
-            if session.settings.advancedControls, session.hasPlayback {
+            if session.settings.advancedControls, session.canAdjustPlaybackMovement {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         percentControl
@@ -85,12 +85,14 @@ private struct PhonePercentButton: View {
     let step: (Int) -> Void
 
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.scenePhase) private var scenePhase
     @GestureState private var touching = false
     @State private var pressing = false
     @State private var repeated = false
     @State private var started: ContinuousClock.Instant?
+    @State private var repeatTask: Task<Void, Never>?
 
-    private var canPress: Bool { enabled && isEnabled }
+    private var canPress: Bool { enabled && isEnabled && scenePhase == .active }
 
     var body: some View {
         Image(systemName: symbol)
@@ -109,20 +111,6 @@ private struct PhonePercentButton: View {
                 if !enabled { endPress() }
             }
             .onDisappear(perform: endPress)
-            .task(id: pressing) {
-                guard pressing, let started else { return }
-                do {
-                    try await Task.sleep(for: PercentRepeat.initialDelay)
-                    while pressing, !Task.isCancelled {
-                        repeated = true
-                        let next = PercentRepeat.step(after: started.duration(to: .now))
-                        step(next.amount)
-                        try await Task.sleep(for: next.delay)
-                    }
-                } catch {
-                    // Releasing or cancelling the gesture cancels the repeat.
-                }
-            }
             .accessibilityRepresentation {
                 Button(label) { step(1) }
                     .disabled(!canPress)
@@ -133,15 +121,12 @@ private struct PhonePercentButton: View {
         DragGesture(minimumDistance: 0)
             .updating($touching) { _, touching, _ in touching = true }
             .onChanged { value in
-                if started == nil {
-                    started = .now
-                    repeated = false
-                    pressing = true
-                }
-                if !contains(value.location) { pressing = false }
+                guard canPress else { return }
+                if started == nil { beginPress() }
+                if !contains(value.location) { cancelRepeat() }
             }
             .onEnded { value in
-                let tap = pressing && !repeated && contains(value.location)
+                let tap = canPress && pressing && !repeated && contains(value.location)
                 endPress()
                 if tap { step(1) }
             }
@@ -151,8 +136,34 @@ private struct PhonePercentButton: View {
         CGRect(x: 0, y: 0, width: 40, height: 40).contains(location)
     }
 
-    private func endPress() {
+    private func beginPress() {
+        let now = ContinuousClock.now
+        started = now
+        repeated = false
+        pressing = true
+        repeatTask = Task {
+            do {
+                try await Task.sleep(for: PercentRepeat.initialDelay)
+                while !Task.isCancelled {
+                    repeated = true
+                    let next = PercentRepeat.step(after: now.duration(to: .now))
+                    step(next.amount)
+                    try await Task.sleep(for: next.delay)
+                }
+            } catch {
+                // Cancellation interrupts the repeat delay.
+            }
+        }
+    }
+
+    private func cancelRepeat() {
+        repeatTask?.cancel()
+        repeatTask = nil
         pressing = false
+    }
+
+    private func endPress() {
+        cancelRepeat()
         started = nil
     }
 }

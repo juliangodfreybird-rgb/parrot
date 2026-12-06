@@ -1,3 +1,4 @@
+import Foundation
 import ParrotCore
 import Testing
 @testable import ParrotPhone
@@ -24,7 +25,6 @@ import Testing
 
     @Test func advancedOffForcesAutomaticMovementAtStartAndDuringPlayback() async {
         let (session, _, _) = makeSession()
-        session.settings.manualBars = SignalLevel.four.rawValue
         let custom = MovementSettings(speedPercent: 10, signal: .manual(.four))
         await session.start(route: makeRoute(spot, end), settings: custom)
         #expect(session.movement.speedPercent == 100)
@@ -43,8 +43,49 @@ import Testing
         #expect(await waitUntil({
             session.sample?.signalLevel == .three && (session.sample?.speedMps ?? 0) > 5
         }, timeout: .seconds(10)))
+        session.settings.advancedControls = true
+        #expect(session.movement.speedPercent == 10)
+        #expect(session.movement.signal == .manual(.four))
+        #expect(await waitUntil {
+            session.sample?.signalLevel == .four && (session.sample?.speedMps ?? .infinity) < 4
+        })
         await session.stop()
     }
+
+    @Test func finishedRouteRejectsLiveSpeedChanges() async {
+        let (session, _, _) = makeSession()
+        session.settings.advancedControls = true
+        let nearby = Coordinate(latitude: spot.latitude, longitude: spot.longitude + 0.00001)
+        await session.start(route: makeRoute(spot, nearby, seconds: 1),
+                            settings: MovementSettings(gpsWobble: false, speedPercent: 150))
+        #expect(await waitUntil {
+            if case .finished = session.state { return true }
+            return false
+        })
+        #expect(!session.canAdjustPlaybackMovement)
+        session.setSpeedPercent(200)
+        #expect(session.movement.speedPercent == 150)
+        await session.stop()
+    }
+
+    #if DEBUG
+    @Test func demoSettingsUseFreshDefaults() throws {
+        let live = UserDefaults.standard
+        let previousAdvanced = live.object(forKey: "advanced") as? Bool
+        let previousRoads = live.object(forKey: "followRealRoads") as? Bool
+        let demoDefaults = ParrotPhoneApp.settingsDefaults(demo: true)
+        try #require(demoDefaults !== live)
+        let demo = AppSettings(defaults: demoDefaults)
+        demo.advancedControls = true
+        demo.followRealRoads = true
+
+        #expect(live.object(forKey: "advanced") as? Bool == previousAdvanced)
+        #expect(live.object(forKey: "followRealRoads") as? Bool == previousRoads)
+        let nextDemo = AppSettings(defaults: ParrotPhoneApp.settingsDefaults(demo: true))
+        #expect(!nextDemo.advancedControls)
+        #expect(nextDemo.realRoadsChoice == nil)
+    }
+    #endif
 
     @Test func heldPercentStepsAccelerateAtOneAndTwoSeconds() {
         #expect(PercentRepeat.initialDelay == .milliseconds(350))
