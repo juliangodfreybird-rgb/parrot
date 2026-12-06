@@ -14,6 +14,11 @@ struct RouteHUD: View {
                 Divider().frame(height: 28)
                 signalReadout
             }
+            if mode == .drive, route.isStoppedAtRedLight {
+                Label("Red light", systemImage: "circle.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.red)
+            }
             if route.advancedControls {
                 Divider()
                 HStack(alignment: .top, spacing: 14) {
@@ -36,7 +41,7 @@ struct RouteHUD: View {
         HStack(spacing: 8) {
             if mode == .drive {
                 if let limit = route.sample?.speedLimitMps {
-                    SpeedLimitSign(metersPerSecond: limit, units: route.units)
+                    SpeedLimitSign(metersPerSecond: limit, units: route.units, source: route.speedLimitSource ?? .estimated)
                 }
             } else {
                 Image(systemName: mode.symbol)
@@ -246,34 +251,44 @@ private struct PercentButton: NSViewRepresentable {
 private struct SpeedLimitSign: View {
     let metersPerSecond: Double
     let units: RouteUnits
+    let source: SpeedLimitSource
 
     var body: some View {
-        let increment = units == .miles ? 5.0 : 10.0
+        let increment = source == .estimated ? (units == .miles ? 5.0 : 10.0) : 1
         let limit = (units.speed(metersPerSecond) / increment).rounded() * increment
-        Group {
-            if units == .miles {
-                VStack(spacing: 1) {
-                    Text("SPEED LIMIT")
-                        .font(.system(size: 6, weight: .black))
-                    Text(limit, format: .number.precision(.fractionLength(0)))
-                        .font(.system(size: 17, weight: .black, design: .monospaced))
-                }
-                .frame(width: 45, height: 34)
-                .background(.white, in: RoundedRectangle(cornerRadius: 3))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 3).inset(by: 2).strokeBorder(.black, lineWidth: 1)
-                }
-            } else {
-                Text(limit, format: .number.precision(.fractionLength(0)))
-                    .font(.system(size: 15, weight: .black, design: .monospaced))
-                    .frame(width: 35, height: 35)
-                    .background(.white, in: Circle())
-                    .overlay { Circle().strokeBorder(.red, lineWidth: 3) }
-            }
+        let caption = source == .posted ? "Posted limit (OpenStreetMap)" : "Estimated limit"
+        VStack(spacing: 2) {
+            sign(value: limit)
+                .foregroundStyle(.black)
+            Text(source == .posted ? "Posted" : "Estimated")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
-        .foregroundStyle(.black)
-        .help("Estimated from typical road speed")
-        .accessibilityLabel("Estimated speed limit \(limit.formatted(.number)) \(units.speedLabel)")
+        .help(caption)
+        .accessibilityLabel("\(caption), \(limit.formatted(.number)) \(units.speedLabel)")
+    }
+
+    @ViewBuilder
+    private func sign(value: Double) -> some View {
+        if units == .miles {
+            VStack(spacing: 1) {
+                Text("SPEED LIMIT")
+                    .font(.system(size: 6, weight: .black))
+                Text(value, format: .number.precision(.fractionLength(0)))
+                    .font(.system(size: 17, weight: .black, design: .monospaced))
+            }
+            .frame(width: 45, height: 34)
+            .background(.white, in: RoundedRectangle(cornerRadius: 3))
+            .overlay {
+                RoundedRectangle(cornerRadius: 3).inset(by: 2).strokeBorder(.black, lineWidth: 1)
+            }
+        } else {
+            Text(value, format: .number.precision(.fractionLength(0)))
+                .font(.system(size: 15, weight: .black, design: .monospaced))
+                .frame(width: 35, height: 35)
+                .background(.white, in: Circle())
+                .overlay { Circle().strokeBorder(.red, lineWidth: 3) }
+        }
     }
 }
 

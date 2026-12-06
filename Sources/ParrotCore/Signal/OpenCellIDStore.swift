@@ -10,7 +10,8 @@ public actor OpenCellIDStore: CellTowerData {
     }
 
     private let directory: URL
-    private let session: URLSession
+    private let configuration: URLSessionConfiguration
+    private let limits: TowerExportLimits
     private let tokenStorage: any OpenCellIDTokenStorage
     private var transfers: [String: Transfer] = [:]
     private var indexes: [String: CellTowerIndex]?
@@ -24,9 +25,13 @@ public actor OpenCellIDStore: CellTowerData {
                   tokenStorage: KeychainOpenCellIDTokenStorage(service: keychainService))
     }
 
-    init(directory: URL, session: URLSession, tokenStorage: any OpenCellIDTokenStorage) {
+    init(
+        directory: URL, session: URLSession, tokenStorage: any OpenCellIDTokenStorage,
+        limits: TowerExportLimits = .init()
+    ) {
         self.directory = directory
         self.tokenStorage = tokenStorage
+        self.limits = limits
         // Preserve injected URL protocols and timeouts. An ephemeral configuration
         // also prevents a supplied background session from persisting the request.
         let supplied = session.configuration
@@ -38,10 +43,8 @@ public actor OpenCellIDStore: CellTowerData {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
-        self.session = URLSession(configuration: configuration)
+        self.configuration = configuration
     }
-
-    deinit { session.finishTasksAndInvalidate() }
 
     public func installedCountries() async -> [CellTowerCountry] {
         let indexes = loadIndexes()
@@ -83,10 +86,12 @@ public actor OpenCellIDStore: CellTowerData {
         let id = UUID()
         let staging = directory.appending(path: ".download-\(id.uuidString)", directoryHint: .isDirectory)
         let file = staging.appending(path: "towers.index")
-        let worker = Task.detached(priority: .utility) { [session] in
+        let worker = Task.detached(priority: .utility) { [configuration, limits] in
             try Task.checkCancellation()
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-            return try await Self.prepare(country, token: token, session: session, indexFile: file, progress: progress)
+            return try await Self.prepare(
+                country, token: token, configuration: configuration, limits: limits, indexFile: file, progress: progress
+            )
         }
         transfers[code] = Transfer(id: id, task: worker)
         defer {
@@ -134,9 +139,10 @@ public actor OpenCellIDStore: CellTowerData {
         if let indexes { return indexes }
         var loaded: [String: CellTowerIndex] = [:]
         for country in availableCountries {
+            if Task.isCancelled { return loaded }
             loaded[country.isoCode] = try? CellTowerIndex(contentsOf: indexFile(for: country.isoCode))
         }
-        indexes = loaded
+        if !Task.isCancelled { indexes = loaded }
         return loaded
     }
 
@@ -145,10 +151,11 @@ public actor OpenCellIDStore: CellTowerData {
     }
 
     private static func prepare(
-        _ country: CellTowerCountry, token: String, session: URLSession, indexFile: URL,
+        _ country: CellTowerCountry, token: String, configuration: URLSessionConfiguration,
+        limits: TowerExportLimits, indexFile: URL,
         progress: @escaping @Sendable (Double?) -> Void
     ) async throws -> CellTowerIndex {
-        var builder = CellTowerIndex.Builder()
+        let export = TowerExport(limits: limits)
         progress(0)
         let step = 0.9 / Double(country.mobileCountryCodes.count)
         for (index, mcc) in country.mobileCountryCodes.enumerated() {
@@ -165,37 +172,16 @@ public actor OpenCellIDStore: CellTowerData {
             var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData)
             request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            let delegate = TowerDownloadDelegate { fraction in
+            let download = TowerArchiveDownload(export: export, mcc: mcc) { fraction in
                 progress(fraction.map { base + $0 * step * 0.8 })
             }
-            try await downloadArchive(request, with: session, delegate: delegate, mcc: mcc, into: &builder)
+            try await download.run(request, configuration: configuration)
             progress(base + step)
         }
-        try builder.write(to: indexFile)
+        try Task.checkCancellation()
+        try export.builder.write(to: indexFile)
         try Task.checkCancellation()
         return try CellTowerIndex(contentsOf: indexFile)
-    }
-
-    private static func downloadArchive(
-        _ request: URLRequest, with session: URLSession, delegate: TowerDownloadDelegate, mcc: Int,
-        into builder: inout CellTowerIndex.Builder
-    ) async throws {
-        // URLSession streams the response body into a temporary file.
-        let (archive, response) = try await session.download(for: request, delegate: delegate)
-        defer { try? FileManager.default.removeItem(at: archive) }
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse else { throw CellTowerIndex.invalidExport }
-        let file = try FileHandle(forReadingFrom: archive)
-        defer { try? file.close() }
-        let prefix = try file.read(upToCount: 4_096) ?? Data()
-        let isGzip = prefix.starts(with: [0x1f, 0x8b])
-        let body = isGzip ? "" : String(decoding: prefix, as: UTF8.self).lowercased()
-        if http.statusCode == 429 || body.contains("quota") || body.contains("too many requests") ||
-            (body.contains("limit") && (body.contains("daily") || body.contains("download"))) { throw dailyLimit }
-        if http.statusCode == 401 || http.statusCode == 403 || body.contains("invalid token") ||
-            body.contains("invalid api key") || body.contains("invalid access token") { throw badToken }
-        guard (200..<300).contains(http.statusCode), isGzip else { throw CellTowerIndex.invalidExport }
-        try builder.appendGzip(archive, mcc: mcc)
     }
 
     private static func install(_ staged: URL, at destination: URL) throws {
@@ -208,10 +194,10 @@ public actor OpenCellIDStore: CellTowerData {
         }
     }
 
-    private static let badToken = ParrotError(code: "tower_token", message:
+    static let badToken = ParrotError(code: "tower_token", message:
         "OpenCelliD needs a valid access token. Check your token in Parrot Settings.")
 
-    private static let dailyLimit = ParrotError(code: "tower_daily_limit", message:
+    static let dailyLimit = ParrotError(code: "tower_daily_limit", message:
         "OpenCelliD’s daily download limit was reached. Try downloading again tomorrow.")
 
     private static func friendlyError(for error: any Error) -> ParrotError {
@@ -222,6 +208,7 @@ public actor OpenCellIDStore: CellTowerData {
         case badToken.code: return badToken
         case dailyLimit.code: return dailyLimit
         case CellTowerIndex.invalidExport.code: return CellTowerIndex.invalidExport
+        case TowerExport.tooLarge.code: return TowerExport.tooLarge
         default: break
         }
         if isOutOfSpace(error as NSError) {
@@ -263,28 +250,4 @@ public actor OpenCellIDStore: CellTowerData {
         ("UA", "Ukraine", [255]), ("AE", "United Arab Emirates", [424]), ("GB", "United Kingdom", [234, 235]),
         ("US", "United States", Array(310...316)), ("VN", "Vietnam", [452])
     ].map { CellTowerCountry(isoCode: $0.0, name: $0.1, mobileCountryCodes: $0.2) }
-}
-
-private final class TowerDownloadDelegate: NSObject, URLSessionDownloadDelegate {
-    private let progress: @Sendable (Double?) -> Void
-
-    init(progress: @escaping @Sendable (Double?) -> Void) { self.progress = progress }
-
-    func urlSession(
-        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
-    }
-
-    func urlSession(
-        _ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64
-    ) {
-        let fraction = totalBytesExpectedToWrite > 0
-            ? min(1, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)) : nil
-        progress(fraction)
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
 }

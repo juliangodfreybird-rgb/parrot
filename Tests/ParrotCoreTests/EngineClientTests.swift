@@ -141,6 +141,37 @@ import Testing
         }
     }
 
+    @Test(arguments: ["fence-applied", "fence-discarded", "fence-id-only", "fence-inconsistent"])
+    func reconcilesTimedOutRouteWritesFromTheFence(_ mode: String) async throws {
+        try await withHelper { client, _ in
+            let binding = try await bind(client, udid: mode)
+            let coordinate = Coordinate(latitude: 10, longitude: 20)
+            let (submissions, submitted) = AsyncStream<LocationSessionID>.makeStream()
+            defer { submitted.finish() }
+            let write = Task {
+                let _: (Echo, LocationSessionID) = try await client.requestWithSession(
+                    .setRouteLocation, udid: mode, lat: coordinate.latitude, lon: coordinate.longitude,
+                    deadline: .now + .milliseconds(500), binding: binding, onSubmit: { submitted.yield($0) }
+                )
+            }
+            var iterator = submissions.makeAsyncIterator()
+            let session = try #require(await iterator.next())
+            do {
+                try await write.value
+                Issue.record("Expected the write to time out before fencing.")
+            } catch EngineClientError.timeout(.setRouteLocation) {}
+            let settlement = await client.reconcileLocationWrites(udid: mode, binding: binding)
+            switch mode {
+            case "fence-discarded":
+                #expect(settlement == .settled(nil))
+            case "fence-inconsistent":
+                #expect(settlement == .locationUncertain)
+            default:
+                #expect(settlement == .settled(.init(coordinate: coordinate, udid: mode, session: session)))
+            }
+        }
+    }
+
     @Test func fenceBypassesTheFullPendingQueue() async throws {
         try await withHelper { client, _ in
             let binding = try await bind(client, udid: "echo")
@@ -221,6 +252,25 @@ import Testing
                 Issue.record("The normal request queue should be full.")
             } catch EngineClientError.busy {}
             try await run()
+        }
+    }
+
+    @Test func droppingTheClientLetsTheHelperCleanUpOnEOF() async throws {
+        try await withHelper { _, directory in
+            var client: EngineClient? = EngineClient(engineDirectory: directory)
+            let reply: Echo? = try await client?.request(.ping, udid: "echo", timeout: .seconds(3))
+            let child = try #require(reply)
+            client = nil
+
+            let deadline = ContinuousClock.now + .seconds(3)
+            let marker = directory.appendingPathComponent("saw-stdin-eof").path
+            while ContinuousClock.now < deadline {
+                if FileManager.default.fileExists(atPath: marker), kill(pid_t(child.pid), 0) == -1, errno == ESRCH {
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            Issue.record("Expected the helper to see EOF and be reaped.")
         }
     }
 
@@ -391,16 +441,19 @@ import Testing
                     echo({"id": -1, "udid": "unsolicited reply"})
                     for item in reversed(paired_requests):
                         echo(item)
-            elif request["cmd"] == "set_route_location" and mode in {"fence-applied", "fence-discarded"}:
+            elif request["cmd"] == "set_route_location" and mode in {"fence-applied", "fence-discarded", "fence-id-only", "fence-inconsistent"}:
                 assert request["usb_device_id"] == 7
                 route_write = request
             elif request["cmd"] == "fence_location_writes":
-                if mode == "fence-applied":
+                if mode in {"fence-applied", "fence-inconsistent"}:
                     echo(route_write)
+                applied = route_write["id"] if mode in {"fence-applied", "fence-id-only"} else None
                 if block_reply:
                     Path("fence-seen").touch()
                     stall()
-                send({"id": request["id"], "ok": True, "data": {"location_uncertain": False}})
+                send({"id": request["id"], "ok": True, "data": {
+                    "location_uncertain": False, "last_applied_request_id": applied
+                }})
             elif mode in {"block-reader", "block-reply"}:
                 signal.signal(signal.SIGTERM, ignore_term)
                 echo(request)

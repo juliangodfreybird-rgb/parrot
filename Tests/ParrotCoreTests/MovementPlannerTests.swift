@@ -37,7 +37,7 @@ struct MovementPlannerTests {
         let input = [start, Coordinate(latitude: 91, longitude: 0), through, end]
         let route = try await stub.planner.plan(mode: .bike, waypoints: input)
 
-        #expect(stub.requests.count == 1)
+        #expect(stub.requests.map { $0.url?.path } == ["/route", "/trace_attributes"])
         let request = try #require(stub.requests.first)
         #expect(request.url?.path == "/route")
         #expect(request.httpMethod == "POST")
@@ -53,6 +53,23 @@ struct MovementPlannerTests {
         #expect(locations.compactMap { $0["type"] as? String } == ["break", "through", "break"])
         #expect(locations.compactMap { $0["lat"] as? Double } == [start.latitude, through.latitude, end.latitude])
         #expect(locations.compactMap { $0["lon"] as? Double } == [start.longitude, through.longitude, end.longitude])
+
+        let traceRequest = try #require(stub.requests.last)
+        #expect(traceRequest.url?.host == request.url?.host)
+        #expect(traceRequest.httpMethod == "POST")
+        #expect(traceRequest.timeoutInterval == 10)
+        let traceBody = try requestBody(traceRequest)
+        #expect(traceBody["costing"] as? String == "bicycle")
+        #expect(traceBody["shape_match"] as? String == "edge_walk")
+        let encoded = try #require(traceBody["encoded_polyline"] as? String)
+        #expect(Polyline6.decode(encoded) == [start, through, join, end])
+        let filters = try #require(traceBody["filters"] as? [String: Any])
+        #expect(filters["action"] as? String == "include")
+        let attributes = try #require(filters["attributes"] as? [String])
+        #expect(Set(attributes).isSuperset(of: [
+            "shape", "edge.speed_limit", "edge.road_class", "edge.use", "edge.tunnel", "edge.length",
+            "edge.begin_shape_index", "edge.end_shape_index", "edge.traffic_signal", "node.traffic_signal"
+        ]))
 
         #expect(route.source == .roads)
         #expect(route.waypoints == [start, through, end])
@@ -91,8 +108,9 @@ struct MovementPlannerTests {
             """))
         let route = try await stub.planner.plan(mode: mode, waypoints: [start, through])
         let segment = try #require(route.segments.first)
-        #expect(stub.requests.count == 1)
+        #expect(stub.requests.count == 2)
         #expect(route.source == .roads)
+        #expect(segment.speedLimitSource == .estimated)
         #expect(segment.roadKind == kind)
         #expect(segment.endIndex == route.path.count - 1)
         if let limit {
@@ -100,6 +118,100 @@ struct MovementPlannerTests {
         } else {
             #expect(segment.speedLimitMps == nil)
         }
+    }
+
+    @Test(arguments: ["en_US", "fr_FR"])
+    func mapsPostedAndDefaultLimitsAndTrafficControls(localeID: String) async throws {
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"???wQwQ??wQ","maneuvers":[
+                {"begin_shape_index":0,"end_shape_index":3,"length":0.12,"time":10}
+            ]}]}}
+            """), trace: .http(200, """
+            {"shape":"???wQwQ??wQ","edges":[
+              {"begin_shape_index":0,"end_shape_index":1,"speed_limit":40,"road_class":"residential",
+               "end_node":{"traffic_signal":true}},
+              {"begin_shape_index":1,"end_shape_index":2,"road_class":"primary","tunnel":true,
+               "end_node":{"stop_sign":true}},
+              {"begin_shape_index":2,"end_shape_index":3,"road_class":"secondary","length":2.5,
+               "speed_limit":100,"traffic_signal":true,"target_percent_along":0.8}
+            ]}
+            """))
+        let route = try await stub.planner(locale: Locale(identifier: localeID)).plan(mode: .drive, waypoints: [start, end])
+        #expect(stub.requests.count == 2)
+        #expect(route.segments.map(\.speedLimitSource) == [.posted, .roadDefault, .posted])
+        let defaultLimit = localeID == "en_US" ? 55 * 0.44704 : 90.0 / 3.6
+        #expect(route.segments.map(\.speedLimitMps) == [40 / 3.6, defaultLimit, 100 / 3.6])
+        #expect(route.segments.map(\.isMajorRoad) == [false, true, true])
+        #expect(route.segments.map(\.roadKind) == [.urbanStreet, .tunnel, .ruralRoad])
+        #expect(route.path[route.segments[0].endIndex] == through)
+        #expect(route.path[route.segments[1].endIndex] == join)
+        #expect(route.trafficControls.map(\.kind) == [.trafficSignal, .stopSign])
+        for (control, intersection) in zip(route.trafficControls, [through, join]) {
+            #expect(abs(MovementGeodesy.distance(from: route.path[control.pathIndex], to: intersection) - 4) < 0.001)
+        }
+        checkPathMetrics(route)
+        checkSpacing(route.path)
+    }
+
+    @Test func matchesCrossingWithDifferentVertexSpacingAndKeepsSnappedConnectors() async throws {
+        let midpoint = Coordinate(latitude: 0, longitude: 0.00015)
+        let endpoint = Coordinate(latitude: 0, longitude: 0.0006)
+        let routedShape = Polyline6.encode([start, endpoint])
+        let matchedShape = Polyline6.encode([start, midpoint, endpoint])
+        let offRoad = Coordinate(latitude: -0.0001, longitude: 0)
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"\(routedShape)"}]}}
+            """), trace: .http(200, """
+            {"shape":"\(matchedShape)","edges":[
+                {"begin_shape_index":0,"end_shape_index":1,"road_class":"residential","speed_limit":"unlimited"},
+                {"begin_shape_index":1,"end_shape_index":2,"use":"pedestrian_crossing","road_class":"service_other"}
+            ]}
+            """))
+        let route = try await stub.planner.plan(mode: .walk, waypoints: [offRoad, endpoint])
+        #expect(route.path.first == offRoad)
+        #expect(route.segments.map(\.roadKind) == [.unknown, .urbanStreet, .footpath])
+        #expect(route.segments.allSatisfy { $0.speedLimitMps == nil })
+        let crossing = try #require(route.trafficControls.first)
+        #expect(route.trafficControls.count == 1)
+        #expect(crossing.kind == .pedestrianCrossing)
+        #expect(abs(MovementGeodesy.distance(from: route.path[crossing.pathIndex], to: midpoint) - 4) < 0.001)
+        checkPathMetrics(route)
+        checkSpacing(route.path)
+    }
+
+    @Test func savedRoutesPreserveNewMetadataAndReadOlderRoutes() throws {
+        var route = movementTestRoute(mode: .drive, path: [start, through, end])
+        route.segments[0].speedLimitMps = 50 / 3.6
+        route.segments[0].speedLimitSource = .posted
+        route.segments[0].isMajorRoad = true
+        route.trafficControls = [TrafficControl(pathIndex: 1, kind: .trafficSignal)]
+
+        let data = try JSONEncoder().encode(route)
+        #expect(try JSONDecoder().decode(PlannedRoute.self, from: data) == route)
+        var legacy = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var segments = try #require(legacy["segments"] as? [[String: Any]])
+        segments[0].removeValue(forKey: "speedLimitSource")
+        segments[0].removeValue(forKey: "isMajorRoad")
+        legacy["segments"] = segments
+        legacy.removeValue(forKey: "trafficControls")
+        let decoded = try JSONDecoder().decode(PlannedRoute.self, from: JSONSerialization.data(withJSONObject: legacy))
+        #expect(decoded.segments[0].speedLimitSource == .estimated)
+        #expect(!decoded.segments[0].isMajorRoad)
+        #expect(decoded.trafficControls.isEmpty)
+    }
+
+    @Test func traceTimeoutKeepsRoadGeometryAndEstimatesAndDoesNotRetry() async throws {
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"???wQ","maneuvers":[
+                {"begin_shape_index":0,"end_shape_index":1,"length":0.03,"time":3}
+            ]}]}}
+            """), trace: .timeout)
+        let route = try await stub.planner.plan(mode: .drive, waypoints: [start, through])
+        #expect(stub.requests.map { $0.url?.path } == ["/route", "/trace_attributes"])
+        #expect(route.source == .roads)
+        #expect(route.segments.first?.speedLimitMps == 10 / 0.85)
+        #expect(route.segments.first?.speedLimitSource == .estimated)
+        #expect(route.trafficControls.isEmpty)
     }
 
     @Test(arguments: [TravelMode.walk, .drive])
@@ -262,16 +374,17 @@ private final class PlannerStub {
     enum Response {
         case http(Int, String)
         case networkError
+        case timeout
     }
 
     private let host = UUID().uuidString.lowercased() + ".invalid"
     private let session: URLSession
 
-    init(_ response: Response) {
+    init(_ response: Response, trace: Response = .http(404, "")) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubURLProtocol.self]
         session = URLSession(configuration: configuration)
-        StubURLProtocol.registry.register(response, for: host)
+        StubURLProtocol.registry.register(response, trace: trace, for: host)
     }
 
     deinit {
@@ -279,8 +392,10 @@ private final class PlannerStub {
         StubURLProtocol.registry.remove(host)
     }
 
-    var planner: ValhallaRoutePlanner {
-        ValhallaRoutePlanner(baseURL: URL(string: "https://\(host)")!, session: session)
+    var planner: ValhallaRoutePlanner { planner(locale: .current) }
+
+    func planner(locale: Locale) -> ValhallaRoutePlanner {
+        ValhallaRoutePlanner(baseURL: URL(string: "https://\(host)")!, session: session, locale: locale)
     }
 
     var requests: [URLRequest] { StubURLProtocol.registry.requests(for: host) }
@@ -291,11 +406,11 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
 
     final class Registry: @unchecked Sendable {
         private let lock = NSLock()
-        private var responses: [String: PlannerStub.Response] = [:]
+        private var responses: [String: (route: PlannerStub.Response, trace: PlannerStub.Response)] = [:]
         private var recorded: [String: [URLRequest]] = [:]
 
-        func register(_ response: PlannerStub.Response, for host: String) {
-            lock.withLock { responses[host] = response }
+        func register(_ route: PlannerStub.Response, trace: PlannerStub.Response, for host: String) {
+            lock.withLock { responses[host] = (route, trace) }
         }
 
         func remove(_ host: String) {
@@ -312,7 +427,7 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
         func response(for request: URLRequest, host: String) -> PlannerStub.Response? {
             lock.withLock {
                 recorded[host, default: []].append(request)
-                return responses[host]
+                return request.url?.path == "/trace_attributes" ? responses[host]?.trace : responses[host]?.route
             }
         }
     }
@@ -329,6 +444,8 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
         switch response {
         case .networkError:
             client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        case .timeout:
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
         case let .http(statusCode, json):
             let response = HTTPURLResponse(
                 url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: nil

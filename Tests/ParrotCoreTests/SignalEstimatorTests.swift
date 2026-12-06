@@ -14,6 +14,16 @@ struct SignalEstimatorTests {
         #expect(annotated.distanceMeters == route.distanceMeters)
     }
 
+    @Test func cancelledAnnotationReturnsTheOriginalRoute() async {
+        let start = Coordinate(latitude: 0, longitude: 0)
+        let route = signalTestRoute(start: start, lengths: [400, 25, 400], kinds: [.urbanStreet, .track, .urbanStreet])
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await LocalSignalEstimator(towers: nil).annotate(route)
+        }
+        #expect(await task.value == route)
+    }
+
     @Test func smoothsShortChangesAndPreservesConfirmedTunnels() async {
         let start = Coordinate(latitude: 0, longitude: 0)
         let route = signalTestRoute(start: start, lengths: [400, 25, 400, 60, 300, 20],

@@ -3,7 +3,7 @@ import ParrotCore
 
 struct RouteWaypoint: Identifiable {
     let id = UUID()
-    let pin: MapPin
+    var pin: MapPin
 }
 
 enum RouteUnits: String, CaseIterable, Identifiable {
@@ -85,6 +85,8 @@ final class RouteModel {
     }
     private(set) var waypoints: [RouteWaypoint] = []
     private(set) var plannedRoute: PlannedRoute?
+    private var previousRouteLine: PlannedRoute?
+    var displayedRoute: PlannedRoute? { playingRoute ?? plannedRoute ?? previousRouteLine }
     private(set) var isPlanning = false
     private(set) var planningError: ParrotError?
     var settings = MovementSettings()
@@ -99,6 +101,9 @@ final class RouteModel {
     private(set) var playingRoute: PlannedRoute?
     private(set) var target: PlaybackTarget?
     private(set) var sample: MovementSample?
+    private var hudContext: MovementHUDContext?
+    var speedLimitSource: SpeedLimitSource? { sample.flatMap { hudContext?.speedLimitSource(for: $0) } }
+    var isStoppedAtRedLight: Bool { sample.map { hudContext?.isStoppedAtRedLight($0) == true } ?? false }
     private(set) var commandInProgress = false
 
     init(planner: (any RoutePlanner)?, player: (any RoutePlaying)?,
@@ -189,6 +194,13 @@ final class RouteModel {
         replan()
     }
 
+    func relocate(_ id: RouteWaypoint.ID, to coordinate: Coordinate) {
+        guard canEdit, coordinate.isValid, let index = waypoints.firstIndex(where: { $0.id == id }),
+              waypoints[index].pin.coordinate != coordinate else { return }
+        waypoints[index].pin = MapPin(coordinate: coordinate, name: "Dropped pin")
+        replan()
+    }
+
     func remove(_ id: RouteWaypoint.ID) {
         guard canEdit else { return }
         waypoints.removeAll { $0.id == id }
@@ -211,6 +223,8 @@ final class RouteModel {
 
     private func replan() {
         planTask?.cancel()
+        let oldLine = plannedRoute ?? previousRouteLine
+        previousRouteLine = nil
         plannedRoute = nil
         planningError = nil
         plannedRouteUsesTowers = false
@@ -219,6 +233,7 @@ final class RouteModel {
         guard points.count >= 2, let followRealRoads else { return }
         let planner: (any RoutePlanner)? = followRealRoads ? roadPlanner : StraightLineRoutePlanner()
         guard let planner else { return }
+        previousRouteLine = oldLine
         isPlanning = true
         planTask = Task { [weak self, mode, signalEstimator] in
             do {
@@ -240,6 +255,7 @@ final class RouteModel {
                 guard !Task.isCancelled else { return }
                 self?.planningError = error
             }
+            self?.previousRouteLine = nil
             self?.isPlanning = false
         }
     }
@@ -281,7 +297,9 @@ final class RouteModel {
         playingRoute = plannedRoute
         self.target = target
         sample = nil
-        await perform { [settings = effectiveSettings] player in
+        let settings = effectiveSettings
+        hudContext = MovementHUDContext(route: plannedRoute, repeatMode: settings.repeatMode)
+        await perform { player in
             await player.start(route: plannedRoute, settings: settings, target: target)
         }
     }
@@ -343,6 +361,7 @@ final class RouteModel {
         case .idle, .failed:
             pendingSettings = nil
             playingRoute = nil
+            hudContext = nil
             target = nil
             sample = nil
         case .playing, .paused, .finished:

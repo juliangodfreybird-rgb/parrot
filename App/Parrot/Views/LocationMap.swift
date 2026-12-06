@@ -7,6 +7,9 @@ struct LocationMap: View {
     let phoneLocation: PhoneLocationMarker?
     let waypoints: [RouteWaypoint]
     let route: PlannedRoute?
+    let isPlanning: Bool
+    let canDragWaypoints: Bool
+    let onDragWaypoint: (RouteWaypoint.ID, Coordinate) -> Void
     let usesCellTowerData: Bool
     let travelMode: TravelMode
     let previewPosition: Coordinate?
@@ -22,7 +25,7 @@ struct LocationMap: View {
                 if let route, route.path.count >= 2 {
                     if route.segments.isEmpty {
                         MapPolyline(coordinates: route.path.map(\.mapCoordinate))
-                            .stroke(route.mode.color, style: routeStroke)
+                            .stroke(route.mode.color.opacity(isPlanning ? 0.45 : 1), style: routeStroke)
                     } else {
                         ForEach(route.segments.indices, id: \.self) { index in
                             let segment = route.segments[index]
@@ -30,7 +33,8 @@ struct LocationMap: View {
                                route.path.indices.contains(segment.endIndex),
                                segment.startIndex < segment.endIndex {
                                 MapPolyline(coordinates: route.path[segment.startIndex...segment.endIndex].map(\.mapCoordinate))
-                                    .stroke((segment.signalEstimate ?? .three).mapColor(for: route.mode), style: routeStroke)
+                                    .stroke((segment.signalEstimate ?? .three).mapColor(for: route.mode)
+                                        .opacity(isPlanning ? 0.45 : 1), style: routeStroke)
                             }
                         }
                     }
@@ -38,9 +42,7 @@ struct LocationMap: View {
                 ForEach(Array(waypoints.enumerated()), id: \.element.id) { index, waypoint in
                     Annotation("Point \(index + 1), \(waypoint.pin.name)",
                                coordinate: waypoint.pin.coordinate.mapCoordinate) {
-                        WaypointBadge(number: index + 1, color: travelMode.color)
-                            .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
-                            .shadow(radius: 2, y: 1)
+                        waypointBadge(index + 1, waypoint: waypoint, proxy: proxy)
                     }
                 }
                 if let pin {
@@ -84,6 +86,7 @@ struct LocationMap: View {
                     }
                 }
             }
+            .coordinateSpace(.named(MapSpace.coordinates))
             .mapStyle(appearance.style)
             .mapControls {
                 MapCompass()
@@ -110,7 +113,7 @@ struct LocationMap: View {
                 .padding(12)
             }
             .overlay(alignment: .topLeading) {
-                if let route, route.segments.contains(where: { $0.signalEstimate != nil }) {
+                if !isPlanning, let route, route.segments.contains(where: { $0.signalEstimate != nil }) {
                     signalLegend(mode: route.mode)
                         .padding(.leading, 12)
                         .padding(.top, 55)
@@ -123,8 +126,27 @@ struct LocationMap: View {
         }
     }
 
+    private enum MapSpace { case coordinates }
+
+    @ViewBuilder
+    private func waypointBadge(_ number: Int, waypoint: RouteWaypoint, proxy: MapProxy) -> some View {
+        let badge = WaypointBadge(number: number, color: travelMode.color)
+            .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+            .shadow(radius: 2, y: 1)
+            .contentShape(Circle())
+        if canDragWaypoints {
+            badge.highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(MapSpace.coordinates))
+                .onChanged { value in
+                    guard let location = proxy.convert(value.location, from: .named(MapSpace.coordinates)) else { return }
+                    onDragWaypoint(waypoint.id, Coordinate(latitude: location.latitude, longitude: location.longitude))
+                })
+        } else {
+            badge
+        }
+    }
+
     private var routeStroke: StrokeStyle {
-        StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round)
+        StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round, dash: isPlanning ? [7, 7] : [])
     }
 
     private func signalLegend(mode: TravelMode) -> some View {

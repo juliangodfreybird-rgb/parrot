@@ -22,6 +22,11 @@ struct MovementTrack: Sendable {
                 .truncatingRemainder(dividingBy: 360)
         }
 
+        var drivingLimit: Double? {
+            guard let limit = segment?.speedLimitMps, limit.isFinite, limit > 0 else { return nil }
+            return limit
+        }
+
         var reversed: Leg {
             Leg(start: end, end: start, length: length, cruiseSpeed: cruiseSpeed, segment: segment)
         }
@@ -36,16 +41,18 @@ struct MovementTrack: Sendable {
     }
 
     private(set) var edges: [Edge]
+    let controls: [MovementTraffic]
+    static let maximumDrivingOverage = 8 * 0.44704
     let length: Double
     let passLength: Double
-    private let closed: Bool
+    let closed: Bool
 
     init(legs: [Leg], mode: TravelMode, deceleration: Double, closed: Bool,
-         passLength: Double, speedMultiplier: Double) {
+         passLength: Double, speedMultiplier: Double, controlsAtBoundary: [Int: TrafficControl.Kind]) {
         self.passLength = passLength
         self.closed = closed
         var distance = 0.0
-        edges = legs.indices.map { index in
+        let builtEdges: [Edge] = legs.indices.map { index in
             let leg = legs[index]
             let next = index + 1
             let turnLimit = next < legs.count || closed
@@ -55,7 +62,12 @@ struct MovementTrack: Sendable {
             return Edge(leg: leg, startDistance: startDistance, endDistance: distance,
                         turnLimit: turnLimit, endSpeed: 0)
         }
+        edges = builtEdges
         length = distance
+        controls = controlsAtBoundary.keys.sorted().compactMap { boundary in
+            guard builtEdges.indices.contains(boundary - 1), let kind = controlsAtBoundary[boundary] else { return nil }
+            return MovementTraffic(kind: kind, endEdgeIndex: boundary - 1, distance: builtEdges[boundary - 1].endDistance)
+        }
         updateBrakingSpeeds(multiplier: speedMultiplier, deceleration: deceleration)
     }
 

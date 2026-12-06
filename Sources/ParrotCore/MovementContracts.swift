@@ -42,16 +42,48 @@ public struct RouteSegment: Codable, Sendable, Equatable {
     /// Estimated cell signal for this stretch (set by a SignalEstimator).
     /// `nil` = not estimated yet; playback then treats it as `.three`.
     public var signalEstimate: SignalLevel?
+    /// Where `speedLimitMps` came from.
+    public var speedLimitSource: SpeedLimitSource
+    /// Motorway/trunk/primary-class or long fast stretches, where drivers may go
+    /// up to ~8 mph over the limit. False = suburban/residential: at or slightly under.
+    public var isMajorRoad: Bool
 
     public init(startIndex: Int, endIndex: Int, typicalSpeedMps: Double?,
                 speedLimitMps: Double? = nil, roadKind: RoadKind = .unknown,
-                signalEstimate: SignalLevel? = nil) {
+                signalEstimate: SignalLevel? = nil,
+                speedLimitSource: SpeedLimitSource = .estimated, isMajorRoad: Bool = false) {
         self.startIndex = startIndex
         self.endIndex = endIndex
         self.typicalSpeedMps = typicalSpeedMps
         self.speedLimitMps = speedLimitMps
         self.roadKind = roadKind
         self.signalEstimate = signalEstimate
+        self.speedLimitSource = speedLimitSource
+        self.isMajorRoad = isMajorRoad
+    }
+}
+
+public enum SpeedLimitSource: String, Codable, Sendable, Equatable {
+    /// A real posted limit from OpenStreetMap.
+    case posted
+    /// The standard default for the road type (OSM had no limit).
+    case roadDefault
+    /// Guessed from typical travel speed.
+    case estimated
+}
+
+/// A traffic control along the path that may make the traveller stop.
+public struct TrafficControl: Codable, Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable, Equatable {
+        case trafficSignal, stopSign, pedestrianCrossing
+    }
+    /// Index into `PlannedRoute.path` where the stop line is.
+    public var pathIndex: Int
+    public var kind: Kind
+
+    public init(pathIndex: Int, kind: Kind) {
+        self.pathIndex = pathIndex
+        self.kind = kind
     }
 }
 
@@ -90,10 +122,14 @@ public struct PlannedRoute: Codable, Sendable, Equatable {
     /// Expected travel time at typical speeds, in seconds (no realism delays).
     public var expectedDuration: TimeInterval
     public var source: RouteSource
+    /// Traffic lights / stop signs / crossings along `path`, in path order.
+    public var trafficControls: [TrafficControl]
 
     public init(mode: TravelMode, waypoints: [Coordinate], path: [Coordinate],
                 segments: [RouteSegment], distanceMeters: Double,
-                expectedDuration: TimeInterval, source: RouteSource) {
+                expectedDuration: TimeInterval, source: RouteSource,
+                trafficControls: [TrafficControl] = []) {
+        self.trafficControls = trafficControls
         self.mode = mode
         self.waypoints = waypoints
         self.path = path

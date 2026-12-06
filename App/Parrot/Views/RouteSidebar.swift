@@ -115,7 +115,7 @@ struct RouteSidebar: View {
             ))
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                Text("To follow real roads and paths, Parrot sends your route points (map coordinates) and travel mode to the free OpenStreetMap route planner at valhalla1.openstreetmap.de. Nothing else is sent. Turn this off to keep your points on this Mac — routes will then use straight lines.")
+                Text("To follow real roads and paths, Parrot sends your route points and travel mode to the Valhalla server at valhalla1.openstreetmap.de. It sends the calculated route shape back to the same server for speed limits and traffic controls. Choose straight lines to keep route planning on this Mac.")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {

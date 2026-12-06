@@ -105,9 +105,23 @@ public struct EmptyResult: Codable, Sendable {}
 
 struct WriteFenceResult: Decodable, Encodable, Sendable {
     let locationUncertain: Bool
+    let lastAppliedRequestID: Int?
 
     enum CodingKeys: String, CodingKey {
         case locationUncertain = "location_uncertain"
+        case lastAppliedRequestID = "last_applied_request_id"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        locationUncertain = try fields.decode(Bool.self, forKey: .locationUncertain)
+        lastAppliedRequestID = try fields.decode(Int?.self, forKey: .lastAppliedRequestID)
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(locationUncertain, forKey: .locationUncertain)
+        try fields.encode(lastAppliedRequestID, forKey: .lastAppliedRequestID)
     }
 }
 

@@ -113,12 +113,12 @@ class DispatchFenceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             await asyncio.wait_for(self.command("set_location", lat=1, lon=2), 0.01)
         self.writer.write.assert_called()
-        self.assertEqual(await self.command("fence_location_writes"), {"location_uncertain": True})
+        self.assertEqual(await self.command("fence_location_writes"), {"location_uncertain": True, "last_applied_request_id": None})
 
         self.engine.clear_location = AsyncMock()
         await self.command("clear_location")
         self.engine.clear_location.assert_awaited_once()
-        self.assertEqual(await self.command("fence_location_writes"), {"location_uncertain": False})
+        self.assertEqual(await self.command("fence_location_writes"), {"location_uncertain": False, "last_applied_request_id": None})
 
 
     async def test_a_new_acknowledged_set_clears_write_uncertainty(self):
@@ -128,8 +128,11 @@ class DispatchFenceTests(unittest.IsolatedAsyncioTestCase):
             before_send()
 
         self.engine.session.channel.send_location = AsyncMock(side_effect=acknowledge)
-        await self.command("set_route_location", lat=1, lon=2, usb_device_id=7)
-        self.assertEqual(await self.command("fence_location_writes"), {"location_uncertain": False})
+        await self.command("set_route_location", lat=1, lon=2, usb_device_id=7, id=23)
+        self.assertEqual(
+            await self.command("fence_location_writes", udid="PHONE", id=24),
+            {"location_uncertain": False, "last_applied_request_id": 23},
+        )
 
 
 class RouteSessionTests(unittest.IsolatedAsyncioTestCase):

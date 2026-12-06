@@ -1,4 +1,28 @@
 enum Polyline6 {
+    static func encode(_ points: [Coordinate]) -> String {
+        var bytes: [UInt8] = []
+        var latitude = 0
+        var longitude = 0
+        for point in points {
+            let nextLatitude = Int((point.latitude * 1_000_000).rounded())
+            let nextLongitude = Int((point.longitude * 1_000_000).rounded())
+            appendDelta(nextLatitude - latitude, to: &bytes)
+            appendDelta(nextLongitude - longitude, to: &bytes)
+            latitude = nextLatitude
+            longitude = nextLongitude
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func appendDelta(_ delta: Int, to bytes: inout [UInt8]) {
+        var value = delta < 0 ? -2 * delta - 1 : 2 * delta
+        while value >= 32 {
+            bytes.append(UInt8((value & 31) | 32) + 63)
+            value >>= 5
+        }
+        bytes.append(UInt8(value) + 63)
+    }
+
     static func decode(_ encoded: String, limit: Int = 50_000) -> [Coordinate]? {
         var bytes = encoded.utf8.makeIterator()
         var latitude: Int64 = 0

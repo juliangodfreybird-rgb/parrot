@@ -3,39 +3,42 @@ import MapKit
 import ParrotCore
 
 @Observable @MainActor
-final class PlaceSearch: NSObject, @preconcurrency MKLocalSearchCompleterDelegate {
-    private let completer = MKLocalSearchCompleter()
-    private var activeSearch: MKLocalSearch?
-
-    private(set) var suggestions: [MKLocalSearchCompletion] = []
-    private(set) var isSearching = false
-    var message: String?
-
-    override init() {
-        super.init()
-        completer.delegate = self
-        completer.resultTypes = [.address, .pointOfInterest]
+final class PlaceSearch {
+    struct Suggestion {
+        let pin: MapPin
+        let subtitle: String
     }
+
+    private var activeSearch: MKLocalSearch?
+    private var searchTask: Task<Void, Never>?
+    private var searchedText = ""
+    private var onFirstResult: ((MapPin) -> Void)?
+
+    private(set) var suggestions: [Suggestion] = []
+    private(set) var isSearching = false
+    private(set) var message: String?
 
     func update(_ query: String) {
         cancel()
         message = nil
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty, !looksLikeCoordinates(text) { completer.queryFragment = text }
+        if !text.isEmpty, !looksLikeCoordinates(text) { search(text, delay: .milliseconds(250)) }
     }
 
     func cancel() {
+        searchTask?.cancel()
+        searchTask = nil
         activeSearch?.cancel()
         activeSearch = nil
+        onFirstResult = nil
+        searchedText = ""
         isSearching = false
-        completer.cancel()
-        completer.queryFragment = ""
         suggestions = []
     }
 
-    func resolve(_ query: String) async -> MapPin? {
+    func submit(_ query: String, onChoose: @escaping (MapPin) -> Void) {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
+        guard !text.isEmpty else { return }
         if looksLikeCoordinates(text) {
             cancel()
             let parts = text.split(separator: ",", omittingEmptySubsequences: false)
@@ -45,28 +48,23 @@ final class PlaceSearch: NSObject, @preconcurrency MKLocalSearchCompleterDelegat
                 let point = Coordinate(latitude: latitude, longitude: longitude)
                 if point.isValid {
                     message = nil
-                    return MapPin(coordinate: point, name: "Dropped pin")
+                    onChoose(MapPin(coordinate: point, name: "Dropped pin"))
+                    return
                 }
             }
             message = "Enter a latitude from −90 to 90 and a longitude from −180 to 180."
-            return nil
+            return
         }
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = text
-        return await resolve(request, fallback: text)
-    }
-
-    func resolve(_ completion: MKLocalSearchCompletion) async -> MapPin? {
-        await resolve(MKLocalSearch.Request(completion: completion), fallback: completion.title)
-    }
-
-    func completerDidUpdateResults(_ completer: MKLocalSearchCompleter) {
-        guard !completer.queryFragment.isEmpty else { return }
-        suggestions = Array(completer.results.prefix(5))
-    }
-
-    func completer(_ completer: MKLocalSearchCompleter, didFailWithError error: any Error) {
-        suggestions = []
+        if searchedText == text, let first = suggestions.first {
+            onChoose(first.pin)
+            return
+        }
+        if searchedText != text || searchTask == nil {
+            cancel()
+            message = nil
+            search(text, delay: .zero)
+        }
+        onFirstResult = onChoose
     }
 
     private func looksLikeCoordinates(_ text: String) -> Bool {
@@ -74,37 +72,48 @@ final class PlaceSearch: NSObject, @preconcurrency MKLocalSearchCompleterDelegat
         return parts.count > 1 && Double(parts[0].trimmingCharacters(in: .whitespaces)) != nil
     }
 
-    private func resolve(_ request: MKLocalSearch.Request, fallback: String) async -> MapPin? {
-        cancel()
-        message = nil
-        let search = MKLocalSearch(request: request)
-        activeSearch = search
-        isSearching = true
-        defer {
-            if activeSearch === search {
-                activeSearch = nil
-                isSearching = false
-            }
-        }
-        do {
-            let response = try await search.start()
-            guard activeSearch === search else { return nil }
-            if let item = response.mapItems.first {
+    private func search(_ text: String, delay: Duration) {
+        // Resolve coordinates while searching so selecting a result can place
+        // the pin synchronously, including when a result is added to a route.
+        searchedText = text
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            let request = MKLocalSearch.Request()
+            request.naturalLanguageQuery = text
+            request.resultTypes = [.address, .pointOfInterest]
+            let search = MKLocalSearch(request: request)
+            activeSearch = search
+            isSearching = true
+            let response = try? await search.start()
+            guard !Task.isCancelled, activeSearch === search else { return }
+            suggestions = Array((response?.mapItems ?? []).lazy.compactMap { item -> Suggestion? in
                 let coordinate: CLLocationCoordinate2D
+                let address: String?
                 if #available(macOS 26.0, *) {
                     coordinate = item.location.coordinate
+                    address = item.address?.fullAddress
                 } else {
                     coordinate = item.placemark.coordinate
+                    address = item.placemark.title
                 }
                 let point = Coordinate(latitude: coordinate.latitude, longitude: coordinate.longitude)
-                if point.isValid {
-                    return MapPin(coordinate: point, name: item.name ?? fallback)
+                guard point.isValid else { return nil }
+                let name = item.name ?? text
+                return Suggestion(pin: MapPin(coordinate: point, name: name),
+                                  subtitle: address == name ? "" : address ?? "")
+            }.prefix(5))
+            activeSearch = nil
+            searchTask = nil
+            isSearching = false
+            if let choose = onFirstResult {
+                onFirstResult = nil
+                if let first = suggestions.first {
+                    choose(first.pin)
+                } else {
+                    message = "Parrot couldn’t find that place. Try another name or click the map."
                 }
             }
-        } catch {
-            guard activeSearch === search else { return nil }
         }
-        message = "Parrot couldn’t find that place. Try another name or click the map."
-        return nil
     }
 }

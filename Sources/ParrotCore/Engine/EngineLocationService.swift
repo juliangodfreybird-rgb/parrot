@@ -1,6 +1,20 @@
 import Foundation
 
-public final class EngineLocationService: LocationService {
+enum RouteWriteSettlement: Equatable, Sendable {
+    case settled(AcknowledgedRouteFix?)
+    case locationUncertain
+
+    var fence: LocationWriteFence {
+        // A caller using only the public fence result cannot publish a recovered fix.
+        self == .settled(nil) ? .settled : .locationUncertain
+    }
+}
+
+protocol RouteWriteReconciling: LocationService {
+    func reconcileLocationWrites(udid: String, binding: RouteLocationBinding) async -> RouteWriteSettlement
+}
+
+public final class EngineLocationService: RouteWriteReconciling {
     private let client: EngineClient
 
     public init(engineDirectory: URL? = nil) {
@@ -86,7 +100,11 @@ public final class EngineLocationService: LocationService {
     }
 
     public func fenceLocationWrites(udid: String, binding: RouteLocationBinding) async -> LocationWriteFence {
-        await client.fenceLocationWrites(udid: udid, binding: binding)
+        await reconcileLocationWrites(udid: udid, binding: binding).fence
+    }
+
+    func reconcileLocationWrites(udid: String, binding: RouteLocationBinding) async -> RouteWriteSettlement {
+        await client.reconcileLocationWrites(udid: udid, binding: binding)
     }
 
     public func clearLocation(udid: String) async throws(ParrotError) {

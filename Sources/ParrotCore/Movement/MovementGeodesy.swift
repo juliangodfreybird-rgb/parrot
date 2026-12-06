@@ -57,3 +57,34 @@ extension TravelMode {
         }
     }
 }
+
+struct PathDistances {
+    let points: [Coordinate]
+    let values: [Double]
+    var length: Double { values.last ?? 0 }
+
+    init(_ points: [Coordinate]) {
+        self.points = points
+        var values = [0.0]
+        var distance = 0.0
+        for (start, end) in zip(points, points.dropFirst()) {
+            distance += MovementGeodesy.distance(from: start, to: end)
+            values.append(distance)
+        }
+        self.values = values
+    }
+
+    func coordinate(at distance: Double) -> Coordinate {
+        var lower = 0
+        var upper = values.count - 1
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if values[middle] < distance { lower = middle + 1 } else { upper = middle }
+        }
+        if lower == 0 || distance >= values[lower] { return points[lower] }
+        let start = points[lower - 1]
+        return MovementGeodesy.destination(from: start,
+                                          bearing: MovementGeodesy.bearing(from: start, to: points[lower]),
+                                          distance: distance - values[lower - 1])
+    }
+}

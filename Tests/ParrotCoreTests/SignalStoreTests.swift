@@ -83,8 +83,60 @@ struct SignalStoreTests {
         }
     }
 
+    @Test func rejectsAnEchoedURLWithAnUnexpectedContentTypeAndKeepsTheInstalledIndex() async throws {
+        try await withStore { store, stub, directory in
+            try await store.setToken(stub.token)
+            try await store.download(countryCode: "GB") { _ in }
+            let installed = await store.installedCountries()
+            let file = directory.appending(path: "GB.towers")
+            let original = try Data(contentsOf: file)
+            stub.set(.echoURL, for: "234.csv.gz")
+
+            do throws(ParrotError) {
+                try await store.download(countryCode: "GB") { _ in }
+                Issue.record("Expected the wrong content type to be rejected.")
+            } catch {
+                #expect(error.code == "tower_invalid_export")
+                #expect(!error.message.contains(stub.token))
+            }
+            #expect(await store.installedCountries() == installed)
+            #expect(try Data(contentsOf: file) == original)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["GB.towers"])
+        }
+    }
+
+    @Test(arguments: [
+        TowerExportLimits(compressedBytes: 376),
+        TowerExportLimits(decompressedBytes: 904),
+        TowerExportLimits(records: 15)
+    ])
+    func rejectsAnOverBudgetStreamBeforeCompletionAndKeepsTheInstalledIndex(_ limits: TowerExportLimits) async throws {
+        try await withStore(limits: limits) { store, stub, directory in
+            try await store.setToken(stub.token)
+            try await store.download(countryCode: "GB") { _ in }
+            let installed = await store.installedCountries()
+            let file = directory.appending(path: "GB.towers")
+            let original = try Data(contentsOf: file)
+            // Two gzip members arrive without a declared length or a completion signal.
+            let fixture = TowerStub.fixture234
+            let chunks = [Data(fixture.prefix(5)), Data(fixture.dropFirst(5)), fixture]
+            stub.set(.stream(chunks), for: "234.csv.gz")
+
+            do throws(ParrotError) {
+                try await store.download(countryCode: "GB") { _ in }
+                Issue.record("Expected the transfer budget to be enforced while streaming.")
+            } catch {
+                #expect(error.code == "tower_export_too_large")
+            }
+            #expect(await store.installedCountries() == installed)
+            #expect(try Data(contentsOf: file) == original)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["GB.towers"])
+        }
+    }
+
     @Test(arguments: [
         (TowerStub.Response.http(401, Data()), "tower_token"),
+        (.oversizedHeader, "tower_export_too_large"),
         (.http(403, Data()), "tower_token"),
         (.http(429, Data()), "tower_daily_limit"),
         (.http(200, Data("Daily download limit reached".utf8)), "tower_daily_limit"),
@@ -110,13 +162,17 @@ struct SignalStoreTests {
         }
     }
 
-    private func withStore(_ test: (OpenCellIDStore, TowerStub, URL) async throws -> Void) async throws {
+    private func withStore(
+        limits: TowerExportLimits = .init(), _ test: (OpenCellIDStore, TowerStub, URL) async throws -> Void
+    ) async throws {
         let testRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appending(path: ".build", directoryHint: .isDirectory)
         let directory = testRoot.appending(path: "tower-tests-\(UUID())", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
         let stub = TowerStub()
-        let store = OpenCellIDStore(directory: directory, session: stub.session, tokenStorage: MemoryTokenStorage())
+        let store = OpenCellIDStore(
+            directory: directory, session: stub.session, tokenStorage: MemoryTokenStorage(), limits: limits
+        )
         try await test(store, stub, directory)
     }
 }
@@ -142,6 +198,9 @@ private final class TowerStub: Sendable {
         case http(Int, Data)
         case failure(URLError.Code)
         case diskFull
+        case stream([Data])
+        case oversizedHeader
+        case echoURL
         case stall
     }
 
@@ -152,6 +211,8 @@ private final class TowerStub: Sendable {
     init() {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubProtocol.self]
+        configuration.timeoutIntervalForRequest = 3
+        configuration.timeoutIntervalForResource = 5
         session = URLSession(configuration: configuration)
         StubProtocol.registry.insert(script, for: token)
     }
@@ -202,10 +263,19 @@ private final class TowerStub: Sendable {
             }
             switch response {
             case let .http(status, body):
-                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
-                                               headerFields: ["Content-Length": "\(body.count)"])!
-                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                let type = body.starts(with: [0x1f, 0x8b]) ? "application/gzip" : "text/plain"
+                sendHeaders(url, status: status, type: type, length: body.count)
                 client?.urlProtocol(self, didLoad: body)
+                client?.urlProtocolDidFinishLoading(self)
+            case let .stream(chunks):
+                sendHeaders(url, type: "application/octet-stream")
+                for chunk in chunks { client?.urlProtocol(self, didLoad: chunk) }
+            case .oversizedHeader:
+                sendHeaders(url, type: "application/gzip", length: 600_000_001)
+            case .echoURL:
+                let echo = Data(url.absoluteString.utf8)
+                sendHeaders(url, type: "image/png", length: echo.count)
+                client?.urlProtocol(self, didLoad: echo)
                 client?.urlProtocolDidFinishLoading(self)
             case let .failure(code):
                 client?.urlProtocol(self, didFailWithError: URLError(code, userInfo: [NSURLErrorFailingURLErrorKey: url]))
@@ -216,12 +286,19 @@ private final class TowerStub: Sendable {
             }
         }
 
+        private func sendHeaders(_ url: URL, status: Int = 200, type: String, length: Int? = nil) {
+            var headers = ["Content-Type": type]
+            if let length { headers["Content-Length"] = String(length) }
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        }
+
         override func stopLoading() {}
     }
 
     // Synthetic CSV exports with a header, eight dense records, four sparse records
     // and a record across the antimeridian. No OpenCelliD data or credentials.
-    private static let fixture234 = Data(base64Encoded:
+    static let fixture234 = Data(base64Encoded:
         "H4sIAAAAAAAC/33SS2rDMBAG4H3OMjUzsmRbByjdNCunB5jKwjUoSnCcnr92HiKagiSEHswHP4xmHqYTHJ2D6Bfg2TM4HwJc47RAOEUIvMDMcfRw4eM5+Au4n+3K38GDW+sXP8D1PNx2/vUzj76fxshh93l4B1VrIAStANf5hhXhNsBQZR6nda0VdC/ocPe1P/Qvju4OrbXCUe4++v0LU4l1gqmc5SnrxFrB6mJKnVwjnC6lNIkZwUwpZZOYFqwppmyTq4VrSym7BzP/WteVUtrtvcIby5QtNxyfjnJHWApJ9GRKMPFP/gDo3r6w8wIAAA=="
     )!
     private static let fixture235 = Data(base64Encoded:

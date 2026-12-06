@@ -7,9 +7,36 @@ public actor RoutePlayer: RoutePlaying {
     public nonisolated let acknowledgedFixes: AsyncStream<AcknowledgedRouteFix>
     public private(set) var lastAcknowledgedFix: AcknowledgedRouteFix?
 
-    private enum Delivery {
-        case queued
+    struct QueuedFix: Sendable {
+        let id = UUID()
+        let coordinate: Coordinate
+    }
+
+    enum Delivery {
+        case idle
+        case queued(UUID)
         case sending(UUID)
+
+        mutating func offer(_ coordinate: Coordinate, lagging: Bool, shouldReport: Bool) -> QueuedFix? {
+            if lagging {
+                discardQueued()
+                return nil
+            }
+            guard shouldReport, case .idle = self else { return nil }
+            let fix = QueuedFix(coordinate: coordinate)
+            self = .queued(fix.id)
+            return fix
+        }
+
+        mutating func claim(_ fix: QueuedFix) -> Bool {
+            guard case .queued(fix.id) = self else { return false }
+            self = .sending(fix.id)
+            return true
+        }
+
+        mutating func discardQueued() {
+            if case .queued = self { self = .idle }
+        }
     }
 
     private let locationService: any LocationService
@@ -20,7 +47,7 @@ public actor RoutePlayer: RoutePlaying {
     private var simulator: MovementSimulator?
     private var generation: UUID?
     private var driver: Task<Void, Never>?
-    private var delivery: Delivery?
+    private var delivery = Delivery.idle
     private var holdTicks = 0
     private var heldLastTick = false
     private var bindingPhone: String?
@@ -94,7 +121,7 @@ public actor RoutePlayer: RoutePlaying {
             }
         case let .phone(udid):
             guard let binding = phoneToFence?.binding else { return }
-            let (fixes, continuation) = AsyncStream<Coordinate>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let (fixes, continuation) = AsyncStream<QueuedFix>.makeStream(bufferingPolicy: .bufferingNewest(1))
             driver = Task { [weak self, locationService] in
                 await withTaskGroup(of: Void.self) { group in
                     group.addTask { [weak self] in
@@ -104,22 +131,22 @@ public actor RoutePlayer: RoutePlaying {
                         }
                     }
                     group.addTask { [weak self] in
-                        for await coordinate in fixes {
+                        for await fix in fixes {
                             guard !Task.isCancelled else { return }
-                            guard let write = await self?.beginDelivery(id: id) else { continue }
+                            guard let write = await self?.beginDelivery(fix, id: id) else { continue }
                             let result: Result<LocationSessionID, ParrotError>
                             do throws(ParrotError) {
                                 let session = try await locationService.setRouteLocation(
-                                    coordinate, udid: udid, binding: binding, continuing: write.previous
+                                    fix.coordinate, udid: udid, binding: binding, continuing: write.previous
                                 ) { [weak self] session in
-                                    Task { await self?.submitted(session, write: write.token, id: id) }
+                                    Task { await self?.submitted(session, write: fix.id, id: id) }
                                 }
                                 result = .success(session)
                             } catch {
                                 result = .failure(error)
                             }
                             await self?.completeDelivery(
-                                write: write.token, id: id, coordinate: coordinate, udid: udid, result: result
+                                write: fix.id, id: id, coordinate: fix.coordinate, udid: udid, result: result
                             )
                         }
                     }
@@ -190,13 +217,22 @@ public actor RoutePlayer: RoutePlaying {
             task = fenceTask
         } else {
             task = Task { [locationService, driver] in
-                let result = await locationService.fenceLocationWrites(udid: udid, binding: binding)
+                let result: RouteWriteSettlement
+                if let engine = locationService as? any RouteWriteReconciling {
+                    result = await engine.reconcileLocationWrites(udid: udid, binding: binding)
+                } else {
+                    let fence = await locationService.fenceLocationWrites(udid: udid, binding: binding)
+                    result = fence == .settled ? .settled(nil) : .locationUncertain
+                }
                 await driver?.value
-                if result == .locationUncertain {
+                switch result {
+                case .settled(let fix):
+                    if let fix { publishFix(fix) }
+                    return nil
+                case .locationUncertain:
                     return ParrotError(code: "location_uncertain", message:
                         "Parrot did not receive confirmation of every route write. Your iPhone’s location is uncertain. Try Restore real location.")
                 }
-                return nil
             }
             fenceTask = task
         }
@@ -206,13 +242,13 @@ public actor RoutePlayer: RoutePlaying {
             fenceTask = nil
             phoneToFence = nil
             driver = nil
-            delivery = nil
+            delivery = .idle
         }
         return failure
     }
 
     private func tick(
-        id: UUID, target: PlaybackTarget, phoneFixes: AsyncStream<Coordinate>.Continuation? = nil
+        id: UUID, target: PlaybackTarget, phoneFixes: AsyncStream<QueuedFix>.Continuation? = nil
     ) -> Bool {
         guard !Task.isCancelled, generation == id else { return false }
         let holding: Bool
@@ -239,24 +275,26 @@ public actor RoutePlayer: RoutePlaying {
 
         let recovered = heldLastTick && !sample.lagging
         heldLastTick = sample.lagging
-        if sample.lagging { return true }
-        if holding { holdTicks += 1 }
-        if (!holding || recovered || holdTicks.isMultiple(of: 2)) && delivery == nil {
-            delivery = .queued
-            phoneFixes.yield(sample.reported)
+        if holding && !sample.lagging { holdTicks += 1 }
+        let shouldReport = !holding || recovered || holdTicks.isMultiple(of: 2)
+        if let fix = delivery.offer(sample.reported, lagging: sample.lagging, shouldReport: shouldReport) {
+            phoneFixes.yield(fix)
         }
         return true
     }
 
-    private func beginDelivery(id: UUID) -> (token: UUID, previous: LocationSessionID?)? {
-        guard !Task.isCancelled, generation == id, case .queued = delivery else { return nil }
+    private struct ClaimedFix {
+        let previous: LocationSessionID?
+    }
+
+    private func beginDelivery(_ fix: QueuedFix, id: UUID) -> ClaimedFix? {
+        guard !Task.isCancelled, generation == id else { return nil }
         switch state {
         case .playing, .finished:
-            let token = UUID()
-            delivery = .sending(token)
-            return (token, acknowledgedSession)
+            guard delivery.claim(fix) else { return nil }
+            return ClaimedFix(previous: acknowledgedSession)
         case .paused, .idle, .failed:
-            delivery = nil
+            if case .queued(fix.id) = delivery { delivery.discardQueued() }
             return nil
         }
     }
@@ -271,11 +309,10 @@ public actor RoutePlayer: RoutePlaying {
         write: UUID, id: UUID, coordinate: Coordinate, udid: String, result: Result<LocationSessionID, ParrotError>
     ) {
         guard case .sending(write) = delivery else { return }
-        delivery = nil
+        delivery = .idle
         if case let .success(session) = result {
             let fix = AcknowledgedRouteFix(coordinate: coordinate, udid: udid, session: session)
-            lastAcknowledgedFix = fix
-            fixContinuation.yield(fix)
+            publishFix(fix)
         }
         guard generation == id else { return }
         switch result {
@@ -291,6 +328,11 @@ public actor RoutePlayer: RoutePlaying {
         submittedSession = nil
         lostSessions.removeAll()
         stoppedEngines.removeAll()
+    }
+
+    private func publishFix(_ fix: AcknowledgedRouteFix) {
+        lastAcknowledgedFix = fix
+        fixContinuation.yield(fix)
     }
 
     private func wasLost(_ session: LocationSessionID) -> Bool {
@@ -314,7 +356,7 @@ public actor RoutePlayer: RoutePlaying {
         bindingPhone = nil
         generation = nil
         simulator = nil
-        if case .queued = delivery { delivery = nil }
+        delivery.discardQueued()
         acknowledgedSession = nil
         submittedSession = nil
         lostSessions.removeAll()

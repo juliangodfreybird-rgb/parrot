@@ -28,7 +28,7 @@ public enum EngineClientError: LocalizedError, Sendable {
 public actor EngineClient {
     private struct Helper {
         let id: UUID
-        let process: Process
+        let child: EngineChild
         let writer: EngineWriter
     }
 
@@ -44,7 +44,13 @@ public actor EngineClient {
         let resolve: (Data) throws -> Void
         let fail: (any Error) -> Void
         let progress: (@Sendable (Double?) -> Void)?
-        let routeUDID: String?
+        let routeWrite: RouteWrite?
+    }
+
+    private struct RouteWrite {
+        let udid: String
+        let coordinate: Coordinate?
+        var acknowledged = false
     }
 
     public nonisolated let events: AsyncStream<EngineEvent>
@@ -59,6 +65,7 @@ public actor EngineClient {
     private var shutdownDeadline: ContinuousClock.Instant?
     private var nextID = 0
     private var pending: [Int: Pending] = [:]
+    private var timedOutRouteWrites: [Int: RouteWrite] = [:]
 
     public init(
         engineDirectory: URL? = nil,
@@ -78,7 +85,12 @@ public actor EngineClient {
     }
 
     deinit {
-        helper?.writer.close()
+        if let helper {
+            helper.writer.close()
+            let child = helper.child
+            let deadline = ContinuousClock.now + .seconds(8)
+            Task.detached { await child.finish { deadline } }
+        }
         eventContinuation.finish()
     }
 
@@ -132,6 +144,9 @@ public actor EngineClient {
             throw CancellationError()
         }
         guard isFence || pending.count < 32 else { throw EngineClientError.busy }
+        if command == .setRouteLocation, pending.count + timedOutRouteWrites.count >= 32 {
+            throw EngineClientError.busy
+        }
 
         nextID += 1
         let id = nextID
@@ -147,6 +162,13 @@ public actor EngineClient {
         }
         let frame = line
         let session = LocationSessionID(generation: helper.id, requestID: id)
+        let routeWrite: RouteWrite?
+        if command == .setRouteLocation, let udid {
+            let coordinate = lat.flatMap { latitude in lon.map { Coordinate(latitude: latitude, longitude: $0) } }
+            routeWrite = RouteWrite(udid: udid, coordinate: coordinate)
+        } else {
+            routeWrite = nil
+        }
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Payload, LocationSessionID), any Error>) in
@@ -165,7 +187,7 @@ public actor EngineClient {
                     },
                     fail: { continuation.resume(throwing: $0) },
                     progress: progress,
-                    routeUDID: command == .setRouteLocation ? udid : nil
+                    routeWrite: routeWrite
                 )
 
                 if !helper.writer.enqueue(frame, deadline: isFence ? nil : deadline, completion: { [weak self] outcome in
@@ -194,6 +216,12 @@ public actor EngineClient {
     func fenceLocationWrites(
         udid: String, binding: RouteLocationBinding, deadline: ContinuousClock.Instant = .now + .seconds(3)
     ) async -> LocationWriteFence {
+        await reconcileLocationWrites(udid: udid, binding: binding, deadline: deadline).fence
+    }
+
+    func reconcileLocationWrites(
+        udid: String, binding: RouteLocationBinding, deadline: ContinuousClock.Instant = .now + .seconds(3)
+    ) async -> RouteWriteSettlement {
         let helperID = binding.session.generation
         if helper?.id == helperID {
             let key = udid.lowercased()
@@ -206,6 +234,7 @@ public actor EngineClient {
                 .fenceLocationWrites, udid: udid, deadline: deadline, binding: binding
             )
             guard ContinuousClock.now < deadline else { throw EngineClientError.timeout(.fenceLocationWrites) }
+            guard helper?.id == helperID else { throw EngineClientError.stopped }
         } catch {
             connectionFailed(helperID: helperID, error: .stopped)
             if let retiring = retirement, retiring.helperID == helperID {
@@ -214,18 +243,44 @@ public actor EngineClient {
             }
             return .locationUncertain
         }
-        let discarded = pending.keys.filter { id in
-            guard id < fence.requestID, let request = pending[id], request.helperID == fence.generation else {
-                return false
+        let discarded = pending.compactMap { id, request -> (Int, RouteWrite)? in
+            guard id < fence.requestID, request.helperID == fence.generation,
+                  let write = request.routeWrite, write.udid.caseInsensitiveCompare(udid) == .orderedSame else {
+                return nil
             }
-            return request.routeUDID?.caseInsensitiveCompare(udid) == .orderedSame
+            return (id, write)
         }
         // Any successful set reply precedes the fence reply. Queued writes may
         // still be behind a device command, but the helper has invalidated them.
-        for id in discarded {
+        var unconfirmed = Dictionary(uniqueKeysWithValues: discarded)
+        for (id, _) in discarded {
             fail(id, helperID: fence.generation, error: CancellationError())
         }
-        return result.locationUncertain ? .locationUncertain : .settled
+        let expiredIDs = timedOutRouteWrites.keys.filter { id in
+            id < fence.requestID && timedOutRouteWrites[id]?.udid.caseInsensitiveCompare(udid) == .orderedSame
+        }
+        for id in expiredIDs {
+            unconfirmed[id] = timedOutRouteWrites.removeValue(forKey: id)
+        }
+        guard !result.locationUncertain else { return .locationUncertain }
+
+        let applied = result.lastAppliedRequestID
+        guard applied.map({ $0 > 0 && $0 < fence.requestID }) ?? true else { return .locationUncertain }
+        if let applied, let write = unconfirmed[applied] {
+            guard applied > binding.session.requestID, let coordinate = write.coordinate,
+                  !unconfirmed.contains(where: { $0.key > applied && $0.value.acknowledged }) else {
+                return .locationUncertain
+            }
+            return .settled(AcknowledgedRouteFix(
+                coordinate: coordinate, udid: write.udid,
+                session: LocationSessionID(generation: helperID, requestID: applied)
+            ))
+        }
+        // An older (or absent) applied ID proves a timed-out write did not take effect.
+        // A newer unknown ID cannot be associated with a confirmed route coordinate.
+        guard !unconfirmed.contains(where: { id, write in write.acknowledged || applied.map { $0 > id } == true })
+        else { return .locationUncertain }
+        return .settled(nil)
     }
 
     /// Reserve the end of the quit deadline for the child to exit after its clear window.
@@ -246,7 +301,7 @@ public actor EngineClient {
         }
 
         var restored = udid == nil
-        if let helper = helper, !helper.process.isRunning {
+        if let helper, helper.child.hasExited {
             connectionFailed(helperID: helper.id, error: .stopped)
         }
         if helper != nil || udid != nil {
@@ -293,36 +348,29 @@ public actor EngineClient {
     }
 
     private func start() throws -> Helper {
-        let child = Process()
         let stdin = Pipe()
         let stdout = Pipe()
         let stderr = Pipe()
         let helperID = UUID()
-        child.executableURL = engineDirectory.appendingPathComponent(".venv/bin/python")
-        child.arguments = ["-u", engineDirectory.appendingPathComponent("parrot_engine.py").path]
-        child.currentDirectoryURL = engineDirectory
-        child.standardInput = stdin
-        child.standardOutput = stdout
-        child.standardError = stderr
-
-        // Normally stdout EOF arrives after draining the helper's last reply. The exit callback
-        // also covers an inherited descriptor that keeps stdout open after the helper dies.
-        child.terminationHandler = { [weak self] _ in
-            Task {
-                try? await Task.sleep(for: .milliseconds(100))
-                await self?.connectionFailed(helperID: helperID, error: .stopped)
-            }
-        }
         let writer: EngineWriter
+        let child: EngineChild
         do {
             writer = try EngineWriter(input: stdin.fileHandleForWriting)
-            try child.run()
+            child = try EngineChild(directory: engineDirectory, input: stdin, output: stdout, diagnostics: stderr)
         } catch {
             diagnose(error.localizedDescription)
             throw EngineClientError.couldNotStart(engineDirectory.path)
         }
 
-        let helper = Helper(id: helperID, process: child, writer: writer)
+        // Normally stdout EOF arrives after draining the helper's last reply. The exit
+        // notification also covers a descendant keeping stdout open after the child exits.
+        child.watchExit { [weak self] in
+            Task {
+                try? await Task.sleep(for: .milliseconds(100))
+                await self?.connectionFailed(helperID: helperID, error: .stopped)
+            }
+        }
+        let helper = Helper(id: helperID, child: child, writer: writer)
         self.helper = helper
         fencedBindings.removeAll()
         let responses = Self.lines(from: stdout.fileHandleForReading, requireNewline: true)
@@ -360,6 +408,8 @@ public actor EngineClient {
                     try request.resolve(line)
                     pending.removeValue(forKey: id)
                     request.timer.cancel()
+                } else {
+                    timedOutRouteWrites[id]?.acknowledged = true
                 }
             case .failure(let id, let error):
                 fail(id, helperID: helperID, error: error)
@@ -382,6 +432,9 @@ public actor EngineClient {
         guard let request = pending[id], request.helperID == helperID else { return }
         pending.removeValue(forKey: id)
         request.timer.cancel()
+        if let routeWrite = request.routeWrite, case EngineClientError.timeout = error {
+            timedOutRouteWrites[id] = routeWrite
+        }
         request.fail(error)
     }
 
@@ -403,32 +456,16 @@ public actor EngineClient {
         _ helper: Helper, error: EngineClientError, deadline: ContinuousClock.Instant
     ) {
         self.helper = nil
+        timedOutRouteWrites.removeAll()
         helper.writer.close()
         for id in Array(pending.keys) {
             fail(id, helperID: helper.id, error: error)
         }
         let task = Task {
-            await waitForExit(helper.process)
+            await helper.child.finish { [weak self] in await self?.retirement?.deadline ?? deadline }
             retirement = nil
         }
         retirement = Retirement(helperID: helper.id, task: task, deadline: deadline)
-    }
-
-    private func waitForExit(_ process: Process) async {
-        var sentTerminate = false
-        var sentKill = false
-        while process.isRunning, let deadline = retirement?.deadline {
-            let now = ContinuousClock.now
-            if !sentTerminate && now >= deadline - .milliseconds(500) {
-                sentTerminate = true
-                process.terminate()
-            } else if !sentKill && now >= deadline - .milliseconds(150) {
-                sentKill = true
-                Darwin.kill(process.processIdentifier, SIGKILL)
-            }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        process.waitUntilExit()
     }
 
     /// Frame bytes off the actor so a blocking pipe read cannot delay request handling.

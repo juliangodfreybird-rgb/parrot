@@ -257,6 +257,30 @@ struct MovementSimulatorTests {
         #expect(reports.allSatisfy { MovementGeodesy.distance(from: $0.onPath, to: $0.reported) <= 30.000_001 })
     }
 
+    @Test(arguments: [SignalLevel.one, .four])
+    func drivingWobbleStaysWithinLaneAndAllowsLongitudinalDrift(signal: SignalLevel) {
+        let start = Coordinate(latitude: 37, longitude: -122)
+        let end = MovementGeodesy.destination(from: start, bearing: 37, distance: 20_000)
+        let route = movementTestRoute(mode: .drive, path: [start, end])
+        var simulator = MovementSimulator(route: route, settings: .init(signal: .manual(signal)), seed: 12)
+        var maxAlong = 0.0
+        var freshFixes = 0
+        for _ in 0..<400 {
+            let sample = simulator.advance(by: 1)
+            guard !sample.lagging else { continue }
+            let offset = MovementGeodesy.distance(from: sample.onPath, to: sample.reported)
+            guard offset > 0 else { continue }
+            let bearing = MovementGeodesy.bearing(from: sample.onPath, to: sample.reported)
+            let angle = (bearing - sample.headingDegrees) * .pi / 180
+            #expect(abs(offset * sin(angle)) <= 3.000_01)
+            #expect(abs(offset * cos(angle)) <= 8.000_01)
+            maxAlong = max(maxAlong, abs(offset * cos(angle)))
+            freshFixes += 1
+        }
+        #expect(freshFixes > 20)
+        #expect(maxAlong > 4)
+    }
+
     @Test func tickSizeDoesNotChangeTheSimulation() {
         let route = movementTestRoute(mode: .drive, meters: 260)
         let settings = MovementSettings(repeatMode: .backAndForth)

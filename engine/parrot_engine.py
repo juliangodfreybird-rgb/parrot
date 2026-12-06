@@ -569,6 +569,7 @@ class Engine:
         self.setting_location = False
         # A sent write may have taken effect even if its reply was lost.
         self.uncertain_locations = set()
+        self.last_applied_location = {}
         self.route_watchers = {}
         self.device_commands = WeakValueDictionary()
         self.location_commands = DeviceCommands()
@@ -707,11 +708,11 @@ class Engine:
                 if session.channel.closed or not await self.session_has_usb(session):
                     raise exc.ChannelClosedError()
                 await session.channel.send_location(lat, lon, before_send)
+                if session.lost:
+                    raise exc.ChannelClosedError()
                 acknowledged = True
                 if route_device_id is not None:
                     self.stop_watching_route(udid)
-                if session.lost:
-                    raise exc.ChannelClosedError()
                 self.uncertain_locations.discard(udid.casefold())
                 return
             except (DTXNsError, exc.UnrecognizedSelectorError):
@@ -812,7 +813,11 @@ class Engine:
         if command == "fence_location_writes":
             # A readiness check can hold the device lock with no set executing.
             async with self.location_commands.hold(clear=True):
-                return {"location_uncertain": udid.casefold() in self.uncertain_locations}
+                key = udid.casefold()
+                return {
+                    "location_uncertain": key in self.uncertain_locations,
+                    "last_applied_request_id": self.last_applied_location.get(key),
+                }
 
         clearing = command == "clear_location"
         async with commands.hold(clear=clearing):
@@ -830,6 +835,7 @@ class Engine:
                     if clearing:
                         await self.clear_location(udid, deadline_ms)
                         self.uncertain_locations.discard(udid.casefold())
+                        self.last_applied_location.pop(udid.casefold(), None)
                     else:
                         check_current()
                         lat, lon = coordinate(request, "lat", 90), coordinate(request, "lon", 180)
@@ -846,6 +852,7 @@ class Engine:
                                 udid, lat, lon, request["id"], deadline_ms, check_current,
                                 route_device_id=route_device_id, previous_id=previous_id,
                             )
+                            self.last_applied_location[udid.casefold()] = request["id"]
                         finally:
                             self.setting_location = False
                     return {}

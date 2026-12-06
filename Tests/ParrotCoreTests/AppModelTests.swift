@@ -45,6 +45,39 @@ import Testing
         #expect(reloaded.effectiveSettings.signal == .manual(.one))
     }
 
+    @Test func routeEditsUpdateVisibleWaypointsBeforePlanning() async throws {
+        let planner = CountingRoadPlanner()
+        let route = RouteModel(planner: planner, player: nil, defaults: MemoryDefaults())
+        route.chooseRealRoads(true)
+        let searchResult = MapPin(coordinate: Coordinate(latitude: 1.02, longitude: 2), name: "Search result")
+        let dragged = Coordinate(latitude: 1.03, longitude: 2)
+        route.add(pin)
+        #expect(route.waypoints.map(\.pin) == [pin])
+        #expect(!route.isPlanning)
+
+        route.add(searchResult)
+        #expect(route.waypoints.map(\.pin) == [pin, searchResult])
+        #expect(route.isPlanning)
+        #expect(route.displayedRoute == nil)
+        try await waitUntil { route.plannedRoute != nil }
+        let original = try #require(route.plannedRoute)
+        let id = try #require(route.waypoints.last?.id)
+
+        route.relocate(id, to: dragged)
+        #expect(route.waypoints.last?.id == id)
+        #expect(route.waypoints.last?.pin.coordinate == dragged)
+        #expect(route.plannedRoute == nil)
+        #expect(route.displayedRoute == original)
+
+        route.move(id, by: -1)
+        #expect(route.waypoints.map(\.pin.coordinate) == [dragged, pin.coordinate])
+        #expect(route.isPlanning)
+        #expect(route.displayedRoute == original)
+        try await waitUntil { route.plannedRoute != nil }
+        #expect(route.displayedRoute?.waypoints == [dragged, pin.coordinate])
+        #expect(await planner.requests == 2)
+    }
+
     @Test func routeUsesAnnotationsAndAppliesAdvancedChangesDuringPreview() async throws {
         let service = TestLocationService(phones: [])
         let player = RoutePlayer(locationService: service, seed: 1)

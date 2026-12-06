@@ -42,12 +42,10 @@ struct PlaceSearchField: View {
             if searchFocused {
                 ForEach(Array(search.suggestions.enumerated()), id: \.offset) { _, suggestion in
                     Button {
-                        Task {
-                            if let pin = await search.resolve(suggestion) { finishSearch(with: pin) }
-                        }
+                        finishSearch(with: suggestion.pin)
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(suggestion.title).lineLimit(1)
+                            Text(suggestion.pin.name).lineLimit(1)
                             if !suggestion.subtitle.isEmpty {
                                 Text(suggestion.subtitle).font(.caption).foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -69,14 +67,13 @@ struct PlaceSearchField: View {
     }
 
     private func resolveQuery() {
-        Task {
-            if let pin = await search.resolve(query) { finishSearch(with: pin) }
-        }
+        search.submit(query, onChoose: finishSearch)
     }
 
     private func finishSearch(with pin: MapPin) {
+        onChoose(pin)
+        search.cancel()
         query = ""
         searchFocused = false
-        onChoose(pin)
     }
 }

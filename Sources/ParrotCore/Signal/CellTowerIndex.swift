@@ -48,6 +48,7 @@ struct CellTowerIndex: Sendable {
             var previousKey = -1
             var previousEnd = 0
             for offset in stride(from: Self.headerSize, to: recordsStart, by: Self.cellSize) {
+                try Task.checkCancellation()
                 let key = Int(bytes.u32(at: offset))
                 let start = Int(bytes.u32(at: offset + 4))
                 let count = Int(bytes.u32(at: offset + 8))
@@ -112,6 +113,7 @@ struct CellTowerIndex: Sendable {
         var nearest = Double.infinity
         data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
             for row in firstRow...lastRow {
+                guard !Task.isCancelled else { return }
                 for columns in columnRanges {
                     let rowKey = row * Self.columns
                     var index = firstCell(atOrAfter: rowKey + columns.lowerBound)
@@ -121,6 +123,7 @@ struct CellTowerIndex: Sendable {
                         let first = recordsStart + cell.start * Self.recordSize
                         let end = first + cell.count * Self.recordSize
                         for offset in stride(from: first, to: end, by: Self.recordSize) {
+                            guard !Task.isCancelled else { return }
                             let lat = Double(Int32(bitPattern: bytes.u32(at: offset))) * 1e-6 * radians
                             let lon = Double(Int32(bitPattern: bytes.u32(at: offset + 4))) * 1e-6 * radians
                             let north = sin((lat - latitude) / 2)
@@ -167,57 +170,19 @@ struct CellTowerIndex: Sendable {
     static let invalidExport = ParrotError(code: "tower_invalid_export", message:
         "OpenCelliD did not provide a usable tower export. Try downloading the country again.")
 
-    struct Builder {
+    final class Builder {
         private struct Tower {
+            let key: UInt32
             let latitude: UInt32
             let longitude: UInt32
             // OpenCelliD radio identifier in the high byte, range in metres in the low 24 bits.
             let radioAndRange: UInt32
         }
 
-        private var grid: [Int: [Tower]] = [:]
-        private var towerCount = 0
+        private var towers: [Tower] = []
+        var towerCount: Int { towers.count }
 
-        mutating func appendGzip(_ url: URL, mcc: Int) throws {
-            // macOS gunzip handles the full gzip format (including headers and CRC).
-            // Stream stdout through a pipe to avoid storing a second, much larger CSV file.
-            let gunzip = Process()
-            gunzip.executableURL = URL(fileURLWithPath: "/usr/bin/gunzip")
-            gunzip.arguments = ["-c"]
-            let archive = try FileHandle(forReadingFrom: url)
-            defer { try? archive.close() }
-            gunzip.standardInput = archive
-            let pipe = Pipe()
-            gunzip.standardOutput = pipe
-            gunzip.standardError = FileHandle.nullDevice
-            try gunzip.run()
-            defer {
-                if gunzip.isRunning { gunzip.terminate() }
-                try? pipe.fileHandleForReading.close()
-                gunzip.waitUntilExit()
-            }
-
-            let previousCount = towerCount
-            var pending = Data()
-            while let chunk = try pipe.fileHandleForReading.read(upToCount: 256 * 1024), !chunk.isEmpty {
-                try Task.checkCancellation()
-                pending.append(chunk)
-                var lineStart = pending.startIndex
-                for index in pending.indices where pending[index] == 10 {
-                    appendCSVLine(pending[lineStart..<index], mcc: mcc)
-                    lineStart = index + 1
-                }
-                pending = Data(pending[lineStart...])
-                // Export rows have numeric fields and a radio label and cannot span kilobytes.
-                guard pending.count <= 8_192 else { throw CellTowerIndex.invalidExport }
-            }
-            if !pending.isEmpty { appendCSVLine(pending, mcc: mcc) }
-            gunzip.waitUntilExit()
-            try Task.checkCancellation()
-            guard gunzip.terminationStatus == 0, towerCount > previousCount else { throw CellTowerIndex.invalidExport }
-        }
-
-        private mutating func appendCSVLine(_ line: Data, mcc: Int) {
+        func appendCSVLine(_ line: some Collection<UInt8>, mcc: Int) {
             let fields = line.split(separator: 44, omittingEmptySubsequences: false)
             guard fields.count >= 9, Int(String(decoding: fields[1], as: UTF8.self)) == mcc,
                   let longitude = Double(String(decoding: fields[6], as: UTF8.self)),
@@ -233,53 +198,74 @@ struct CellTowerIndex: Sendable {
             default: radio = 0
             }
             let range = Int(String(decoding: fields[8], as: UTF8.self)) ?? 0
-            let tower = Tower(
-                latitude: UInt32(bitPattern: Int32((latitude * 1e6).rounded())),
-                longitude: UInt32(bitPattern: Int32((longitude * 1e6).rounded())),
+            let packedLatitude = Int32((latitude * 1e6).rounded())
+            let packedLongitude = Int32((longitude * 1e6).rounded())
+            let row = CellTowerIndex.row(Double(packedLatitude) / 1e6)
+            let column = CellTowerIndex.column(Double(packedLongitude) / 1e6)
+            towers.append(Tower(
+                key: UInt32(row * CellTowerIndex.columns + column),
+                latitude: UInt32(bitPattern: packedLatitude),
+                longitude: UInt32(bitPattern: packedLongitude),
                 radioAndRange: (radio << 24) | UInt32(min(0xFF_FFFF, max(0, range)))
-            )
-            let storedLatitude = Double(Int32(bitPattern: tower.latitude)) / 1e6
-            let storedLongitude = Double(Int32(bitPattern: tower.longitude)) / 1e6
-            let key = CellTowerIndex.row(storedLatitude) * CellTowerIndex.columns + CellTowerIndex.column(storedLongitude)
-            grid[key, default: []].append(tower)
-            towerCount += 1
+            ))
         }
 
         func write(to url: URL) throws {
             guard towerCount > 0, towerCount <= Int(UInt32.max) else { throw CellTowerIndex.invalidExport }
+            defer { towers.removeAll() }
+
+            // Keep parsed records packed even when an export has very few towers per cell.
+            var comparisons = 0
+            try towers.sort {
+                if comparisons.isMultiple(of: 4_096) { try Task.checkCancellation() }
+                comparisons += 1
+                return $0.key < $1.key
+            }
+            var cellCount: UInt32 = 0
+            var previousKey: UInt32?
+            for tower in towers {
+                if tower.key != previousKey {
+                    try Task.checkCancellation()
+                    cellCount += 1
+                    previousKey = tower.key
+                }
+            }
+
             try Data().write(to: url)
             let file = try FileHandle(forWritingTo: url)
             defer { try? file.close() }
-            let keys = grid.keys.sorted()
             var buffer = Data()
             buffer.appendLE(CellTowerIndex.magic)
             buffer.appendLE(CellTowerIndex.version)
-            buffer.appendLE(UInt32(keys.count))
+            buffer.appendLE(cellCount)
             buffer.appendLE(UInt32(towerCount))
             buffer.appendLE(UInt64(Date().timeIntervalSince1970))
             var start = 0
-            for key in keys {
-                try Task.checkCancellation()
-                let count = grid[key]?.count ?? 0
-                buffer.appendLE(UInt32(key))
+            while start < towers.count {
+                let key = towers[start].key
+                var end = start + 1
+                while end < towers.count, towers[end].key == key {
+                    if end.isMultiple(of: 4_096) { try Task.checkCancellation() }
+                    end += 1
+                }
+                buffer.appendLE(key)
                 buffer.appendLE(UInt32(start))
-                buffer.appendLE(UInt32(count))
-                start += count
+                buffer.appendLE(UInt32(end - start))
+                start = end
                 if buffer.count >= 64 * 1024 {
+                    try Task.checkCancellation()
                     try file.write(contentsOf: buffer)
                     buffer.removeAll(keepingCapacity: true)
                 }
             }
-            for key in keys {
-                for tower in grid[key] ?? [] {
-                    buffer.appendLE(tower.latitude)
-                    buffer.appendLE(tower.longitude)
-                    buffer.appendLE(tower.radioAndRange)
-                    if buffer.count >= 64 * 1024 {
-                        try Task.checkCancellation()
-                        try file.write(contentsOf: buffer)
-                        buffer.removeAll(keepingCapacity: true)
-                    }
+            for tower in towers {
+                buffer.appendLE(tower.latitude)
+                buffer.appendLE(tower.longitude)
+                buffer.appendLE(tower.radioAndRange)
+                if buffer.count >= 64 * 1024 {
+                    try Task.checkCancellation()
+                    try file.write(contentsOf: buffer)
+                    buffer.removeAll(keepingCapacity: true)
                 }
             }
             try file.write(contentsOf: buffer)

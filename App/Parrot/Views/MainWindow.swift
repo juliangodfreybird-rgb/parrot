@@ -68,23 +68,7 @@ struct MainWindow: View {
                     ErrorBanner(message: error.message) { model.lastError = nil }
                 }
                 if mode == .teleport || mode == .route {
-                    LocationMap(pin: mode == .teleport ? model.selectedPin : nil,
-                                phoneLocation: model.phoneLocationMarker,
-                                waypoints: mode == .route ? model.route.waypoints : [],
-                                route: model.route.playingRoute ?? (mode == .route ? model.route.plannedRoute : nil),
-                                usesCellTowerData: model.route.usesCellTowerData,
-                                travelMode: model.route.mode,
-                                previewPosition: model.route.previewPosition,
-                                destination: mapDestination, onDropPin: dropPin)
-                    .overlay(alignment: .bottomLeading) {
-                        if let activeRoute = model.route.playingRoute {
-                            RouteHUD(route: model.route, mode: activeRoute.mode, compact: true)
-                                .fixedSize()
-                                .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
-                                .padding(.leading, 12)
-                                .padding(.bottom, 28)
-                        }
-                    }
+                    locationMap
                 } else {
                     ContentUnavailableView {
                         Label(mode.rawValue, systemImage: mode.symbol)
@@ -214,6 +198,31 @@ struct MainWindow: View {
             }
         } else {
             Label(model.phoneDescription, systemImage: "iphone")
+        }
+    }
+
+    private var locationMap: some View {
+        let route = model.route
+        let editingRoute = mode == .route
+        return LocationMap(pin: editingRoute ? nil : model.selectedPin,
+                           phoneLocation: model.phoneLocationMarker,
+                           waypoints: editingRoute ? route.waypoints : [],
+                           route: editingRoute ? route.displayedRoute : route.playingRoute,
+                           isPlanning: editingRoute && route.isPlanning,
+                           canDragWaypoints: editingRoute && route.canEdit,
+                           onDragWaypoint: route.relocate(_:to:),
+                           usesCellTowerData: route.usesCellTowerData,
+                           travelMode: route.mode,
+                           previewPosition: route.previewPosition,
+                           destination: mapDestination, onDropPin: dropPin)
+        .overlay(alignment: .bottomLeading) {
+            if let activeRoute = route.playingRoute {
+                RouteHUD(route: route, mode: activeRoute.mode, compact: true)
+                    .fixedSize()
+                    .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
+                    .padding(.leading, 12)
+                    .padding(.bottom, 28)
+            }
         }
     }
 

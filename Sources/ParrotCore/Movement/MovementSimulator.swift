@@ -10,6 +10,9 @@ public struct MovementSimulator: Sendable {
         var distance = 0.0
         var reversed = false
         var finished = false
+        var pass: UInt64 = 0
+        var nextControl = 0
+        var waitRemaining = 0.0
     }
 
     private var settings: MovementSettings
@@ -22,6 +25,8 @@ public struct MovementSimulator: Sendable {
     private let acceleration: Double
     private let deceleration: Double
     private let driftDeviation: Double
+    private let driverStyle: Double
+    private let trafficSeed: UInt64
     private var motion = Motion()
     private var noise = Noise()
     private var random: SplitMix64
@@ -35,6 +40,9 @@ public struct MovementSimulator: Sendable {
         speedMultiplier = Self.multiplier(for: settings.speedPercent)
         mode = route.mode
         random = SplitMix64(state: seed)
+        trafficSeed = seed ^ 0xBF58476D1CE4E5B9
+        var driverRandom = SplitMix64(state: seed ^ 0x9E3779B97F4A7C15)
+        driverStyle = driverRandom.uniform()
         switch route.mode {
         case .walk: (acceleration, deceleration, driftDeviation) = (0.5, 0.5, 2.5)
         case .bike: (acceleration, deceleration, driftDeviation) = (1.0, 1.0, 2.5)
@@ -46,9 +54,12 @@ public struct MovementSimulator: Sendable {
         end = path.last(where: \.isValid) ?? start
         let cruiseLimit = route.mode.defaultSpeedMps * 1.09
         var legs: [MovementTrack.Leg] = []
+        var boundaries = [0]
         let segments = route.segments.sorted { $0.startIndex < $1.startIndex }
         var segmentIndex = 0
+        var passLength = 0.0
         for index in path.indices.dropLast() {
+            defer { boundaries.append(legs.count) }
             let a = path[index]
             let b = path[index + 1]
             guard a.isValid, b.isValid else { continue }
@@ -59,14 +70,33 @@ public struct MovementSimulator: Sendable {
             }
             let segment = segmentIndex < segments.count && segments[segmentIndex].startIndex <= index
                 ? segments[segmentIndex] : nil
-            var speed = route.mode == .drive ? route.mode.defaultSpeedMps : cruiseLimit
-            if route.mode == .drive, let typical = segment?.typicalSpeedMps, typical.isFinite, typical > 0 {
-                speed = typical
+            var speed = cruiseLimit
+            if route.mode == .drive {
+                if let limit = segment?.speedLimitMps, limit.isFinite, limit > 0 {
+                    speed = limit + (segment?.isMajorRoad == true ? MovementTrack.maximumDrivingOverage : 0)
+                } else if let typical = segment?.typicalSpeedMps, typical.isFinite, typical > 0 {
+                    speed = typical
+                } else {
+                    speed = route.mode.defaultSpeedMps
+                }
             }
             legs.append(MovementTrack.Leg(start: a, end: b, length: length, cruiseSpeed: speed, segment: segment))
+            passLength += length
         }
 
-        let passLength = legs.reduce(0) { $0 + $1.length }
+        var controlsAtBoundary: [Int: TrafficControl.Kind] = [:]
+        for control in route.trafficControls {
+            guard boundaries.indices.contains(control.pathIndex) else { continue }
+            switch (mode, control.kind) {
+            case (.walk, .stopSign), (.bike, .pedestrianCrossing), (.drive, .pedestrianCrossing):
+                continue
+            default: break
+            }
+            let boundary = boundaries[control.pathIndex]
+            if controlsAtBoundary[boundary] == nil || control.kind == .trafficSignal {
+                controlsAtBoundary[boundary] = control.kind
+            }
+        }
         let seamLength = MovementGeodesy.distance(from: end, to: start)
         let closed = settings.repeatMode == .loop && !legs.isEmpty && seamLength <= 30
         // Close nearby endpoints with a short connector so repeating never teleports.
@@ -76,12 +106,13 @@ public struct MovementSimulator: Sendable {
         }
         forward = MovementTrack(
             legs: legs, mode: route.mode, deceleration: deceleration, closed: closed, passLength: passLength,
-            speedMultiplier: speedMultiplier
+            speedMultiplier: speedMultiplier, controlsAtBoundary: controlsAtBoundary
         )
         if settings.repeatMode != .once && !closed && !legs.isEmpty {
             reverse = MovementTrack(
                 legs: legs.reversed().map(\.reversed), mode: route.mode, deceleration: deceleration,
-                closed: false, passLength: passLength, speedMultiplier: speedMultiplier
+                closed: false, passLength: passLength, speedMultiplier: speedMultiplier,
+                controlsAtBoundary: Dictionary(uniqueKeysWithValues: controlsAtBoundary.map { (legs.count - $0.key, $0.value) })
             )
         } else {
             reverse = nil
@@ -150,14 +181,26 @@ public struct MovementSimulator: Sendable {
         var time = duration
         while time > 1e-12 {
             let track = motion.reversed ? (reverse ?? forward) : forward
+            if motion.waitRemaining > 0 {
+                let waiting = min(time, motion.waitRemaining)
+                motion.waitRemaining -= waiting
+                time -= waiting
+                if motion.waitRemaining > 0 { break }
+            }
+            if motion.position == track.length {
+                if finishPass(&motion) { break }
+                continue
+            }
+            if time <= 1e-12 { break }
+
             let edge = track.edge(at: motion.position)
             let remaining = edge.endDistance - motion.position
-            let nominalSpeed = mode == .drive ? edge.leg.cruiseSpeed : mode.defaultSpeedMps
-            let preferred = min(edge.leg.cruiseSpeed, nominalSpeed * (1 + variation)) * speedMultiplier
+            let preferred = preferredSpeed(on: edge.leg, variation: variation)
+            let endSpeed = brakingSpeed(on: track, at: edge, motion: motion, variation: variation)
             let speed = motion.speed
             var rate = min(acceleration, max(-deceleration, (preferred - speed) / 0.75))
             var eventDistance = remaining
-            let brakingMargin = remaining - (speed * speed - edge.endSpeed * edge.endSpeed) / (2 * deceleration)
+            let brakingMargin = remaining - (speed * speed - endSpeed * endSpeed) / (2 * deceleration)
             let tolerance = min(1e-8, remaining * 1e-7)
 
             // During a constant acceleration phase, v² changes linearly with distance.
@@ -188,20 +231,80 @@ public struct MovementSimulator: Sendable {
             }
 
             motion.position = edge.endDistance
-            if motion.position == track.length {
-                if settings.repeatMode == .once {
-                    motion.speed = 0
-                    motion.finished = true
-                    break
+            if motion.nextControl < track.controls.count {
+                let control = track.controls[motion.nextControl]
+                if control.distance == motion.position {
+                    motion.nextControl += 1
+                    let decision = control.decision(mode: mode, seed: trafficSeed, pass: motion.pass)
+                    if decision.wait > 0 {
+                        motion.speed = 0
+                        motion.waitRemaining = decision.wait
+                    }
                 }
-                if reverse != nil {
-                    motion.speed = 0
-                    motion.reversed.toggle()
-                }
-                motion.position = 0
             }
+            if motion.position == track.length && motion.waitRemaining == 0 && finishPass(&motion) { break }
         }
         return motion
+    }
+
+    private func finishPass(_ motion: inout Motion) -> Bool {
+        if settings.repeatMode == .once {
+            motion.speed = 0
+            motion.finished = true
+            return true
+        }
+        if reverse != nil {
+            motion.speed = 0
+            motion.reversed.toggle()
+        }
+        motion.position = 0
+        motion.nextControl = 0
+        motion.pass &+= 1
+        return false
+    }
+
+    private func preferredSpeed(on leg: MovementTrack.Leg, variation: Double) -> Double {
+        if mode == .drive, let limit = leg.drivingLimit {
+            let style = min(1, max(0, driverStyle + 3 * variation))
+            let speed = leg.segment?.isMajorRoad == true
+                ? limit + MovementTrack.maximumDrivingOverage * style
+                : limit * (0.9 + 0.1 * style)
+            return speed * speedMultiplier
+        }
+        let nominalSpeed = mode == .drive ? leg.cruiseSpeed : mode.defaultSpeedMps
+        return min(leg.cruiseSpeed, nominalSpeed * (1 + variation)) * speedMultiplier
+    }
+
+    private func brakingSpeed(on track: MovementTrack, at edge: MovementTrack.Edge,
+                              motion: Motion, variation: Double) -> Double {
+        let stoppingDistance = motion.speed * motion.speed / (2 * deceleration)
+        // Include nearby downstream controls even if the first light is green. Keep
+        // enough distance in reserve for acceleration before the next physics step.
+        let lookAhead = motion.position + max(25, stoppingDistance + 2 * motion.speed + 5)
+        var limit = edge.endSpeed
+
+        func considerControls(from index: Int, offset: Double, pass: UInt64) {
+            for control in track.controls[index...] {
+                let distance = control.distance + offset
+                if distance > lookAhead { break }
+                let decision = control.decision(mode: mode, seed: trafficSeed, pass: pass)
+                let speed: Double
+                if decision.wait > 0 {
+                    speed = 0
+                } else if let fraction = decision.speedFraction {
+                    speed = preferredSpeed(on: track.edges[control.endEdgeIndex].leg, variation: variation) * fraction
+                } else {
+                    continue
+                }
+                limit = min(limit, sqrt(speed * speed + 2 * deceleration * max(0, distance - edge.endDistance)))
+            }
+        }
+
+        considerControls(from: motion.nextControl, offset: 0, pass: motion.pass)
+        if track.closed, lookAhead > track.length {
+            considerControls(from: 0, offset: track.length, pass: motion.pass &+ 1)
+        }
+        return limit
     }
 
     private func edge(for motion: Motion) -> MovementTrack.Edge? {
@@ -212,38 +315,51 @@ public struct MovementSimulator: Sendable {
     private func coordinate(for motion: Motion, edge: MovementTrack.Edge?) -> Coordinate {
         if motion.finished { return end }
         guard let edge else { return start }
+        if motion.position == edge.endDistance { return edge.leg.end }
         return MovementGeodesy.destination(
             from: edge.leg.start, bearing: edge.leg.departureHeading, distance: motion.position - edge.startDistance
         )
     }
 
-    private func reportedCoordinate(at onPath: Coordinate, noise: Noise) -> Coordinate {
+    private func heading(for motion: Motion, at onPath: Coordinate, edge: MovementTrack.Edge?) -> Double {
+        guard let edge else { return 0 }
+        return motion.finished || onPath == edge.leg.end
+            ? edge.leg.arrivalHeading : MovementGeodesy.bearing(from: onPath, to: edge.leg.end)
+    }
+
+    private func reportedCoordinate(at onPath: Coordinate, heading: Double, noise: Noise) -> Coordinate {
         guard settings.gpsWobble else { return onPath }
         let multiplier = signal.wobbleMultiplier
-        return MovementGeodesy.offset(from: onPath, east: noise.east * multiplier, north: noise.north * multiplier)
+        let east = noise.east * multiplier
+        let north = noise.north * multiplier
+        guard mode == .drive else { return MovementGeodesy.offset(from: onPath, east: east, north: north) }
+
+        let radians = heading * .pi / 180
+        let headingEast = sin(radians)
+        let headingNorth = cos(radians)
+        let along = min(8, max(-8, east * headingEast + north * headingNorth))
+        let across = min(3, max(-3, east * headingNorth - north * headingEast))
+        return MovementGeodesy.offset(from: onPath, east: along * headingEast + across * headingNorth,
+                                     north: along * headingNorth - across * headingEast)
     }
 
     private mutating func updateSignal(at tick: Int) {
         let edge = edge(for: motion)
         signal.advance(to: tick, setting: settings.signal, estimate: edge?.leg.segment?.signalEstimate)
-        let fix = reportedCoordinate(at: coordinate(for: motion, edge: edge), noise: noise)
+        let onPath = coordinate(for: motion, edge: edge)
+        let fix = reportedCoordinate(at: onPath, heading: heading(for: motion, at: onPath, edge: edge), noise: noise)
         signal.captureFix(at: tick, coordinate: fix)
     }
 
     private func sample(motion: Motion, noise: Noise) -> MovementSample {
         let edge = edge(for: motion)
         let onPath = coordinate(for: motion, edge: edge)
-        var heading = 0.0
-        var progress = motion.finished ? 1.0 : 0.0
-        if let edge {
-            heading = motion.finished || onPath == edge.leg.end
-                ? edge.leg.arrivalHeading : MovementGeodesy.bearing(from: onPath, to: edge.leg.end)
-            if !motion.finished { progress = min(1, motion.position / forward.passLength) }
-        }
+        let heading = heading(for: motion, at: onPath, edge: edge)
+        let progress = motion.finished ? 1 : edge.map { _ in min(1, motion.position / forward.passLength) } ?? 0
 
         let held = signal.heldFix(at: elapsed)
         return MovementSample(
-            onPath: onPath, reported: held ?? reportedCoordinate(at: onPath, noise: noise),
+            onPath: onPath, reported: held ?? reportedCoordinate(at: onPath, heading: heading, noise: noise),
             speedMps: motion.speed, headingDegrees: heading, progress: progress,
             distanceCoveredMeters: motion.distance, elapsed: elapsed, finished: motion.finished,
             speedLimitMps: edge?.leg.segment?.speedLimitMps, signalLevel: signal.level, lagging: held != nil
@@ -251,7 +367,8 @@ public struct MovementSimulator: Sendable {
     }
 
     private func nextNoise(using random: inout SplitMix64) -> Noise {
-        let speed = Noise.step(noise.speed, deviation: 0.045, correlationTime: 8, using: &random)
+        let usesLimit = mode == .drive && edge(for: motion)?.leg.drivingLimit != nil
+        let speed = Noise.step(noise.speed, deviation: 0.045, correlationTime: usesLimit ? 35 : 8, using: &random)
 
         let east = Noise.step(noise.east, deviation: driftDeviation, correlationTime: 12, using: &random)
         let north = Noise.step(noise.north, deviation: driftDeviation, correlationTime: 12, using: &random)

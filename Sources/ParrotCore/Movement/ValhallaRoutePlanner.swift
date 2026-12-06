@@ -47,6 +47,7 @@ private let routeTooLong = ParrotError(code: "invalid_route", message:
 public struct ValhallaRoutePlanner: RoutePlanner {
     private let baseURL: URL
     private let session: URLSession
+    private let usesMPH: Bool
 
     private static let routingSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -55,32 +56,59 @@ public struct ValhallaRoutePlanner: RoutePlanner {
         return URLSession(configuration: configuration)
     }()
 
-    public init(baseURL: URL = URL(string: "https://valhalla1.openstreetmap.de")!, session: URLSession? = nil) {
+    public init(baseURL: URL = URL(string: "https://valhalla1.openstreetmap.de")!,
+                session: URLSession? = nil, locale: Locale = .current) {
         self.baseURL = baseURL
         self.session = session ?? Self.routingSession
+        usesMPH = locale.measurementSystem != .metric
     }
 
     public func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
         let points = try validWaypoints(waypoints)
         let trip = await fetchTrip(mode: mode, points: points)
         try checkPlanningCancellation()
-        if let trip, let route = try roadRoute(trip: trip, mode: mode, waypoints: points) {
+        if let trip, let routed = try roadRoute(trip: trip, mode: mode, waypoints: points) {
+            let trace = await fetchTrace(mode: mode, shape: routed.shape)
+            try checkPlanningCancellation()
+            let route = trace?.enrich(routed.route, routedShape: routed.shape, usesMPH: usesMPH,
+                                      pointLimit: maximumRoutePoints) ?? routed.route
+            try checkPlanningCancellation()
             return route
         }
         return try makeRoute(mode: mode, waypoints: points, shape: points, segments: [], source: .straightLine)
     }
 
     private func fetchTrip(mode: TravelMode, points: [Coordinate]) async -> RouteResponse.Trip? {
+        let response: RouteResponse? = await post("route", body: RouteRequest(mode: mode, waypoints: points))
+        return response?.trip
+    }
+
+    private func fetchTrace(mode: TravelMode, shape: [Coordinate]) async -> ValhallaTraceAttributes? {
+        guard !Task.isCancelled else { return nil }
+        let body = ValhallaTraceRequest(mode: mode, encoded_polyline: Polyline6.encode(shape))
+        return await withTaskGroup(of: ValhallaTraceAttributes?.self) { group in
+            group.addTask { await post("trace_attributes", body: body) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(10))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func post<Response: Decodable>(_ endpoint: String, body: some Encodable) async -> Response? {
         do {
-            var request = URLRequest(url: baseURL.appendingPathComponent("route"), timeoutInterval: 10)
+            var request = URLRequest(url: baseURL.appendingPathComponent(endpoint), timeoutInterval: 10)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("Parrot/0.2 (open-source location simulator)", forHTTPHeaderField: "User-Agent")
-            request.httpBody = try JSONEncoder().encode(RouteRequest(mode: mode, waypoints: points))
+            request.httpBody = try JSONEncoder().encode(body)
             guard !Task.isCancelled else { return nil }
             let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
             guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-            return try JSONDecoder().decode(RouteResponse.self, from: data).trip
+            return try JSONDecoder().decode(Response.self, from: data)
         } catch {
             return nil
         }
@@ -88,7 +116,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
 
     private func roadRoute(
         trip: RouteResponse.Trip, mode: TravelMode, waypoints: [Coordinate]
-    ) throws(ParrotError) -> PlannedRoute? {
+    ) throws(ParrotError) -> (route: PlannedRoute, shape: [Coordinate])? {
         guard trip.status == nil || trip.status == 0 else { return nil }
         var shape: [Coordinate] = []
         var segments: [RouteSegment] = []
@@ -119,6 +147,8 @@ public struct ValhallaRoutePlanner: RoutePlanner {
         guard let first = shape.first, let last = shape.last,
               let start = waypoints.first, let end = waypoints.last else { return nil }
 
+        let routedShape = shape
+
         // Preserve the routed geometry when Valhalla snaps a waypoint to a distant road.
         // A difference within polyline6 rounding precision needs no connector.
         if MovementGeodesy.distance(from: start, to: first) <= 0.1 {
@@ -138,7 +168,8 @@ public struct ValhallaRoutePlanner: RoutePlanner {
         }
 
         guard shape.count <= maximumRoutePoints else { return nil }
-        return try makeRoute(mode: mode, waypoints: waypoints, shape: shape, segments: segments, source: .roads)
+        let route = try makeRoute(mode: mode, waypoints: waypoints, shape: shape, segments: segments, source: .roads)
+        return (route, routedShape)
     }
 }
 
@@ -240,12 +271,8 @@ private struct RouteRequest: Encodable {
                 type: index == 0 || index == waypoints.count - 1 ? "break" : "through"
             )
         }
-        switch mode {
-        case .walk: costing = "pedestrian"
-        case .bike: costing = "bicycle"
-        case .drive: costing = "auto"
-        }
-        costing_options = mode == .bike ? ["bicycle": ["bicycle_type": "Hybrid"]] : nil
+        costing = mode.valhallaCosting
+        costing_options = mode.valhallaCostingOptions
     }
 }
 
