@@ -3,6 +3,7 @@ import SwiftUI
 
 struct RouteTab: View {
     let session: PhoneSession
+    let library: LibraryModel
     @Binding var plannedRoute: PlannedRoute?
     let pin: Coordinate?
 

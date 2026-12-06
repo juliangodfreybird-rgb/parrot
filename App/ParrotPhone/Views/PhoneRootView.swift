@@ -43,6 +43,9 @@ struct PhoneRootView: View {
     @State private var draftRoute: PlannedRoute?
     @State private var draftWander: WanderArea?
     @State private var draftHouse: HouseArea?
+    // Shared with the Mac app's code: Saved items (Route/Wander/House) and the Wander/House editors.
+    @State private var library = LibraryModel(gpx: GPX())
+    @State private var ambient = AmbientModel()
 
     private enum Modal: String, Identifiable {
         case settings, setup, goHome
@@ -163,11 +166,11 @@ struct PhoneRootView: View {
                             showsDetails: detent != Self.small,
                             onChoose: selectPlace, onSearchFocus: expandDetails)
             case .route:
-                RouteTab(session: session, plannedRoute: $draftRoute, pin: pin?.coordinate)
+                RouteTab(session: session, library: library, plannedRoute: $draftRoute, pin: pin?.coordinate)
             case .wander:
-                WanderTab(session: session, area: $draftWander, pin: pin?.coordinate)
+                WanderTab(session: session, ambient: ambient, library: library, area: $draftWander, pin: pin?.coordinate)
             case .house:
-                HouseTab(session: session, area: $draftHouse, pin: pin?.coordinate)
+                HouseTab(session: session, ambient: ambient, library: library, area: $draftHouse, pin: pin?.coordinate)
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)

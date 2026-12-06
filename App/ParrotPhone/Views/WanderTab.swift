@@ -3,6 +3,8 @@ import SwiftUI
 
 struct WanderTab: View {
     let session: PhoneSession
+    let ambient: AmbientModel
+    let library: LibraryModel
     @Binding var area: WanderArea?
     let pin: Coordinate?
 
