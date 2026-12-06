@@ -12,8 +12,19 @@ wander around a town or park, or act out a day at a house.
 
 ## Install
 
-Use the zip or dmg you were given and run `scripts/install-parrot.sh`, or drag
-`Parrot.app` to `/Applications`. Keep it in `/Applications`.
+1. Open the `Parrot-1.0.dmg` you were given and drag **Parrot** onto
+   **Applications** (or unzip `Parrot-1.0.zip` and move `Parrot.app` into
+   `/Applications`). Keep it in `/Applications`.
+2. The first time you open it, macOS says it can't verify the app, because
+   Parrot is free and not notarized by Apple. To allow it:
+   - macOS 15 or later: open Parrot once, then go to **System Settings →
+     Privacy & Security**, scroll down and click **Open Anyway**.
+   - macOS 14: right-click Parrot in Applications and choose **Open**.
+   - Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Parrot.app`
+3. Only do this for a copy you got directly from someone you trust.
+
+Building from source? `scripts/build-release.sh` makes the zip and dmg in
+`dist/`, and `scripts/install-parrot.sh` installs `dist/Parrot.app` for you.
 
 On first launch choose **Set up iPhone connection**. macOS asks for your Mac
 password once. Parrot then downloads a pinned Python and connection tools (this

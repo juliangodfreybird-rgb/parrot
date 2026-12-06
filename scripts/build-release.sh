@@ -13,8 +13,17 @@ xcodegen generate
 rm -rf "$DD" "$DIST"
 mkdir -p "$DIST"
 xcodebuild -project Parrot.xcodeproj -scheme Parrot -configuration Release \
-  -derivedDataPath "$DD" -destination 'platform=macOS' build | tail -n 5
+  -derivedDataPath "$DD" -destination 'generic/platform=macOS' \
+  ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO build | tail -n 5
 [ -d "$APP" ] || { echo "Build failed: $APP missing" >&2; exit 1; }
+ARCHS_BUILT="$(lipo -archs "$APP/Contents/MacOS/Parrot")"
+case " $ARCHS_BUILT " in
+  *" arm64 "*) ;; *) echo "Build is missing arm64 (got: $ARCHS_BUILT)" >&2; exit 1 ;;
+esac
+case " $ARCHS_BUILT " in
+  *" x86_64 "*) ;; *) echo "Build is missing x86_64 for Intel Macs (got: $ARCHS_BUILT)" >&2; exit 1 ;;
+esac
+echo "Architectures: $ARCHS_BUILT"
 
 # Ad-hoc sign (no hardened runtime: the app launches a Python child process).
 codesign --force --deep --sign - "$APP"
