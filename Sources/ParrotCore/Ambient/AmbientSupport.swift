@@ -5,6 +5,8 @@ struct AmbientPlanRequest: Sendable, Equatable {
     let id: Int
     let mode: TravelMode
     let waypoints: [Coordinate]
+
+    var straightRoute: PlannedRoute { AmbientRoutes.straight(mode: mode, points: waypoints) }
 }
 
 /// An open-ended movement generator that RoutePlayer drives with the same tick,

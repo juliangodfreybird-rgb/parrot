@@ -150,6 +150,37 @@ struct AmbientWanderTests {
         #expect(Double(changes) < Double(lingering) * 0.05, "\(changes) of \(lingering)")
     }
 
+    @Test func restingRefixStaysWithinTheAllowedCircle() throws {
+        let radius = 100.0
+        let limit = radius * (1 + WanderSource.strayAllowance)
+        let edge = MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: limit - 0.01)
+        let favorite = FavoriteSpot(coordinate: MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: 95),
+                                    weight: 5)
+        let source = try WanderSource(area: area(radius: radius, mode: .bike, favorites: [favorite]),
+                                      settings: .init(gpsWobble: false, signal: .manual(.four)), seed: 2,
+                                      start: Date(timeIntervalSince1970: 1_700_000_000), hasPlanner: true)
+        _ = source.advance(by: 0)
+        let request = try #require(source.takeRequest())
+        try #require(request.waypoints.last == favorite.coordinate)
+        source.deliver(.success(AmbientRoutes.straight(mode: request.mode, from: wanderCenter, to: edge)), request: request.id)
+
+        var atRest = source.advance(by: 1)
+        for _ in 0..<120 where source.activity?.kind != .lingering { atRest = source.advance(by: 1) }
+        try #require(source.activity?.kind == .lingering)
+        try #require(atRest.onPath == edge)
+        source.update(settings: .init(gpsWobble: true, signal: .manual(.four)))
+
+        // With this seed the first re-fix points outward, before the first shuffle.
+        var refixed = false
+        for _ in 0..<120 {
+            let sample = source.advance(by: 1)
+            #expect(sample.onPath == edge)
+            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.reported) <= limit)
+            refixed = refixed || sample.reported != atRest.reported
+        }
+        #expect(refixed)
+    }
+
     @Test func favouritesOutsideTheCircleAreIgnored() throws {
         let outside = FavoriteSpot(coordinate: MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: 900), name: "Far", weight: 5)
         let harness = try WanderHarness(area: area(radius: 300, favorites: [outside]), seed: 4, hasPlanner: false)

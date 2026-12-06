@@ -50,6 +50,22 @@ struct FixedSignalEstimator: SignalEstimator {
     }
 }
 
+private actor BlockingLegSignalEstimator: SignalEstimator {
+    private var pending: CheckedContinuation<Void, Never>?
+    var isAnnotatingLeg: Bool { pending != nil }
+
+    func annotate(_ route: PlannedRoute) async -> PlannedRoute {
+        guard route.distanceMeters > 0 else { return route }
+        await withCheckedContinuation { pending = $0 }
+        return route
+    }
+
+    func release() {
+        pending?.resume()
+        pending = nil
+    }
+}
+
 final class TestNow: @unchecked Sendable {
     private let lock = NSLock()
     private var value = Duration.zero
@@ -246,6 +262,70 @@ struct AmbientPlayerTests {
         #expect(await planner.requests == 2)
         #expect(await planner.maxActive == 1)
         await planner.releaseAll()
+        await player.stop()
+    }
+
+    @Test func aPlannerThatNeverReturnsLetsTheNextSessionWanderOffline() async throws {
+        let planner = BlockingPlanner()
+        defer { Task { await planner.releaseAll() } }
+        let now = TestNow()
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: MovementLocationFake(), planner: planner, seed: 6,
+                                 realNow: { now.now() }, plannerTimeout: .milliseconds(500)) { clock.yield($0) }
+        let plan = AmbientPlan.wander(WanderArea(center: wanderCenter, radiusMeters: 400))
+        let target = PlaybackTarget.preview(timeScale: 1)
+        var driver = ticks.makeAsyncIterator()
+        await player.startAmbient(plan, settings: .init(gpsWobble: false), target: target)
+        _ = try #require(await driver.next())
+        try await waitUntil { await planner.active == 1 }
+        await player.stop()
+
+        now.advance(.seconds(19))
+        await player.startAmbient(plan, settings: .init(gpsWobble: false), target: target)
+        let second = try #require(await driver.next())
+        var samples = player.samples.makeAsyncIterator()
+        try await drive(second, ticks: 20)
+        #expect(await samples.next()?.distanceCoveredMeters == 0)
+
+        now.advance(.seconds(1))
+        try await waitUntil {
+            guard await second() else { return false }
+            return (await samples.next()?.distanceCoveredMeters ?? 0) > 1
+        }
+        #expect(await planner.active == 1)
+        #expect(await planner.requests == 1)
+        await player.stop()
+
+        // If the old call ever returns, road planning can resume at the next opportunity.
+        await planner.releaseAll()
+        await player.startAmbient(plan, settings: .init(gpsWobble: false), target: .preview(timeScale: 100))
+        let third = try #require(await driver.next())
+        try await waitUntil {
+            _ = await third()
+            return await planner.requests == 2
+        }
+        #expect(await planner.maxActive == 1)
+        await player.stop()
+    }
+
+    @Test func thePlannerDeadlineAlsoCoversSignalAnnotation() async throws {
+        let estimator = BlockingLegSignalEstimator()
+        defer { Task { await estimator.release() } }
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: MovementLocationFake(), planner: StraightLineRoutePlanner(), seed: 6,
+                                 signalEstimator: estimator, plannerTimeout: .seconds(3)) { clock.yield($0) }
+        await player.startAmbient(.wander(WanderArea(center: wanderCenter, radiusMeters: 400)),
+                                  settings: .init(gpsWobble: false), target: .preview(timeScale: 1))
+        var driver = ticks.makeAsyncIterator()
+        let tick = try #require(await driver.next())
+        try await waitUntil { await estimator.isAnnotatingLeg }
+        try #require(await estimator.isAnnotatingLeg)
+        var samples = player.samples.makeAsyncIterator()
+        try await waitUntil {
+            guard await tick() else { return false }
+            return (await samples.next()?.distanceCoveredMeters ?? 0) > 1
+        }
+        #expect(await estimator.isAnnotatingLeg)
         await player.stop()
     }
 

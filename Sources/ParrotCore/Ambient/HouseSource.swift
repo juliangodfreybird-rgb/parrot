@@ -243,12 +243,12 @@ final class HouseSource: AmbientSource {
 
     func advance(by dt: TimeInterval) -> MovementSample {
         if dt.isFinite && dt > 0 { clock += dt }
-        var sample = motion.advance(by: dt, clock: clock)
         let night = bedroom != nil && Self.isNight(at: now, longitude: longitude)
         // At night: a re-fix only every 20-60 minutes, at most ~2 m, and no weak-signal extras.
         motion.refixInterval = night ? 1_200...3_600 : day.refix
         motion.refixMeters = night ? 0.5...2 : day.refixMeters
         motion.weakSignalSensitive = !night
+        var sample = motion.advance(by: dt, clock: clock)
         let here = plane.local(sample.onPath)
         switch phase {
         case .sleeping(let nextShuffle):

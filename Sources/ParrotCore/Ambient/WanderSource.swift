@@ -122,6 +122,12 @@ final class WanderSource: AmbientSource {
             }
         }
         ensurePlanning()
+        let limit = reportLimit
+        if MovementGeodesy.distance(from: area.center, to: sample.reported) > limit {
+            let bearing = MovementGeodesy.bearing(from: area.center, to: sample.reported)
+            // Allow for roundoff when measuring the projected point again.
+            sample.reported = MovementGeodesy.destination(from: area.center, bearing: bearing, distance: limit - 0.000_001)
+        }
         sample.finished = false
         sample.progress = 0
         return sample
@@ -269,10 +275,12 @@ final class WanderSource: AmbientSource {
         MovementGeodesy.distance(from: area.center, to: point) <= area.radiusMeters
     }
 
+    private var reportLimit: Double { area.radiusMeters * (1 + Self.strayAllowance) }
+
     /// Rejects legs that wander well outside the circle or are absurdly long.
     private func accepts(_ route: PlannedRoute) -> Bool {
         guard route.path.count >= 2, route.path.allSatisfy(\.isValid) else { return false }
-        let limit = area.radiusMeters * (1 + Self.strayAllowance)
+        let limit = reportLimit
         guard route.path.allSatisfy({ MovementGeodesy.distance(from: area.center, to: $0) <= limit }) else { return false }
         return route.distanceMeters <= legLimit * 3
     }

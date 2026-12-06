@@ -193,6 +193,32 @@ struct AmbientHouseTests {
         zip(samples, samples.dropFirst()).filter { $0.0.reported != $0.1.reported }.count
     }
 
+    @Test(arguments: [1, 5])
+    func firstDaytimeRestUsesTheActivityLevel(level: Int) throws {
+        let day = HouseSource.dayBehaviour(level: level)
+        let source = try HouseSource(area: HouseArea(outline: rectOutline, activityLevel: level),
+                                     settings: .init(gpsWobble: true, signal: .manual(.four)), seed: 8,
+                                     start: houseTime(hour: 12))
+        let initial = source.advance(by: 0)
+        let samples = run(source, seconds: day.refix.upperBound)
+        let firstRefix = try #require(samples.first { $0.reported != initial.reported })
+        #expect(day.refix.contains(firstRefix.elapsed))
+        #expect(firstRefix.onPath == initial.onPath)
+        #expect(MovementGeodesy.distance(from: firstRefix.onPath, to: firstRefix.reported) <= day.refixMeters.upperBound + 0.001)
+    }
+
+    @Test func firstNighttimeRestUsesTheNightIntervalEvenWithWeakSignal() throws {
+        let area = HouseArea(outline: rectOutline, bedroom: houseCorner(5, 4), activityLevel: 5)
+        let source = try HouseSource(area: area, settings: .init(gpsWobble: true, signal: .manual(.one)),
+                                     seed: 8, start: houseTime(hour: 23))
+        let initial = source.advance(by: 0)
+        let samples = run(source, seconds: 3_600)
+        let firstRefix = try #require(samples.first { $0.reported != initial.reported })
+        #expect((1_200...3_600).contains(firstRefix.elapsed))
+        #expect(firstRefix.onPath == initial.onPath)
+        #expect(MovementGeodesy.distance(from: firstRefix.onPath, to: firstRefix.reported) <= 2.001)
+    }
+
     @Test func daytimeActivityRisesWithTheLevel() throws {
         var averages: [Double] = []
         for level in 1...5 {

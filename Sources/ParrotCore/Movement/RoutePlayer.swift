@@ -61,6 +61,7 @@ public actor RoutePlayer: RoutePlaying {
     private let realNow: @Sendable () -> Duration
     /// Real-time minimum between Wander planner requests, kept across sessions.
     static let minimumPlannerGap = Duration.seconds(20)
+    private let plannerTimeout: Duration
     private var lastPlannerRequest: Duration?
     private var planSerial = 0
     /// Ambient sessions only write when the reported point changes (plus a slow keep-alive).
@@ -68,7 +69,8 @@ public actor RoutePlayer: RoutePlaying {
     private var lastWrittenReport: (coordinate: Coordinate, at: Duration)?
     private let activityContinuation: AsyncStream<AmbientActivity?>.Continuation
     private var ambient: (any AmbientSource)?
-    private var planTask: Task<Void, Never>?
+    private var planDeadlineTask: Task<Void, Never>?
+    private var plannerWork: Task<Void, Never>?
     private var lastActivity: AmbientActivity?
     private var ambientStart: Date?
     private let sampleContinuation: AsyncStream<MovementSample>.Continuation
@@ -100,10 +102,12 @@ public actor RoutePlayer: RoutePlaying {
 
     init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
          signalEstimator: (any SignalEstimator)? = nil, realNow: (@Sendable () -> Duration)? = nil,
+         plannerTimeout: Duration = .seconds(20),
          previewClock: @escaping @Sendable (@escaping @Sendable () async -> Bool) async -> Void) {
         self.locationService = locationService
         self.planner = planner
         self.signalEstimator = signalEstimator
+        self.plannerTimeout = plannerTimeout
         if let realNow {
             self.realNow = realNow
         } else {
@@ -122,7 +126,8 @@ public actor RoutePlayer: RoutePlaying {
     deinit {
         delivery.revokeOutstanding()
         driver?.cancel()
-        planTask?.cancel()
+        planDeadlineTask?.cancel()
+        plannerWork?.cancel()
         activityContinuation.finish()
         sampleContinuation.finish()
         stateContinuation.finish()
@@ -512,8 +517,8 @@ public actor RoutePlayer: RoutePlaying {
         generation = nil
         simulator = nil
         ambient = nil
-        // Cancelled, but kept until it ends so a new request never overlaps it.
-        planTask?.cancel()
+        // The deadline stays armed, and the worker keeps its slot until it actually returns.
+        plannerWork?.cancel()
         publishActivity(nil)
         delivery.revokeOutstanding()
         acknowledgedSession = nil
@@ -537,17 +542,32 @@ public actor RoutePlayer: RoutePlaying {
     private func afterAmbientAdvance(id: UUID) {
         guard let ambient else { return }
         publishActivity(ambient.activity)
-        guard planTask == nil, let planner else { return }
+        guard planDeadlineTask == nil, let planner else { return }
         // Real-time gate: the source keeps its request until the gap has passed, and the
         // person keeps lingering meanwhile.
         let now = realNow()
         if let last = lastPlannerRequest, now - last < Self.minimumPlannerGap { return }
         guard let request = ambient.takeRequest() else { return }
+        if plannerWork != nil {
+            // The previous request timed out but is still running. Keep Wander going offline.
+            ambient.deliver(.success(request.straightRoute), request: request.id)
+            return
+        }
         lastPlannerRequest = now
         planSerial += 1
         let serial = planSerial
         let estimator = signalEstimator
-        planTask = Task { [weak self] in
+        let deadline = ContinuousClock.now + plannerTimeout
+        planDeadlineTask = Task { [weak self] in
+            do {
+                try await ContinuousClock().sleep(until: deadline)
+            } catch {
+                return
+            }
+            await self?.ambientPlanTimedOut(request, id: id, serial: serial)
+        }
+        // A structured race would wait for an uncooperative planner or estimator on exit.
+        plannerWork = Task.detached { [weak self] in
             let result: Result<PlannedRoute, ParrotError>
             do throws(ParrotError) {
                 var route = try await planner.plan(mode: request.mode, waypoints: request.waypoints)
@@ -556,13 +576,26 @@ public actor RoutePlayer: RoutePlaying {
             } catch {
                 result = .failure(error)
             }
-            await self?.ambientPlanned(result, request: request.id, id: id, serial: serial)
+            await self?.ambientPlanReturned(result, request: request.id, id: id)
         }
     }
 
-    private func ambientPlanned(_ result: Result<PlannedRoute, ParrotError>, request: Int, id: UUID, serial: Int) {
-        if planSerial == serial { planTask = nil }
-        guard generation == id, !Task.isCancelled else { return }
+    private func ambientPlanTimedOut(_ request: AmbientPlanRequest, id: UUID, serial: Int) {
+        guard planSerial == serial, planDeadlineTask != nil else { return }
+        plannerWork?.cancel()
+        finishAmbientPlan(.success(request.straightRoute), request: request.id, id: id)
+    }
+
+    private func ambientPlanReturned(_ result: Result<PlannedRoute, ParrotError>, request: Int, id: UUID) {
+        plannerWork = nil
+        guard planDeadlineTask != nil else { return }
+        finishAmbientPlan(result, request: request, id: id)
+    }
+
+    private func finishAmbientPlan(_ result: Result<PlannedRoute, ParrotError>, request: Int, id: UUID) {
+        planDeadlineTask?.cancel()
+        planDeadlineTask = nil
+        guard generation == id else { return }
         ambient?.deliver(result, request: request)
     }
 
@@ -573,6 +606,8 @@ public actor RoutePlayer: RoutePlaying {
         let mode: TravelMode
         switch plan {
         case let .wander(area):
+            // An old leg may still be awaiting this estimator.
+            guard plannerWork == nil else { return nil }
             spot = area.center
             mode = area.mode == .drive ? .walk : area.mode
         case let .house(area):
