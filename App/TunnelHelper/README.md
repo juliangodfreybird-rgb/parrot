@@ -1,9 +1,10 @@
 # Parrot connection service
 
-Parrot's ad-hoc signature works for a local app build. Apple's approve-once
-`SMAppService` daemon registration requires Apple-issued signing and notarization.
-Parrot uses a standard system LaunchDaemon installed with macOS administrator
-authorization. [Apple's signing guidance](https://developer.apple.com/forums/thread/799910)
+Parrot opens iPhone developer tunnels through a small root LaunchDaemon. Apple's
+approve-once `SMAppService` registration needs Apple-issued signing and
+notarization, which Parrot's ad-hoc build does not have. Instead,
+**Set up iPhone connection** installs a standard system LaunchDaemon with one
+macOS administrator prompt.
 
 ## Installation and ownership
 
@@ -75,8 +76,20 @@ suspends Apple's `remoted` during establishment. It resumes it during ordinary
 cleanup, but a forced kill during that window can interrupt Apple's developer
 connections. Rebooting the Mac resets that state.
 
-The [security section in the main README](../../README.md#security) describes the
-trust placed in the app and pinned dependencies.
+## Accepted risks
+
+- The app is ad-hoc signed. Malware running as your account could alter the app
+  and then ride along when you approve the administrator prompt. Approve it only
+  right after you click Set up, Repair, or Uninstall yourself.
+- The installer, daemon, and Python packages run as root. Pinned versions and
+  SHA-256 hashes fix what is installed but do not protect against bugs in it.
+- Any process running as the installing user can use the socket and renew a
+  lease. While a tunnel is open, local processes that find its RSD endpoint can
+  reach the phone's developer services.
+- pymobiledevice3 is GPL-3.0 software run as a separate process (see NOTICE).
+
+The [security section in the main README](../../README.md#security) summarizes
+these for users.
 
 ## Verification
 
@@ -91,4 +104,4 @@ The fake-root run creates its layout inside the checkout and exercises install,
 repair and uninstall. The socket and lease tests use local socket pairs and
 fake devices. A real administrator prompt, launchd bootstrap, and physical iPhone
 verification are needed to test the system integration. See the [developer
-test procedure](../../README.md#test-a-real-install).
+test procedure](../../README.md#developer-notes).

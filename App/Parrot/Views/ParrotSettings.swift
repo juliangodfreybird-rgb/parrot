@@ -20,6 +20,20 @@ struct ParrotSettings: View {
     @State private var tokenVerified = false
     @State private var error: ParrotError?
 
+    private static var versionText: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "dev"
+        let build = info?["CFBundleVersion"] as? String
+        return build.map { "\(short) (\($0))" } ?? short
+    }
+
+    private func creditLink(_ title: String, _ url: String) -> some View {
+        Link(destination: URL(string: url)!) {
+            Label(title, systemImage: "arrow.up.right")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     var body: some View {
         Form {
             Section("iPhone connection") {
@@ -61,9 +75,19 @@ struct ParrotSettings: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section("About & credits") {
+                LabeledContent("Parrot", value: "Version \(Self.versionText)")
+                Text("Parrot is free software (MIT). It uses these open projects and data sources:")
+                    .fixedSize(horizontal: false, vertical: true)
+                creditLink("Map data © OpenStreetMap contributors (ODbL), via Valhalla and Overpass", "https://www.openstreetmap.org/copyright")
+                creditLink("Cell-tower data © OpenCelliD contributors (CC BY-SA 4.0)", "https://opencellid.org")
+                creditLink("pymobiledevice3 (GPL-3.0), run as a separate process", "https://github.com/doronz88/pymobiledevice3")
+                creditLink("python-build-standalone", "https://github.com/astral-sh/python-build-standalone")
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 540, height: 510)
+        .frame(width: 540, height: 600)
         .task { await model.refreshConnectionStatus() }
         .task {
             changingTowers = true

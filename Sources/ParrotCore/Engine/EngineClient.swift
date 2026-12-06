@@ -85,6 +85,8 @@ public actor EngineClient {
         log: @escaping @Sendable (String) -> Void = { _ in },
         waitForFenceDeadline: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void
     ) {
+        #if DEBUG
+        // Development only: source-tree engine, or PARROT_ENGINE_DIR.
         let packageEngine = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -95,6 +97,12 @@ public actor EngineClient {
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
         self.engineDirectory = engineDirectory ?? override ?? packageEngine
         self.packagedEngine = override == nil && engineDirectory == nil ? packagedEngine : nil
+        #else
+        // Release: only the bundled engine script with the installed root-owned runtime.
+        // No source-tree path, no environment override, no caller-supplied directory.
+        self.engineDirectory = TunnelInstallation.runtime
+        self.packagedEngine = packagedEngine
+        #endif
         self.log = log
         self.waitForFenceDeadline = waitForFenceDeadline
         (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(256))

@@ -1,0 +1,30 @@
+Parrot is licensed under the MIT License (see LICENSE). It relies on the
+following third-party software and data. Their licenses apply to them, not to
+Parrot's own source code.
+
+pymobiledevice3 (GPL-3.0)
+  https://github.com/doronz88/pymobiledevice3
+  Parrot installs pymobiledevice3 (and its pinned dependencies, listed with
+  hashes in App/TunnelHelper/requirements.lock) and runs it as a separate
+  process. Parrot does not link against it or include its code in the app
+  binary. Anyone who redistributes a Parrot package that bundles
+  pymobiledevice3 must comply with the GPL-3.0 for that component, including
+  offering its source. The other pinned Python packages carry their own
+  licenses.
+
+python-build-standalone (MPL-2.0 and bundled component licenses)
+  https://github.com/astral-sh/python-build-standalone
+  The Python runtime the connection service downloads and verifies. Python is
+  under the PSF License.
+
+OpenStreetMap data (ODbL 1.0)
+  (c) OpenStreetMap contributors. https://www.openstreetmap.org/copyright
+  Roads, paths, parks and speed limits come from OpenStreetMap through the
+  public Valhalla routing and Overpass query services. Parrot shows the
+  attribution on the map whenever it uses this data.
+
+OpenCelliD (CC BY-SA 4.0)
+  Cell data (c) OpenCelliD contributors. https://opencellid.org
+  Downloaded with the user's own API token and stored on the user's Mac.
+
+Apple Maps tiles and search are provided by Apple MapKit under Apple's terms.

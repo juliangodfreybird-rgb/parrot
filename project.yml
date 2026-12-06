@@ -44,7 +44,18 @@ targets:
         PRODUCT_NAME: Parrot
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Parrot
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_KEY_NSHumanReadableCopyright: "Copyright © 2026 Parrot contributors. Free software."
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Parrot uses your local network to reach your iPhone.
         # Not sandboxed: Parrot launches its helper processes and talks to usbmuxd.
         ENABLE_APP_SANDBOX: NO
+      configs:
+        Release:
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+          STRIP_INSTALLED_PRODUCT: YES
+          COPY_PHASE_STRIP: YES
+          STRIP_STYLE: all
+          DEPLOYMENT_POSTPROCESSING: YES
+          SWIFT_COMPILATION_MODE: wholemodule

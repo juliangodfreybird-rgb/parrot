@@ -105,6 +105,18 @@ struct LocationMap: View {
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
                 .padding(12)
             }
+            .overlay(alignment: .bottomLeading) {
+                if route?.source == .roads || (ambient?.wander != nil && ambient?.parkPaths.isEmpty != false) {
+                    Text("© OpenStreetMap contributors")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
             .overlay(alignment: .topLeading) {
                 if !isPlanning, let routeGeometry, routeGeometry.showsSignal {
                     signalLegend(mode: routeGeometry.mode)
