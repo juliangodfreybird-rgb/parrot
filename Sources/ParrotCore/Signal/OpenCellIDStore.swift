@@ -53,6 +53,7 @@ public actor OpenCellIDStore: CellTowerData {
             var installed = country
             installed.towerCount = index.towerCount
             installed.downloadedAt = index.downloadedAt
+            installed.missingMobileCountryCodes = index.missingMobileCountryCodes
             return installed
         }
     }
@@ -150,8 +151,17 @@ public actor OpenCellIDStore: CellTowerData {
             }
             try Task.checkCancellation()
             guard transfers[code]?.id == id else { throw CancellationError() }
-            _ = loadIndexes()
+            let current = loadIndexes()[code]
             try Task.checkCancellation()
+            if let current, let missing = index.missingMobileCountryCodes {
+                // Legacy indexes combined towers without recording which MCCs were present.
+                let newlyMissing = missing.filter { !(current.missingMobileCountryCodes ?? []).contains($0) }
+                if !newlyMissing.isEmpty {
+                    let codes = newlyMissing.map(String.init).joined(separator: ", ")
+                    throw ParrotError(code: "tower_no_data",
+                        message: "OpenCelliD has no data for \(codes). Parrot kept the installed tower data.")
+                }
+            }
             try Self.install(file, at: indexFile(for: code))
             indexes?[code] = index
             progress(1)
@@ -201,7 +211,7 @@ public actor OpenCellIDStore: CellTowerData {
         let export = TowerExport(limits: limits)
         progress(0)
         let step = 0.9 / Double(country.mobileCountryCodes.count)
-        var downloadedMCC = false
+        var missingMobileCountryCodes: [Int] = []
         for (index, mcc) in country.mobileCountryCodes.enumerated() {
             try Task.checkCancellation()
             let base = Double(index) * step
@@ -219,15 +229,14 @@ public actor OpenCellIDStore: CellTowerData {
             }
             do {
                 try await download.run(request, configuration: configuration)
-                downloadedMCC = true
             } catch let error as ParrotError where error == missingArchive {
-                // Some countries list MCCs for which OpenCelliD has no file.
+                missingMobileCountryCodes.append(mcc)
             }
             progress(base + step)
         }
-        guard downloadedMCC else { throw missingArchive }
+        guard missingMobileCountryCodes.count < country.mobileCountryCodes.count else { throw missingArchive }
         try Task.checkCancellation()
-        try export.builder.write(to: indexFile)
+        try export.builder.write(to: indexFile, missingMobileCountryCodes: missingMobileCountryCodes)
         try Task.checkCancellation()
         return try CellTowerIndex(contentsOf: indexFile)
     }

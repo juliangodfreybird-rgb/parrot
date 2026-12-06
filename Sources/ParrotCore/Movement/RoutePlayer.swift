@@ -91,6 +91,7 @@ public actor RoutePlayer: RoutePlaying {
     private var fenceTask: Task<RouteWriteSettlement, Never>?
     private var unreportedWriteUncertainty = false
     private var transition = UUID()
+    private var shuttingDown = false
 
     public init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
                 signalEstimator: (any SignalEstimator)? = nil) {
@@ -151,6 +152,7 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     private func begin(_ content: Content, settings: MovementSettings, target: PlaybackTarget) async {
+        guard !shuttingDown else { return }
         let operation = UUID()
         transition = operation
         let settlingPhone = phoneToFence?.udid ?? failedPhoneRoute?.udid
@@ -310,6 +312,12 @@ public actor RoutePlayer: RoutePlaying {
     public func update(settings: MovementSettings) {
         simulator?.update(settings: settings)
         ambient?.update(settings: settings)
+    }
+
+    public func invalidateForShutdown() {
+        shuttingDown = true
+        transition = UUID()
+        cancelPlayback()
     }
 
     public func stop() async {
@@ -538,6 +546,10 @@ public actor RoutePlayer: RoutePlaying {
         activityContinuation.yield(activity)
     }
 
+    public func cancelRoadPlanning() {
+        plannerWork?.cancel()
+    }
+
     /// Publishes the status line and runs at most one planner request at a time.
     private func afterAmbientAdvance(id: UUID) {
         guard let ambient else { return }
@@ -576,7 +588,7 @@ public actor RoutePlayer: RoutePlaying {
             } catch {
                 result = .failure(error)
             }
-            await self?.ambientPlanReturned(result, request: request.id, id: id)
+            await self?.ambientPlanReturned(result, request: request, id: id)
         }
     }
 
@@ -586,10 +598,12 @@ public actor RoutePlayer: RoutePlaying {
         finishAmbientPlan(.success(request.straightRoute), request: request.id, id: id)
     }
 
-    private func ambientPlanReturned(_ result: Result<PlannedRoute, ParrotError>, request: Int, id: UUID) {
+    private func ambientPlanReturned(
+        _ result: Result<PlannedRoute, ParrotError>, request: AmbientPlanRequest, id: UUID
+    ) {
         plannerWork = nil
         guard planDeadlineTask != nil else { return }
-        finishAmbientPlan(result, request: request, id: id)
+        finishAmbientPlan(Task.isCancelled ? .success(request.straightRoute) : result, request: request.id, id: id)
     }
 
     private func finishAmbientPlan(_ result: Result<PlannedRoute, ParrotError>, request: Int, id: UUID) {

@@ -188,6 +188,7 @@ actor MockRoutePlayer: RoutePlaying {
     nonisolated let ambientActivity: AsyncStream<AmbientActivity?>
     private let ambientFeed: AsyncStream<AmbientActivity?>.Continuation
     private var worker: Task<Void, Never>?
+    private var shuttingDown = false
     private var settings = MovementSettings()
     private var movingTimeBeforeResume: TimeInterval = 0
     private var elapsedBeforeResume: TimeInterval = 0
@@ -203,6 +204,7 @@ actor MockRoutePlayer: RoutePlaying {
 
     func start(route: PlannedRoute, settings: MovementSettings, target: PlaybackTarget) async {
         if worker != nil { await stop() }
+        guard !shuttingDown else { return }
         guard !route.path.isEmpty else {
             publish(.failed(ParrotError(code: "empty_route", message: "Add points to plan a route first.")))
             return
@@ -232,6 +234,7 @@ actor MockRoutePlayer: RoutePlaying {
 
     func startAmbient(_ plan: AmbientPlan, settings: MovementSettings, target: PlaybackTarget) async {
         if worker != nil { await stop() }
+        guard !shuttingDown else { return }
         lastAcknowledgedFix = nil
         self.settings = settings
         movingTimeBeforeResume = 0
@@ -307,6 +310,13 @@ actor MockRoutePlayer: RoutePlaying {
         self.settings.speedPercent = min(range.upperBound, max(range.lowerBound, settings.speedPercent))
         self.settings.signal = settings.signal
         self.settings.gpsWobble = settings.gpsWobble
+    }
+
+    func cancelRoadPlanning() {}
+
+    func invalidateForShutdown() {
+        shuttingDown = true
+        worker?.cancel()
     }
 
     func stop() async {

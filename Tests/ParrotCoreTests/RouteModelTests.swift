@@ -38,12 +38,56 @@ struct RouteModelTests {
         #expect(await planner.requests == 1)
     }
 
+    @Test func revokingRoadConsentCancelsRouteAndWanderPlans() async throws {
+        let planner = CancellableRoadPlanner()
+        let player = RoutePlayer(locationService: MovementLocationFake(), planner: planner)
+        let model = RouteModel(planner: planner, player: player, defaults: MemoryDefaults())
+        model.chooseRealRoads(true)
+        model.add(MapPin(coordinate: wanderCenter, name: "Start"))
+        model.add(MapPin(coordinate: Coordinate(latitude: 40.001, longitude: -75), name: "End"))
+        let target = PlaybackTarget.preview(timeScale: 1)
+        await model.startAmbient(.wander(WanderArea(center: wanderCenter, radiusMeters: 300)), target: target)
+
+        let startDeadline = ContinuousClock.now + .seconds(2)
+        while await planner.requests < 2 && ContinuousClock.now < startDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await planner.requests == 2)
+
+        model.chooseRealRoads(false)
+        try await waitForRoute(model)
+        let cancellationDeadline = ContinuousClock.now + .seconds(2)
+        while await planner.cancellations < 2 && ContinuousClock.now < cancellationDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await planner.cancellations == 2)
+        #expect(model.plannedRoute?.source == .straightLine)
+        #expect(await player.state == .playing(target))
+        await model.shutdown()
+    }
+
     private func waitForRoute(_ model: RouteModel) async throws {
         let deadline = ContinuousClock.now + .seconds(2)
         while model.isPlanning && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         try #require(!model.isPlanning)
+    }
+}
+
+private actor CancellableRoadPlanner: RoutePlanner {
+    private(set) var requests = 0
+    private(set) var cancellations = 0
+
+    func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
+        requests += 1
+        do {
+            try await Task.sleep(for: .seconds(10))
+        } catch {
+            cancellations += 1
+            throw ParrotError(code: "cancelled", message: "Route planning was cancelled.")
+        }
+        return try await StraightLineRoutePlanner().plan(mode: mode, waypoints: waypoints)
     }
 }
 

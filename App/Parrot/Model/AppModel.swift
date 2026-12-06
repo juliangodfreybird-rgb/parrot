@@ -388,11 +388,8 @@ final class AppModel {
     var phoneRouteUnavailable: String? { phoneActionUnavailable }
 
     func previewRoute() async {
-        guard !quitting, !spoofState.isBusy, !startingPhoneRoute, route.canStart else { return }
+        guard !quitting, !spoofState.isBusy, !startingPhoneRoute, allowPreview(), route.canBeginRoutePreview else { return }
         startListening()
-        if case .failed = route.playbackState { await route.stop() }
-        guard !quitting else { return }
-        guard !phoneMayStillBeFake else { lastError = Self.restoreBeforePreview; return }
         await route.start(target: .preview(timeScale: Double(route.previewSpeed.rawValue)))
     }
 
@@ -422,20 +419,30 @@ final class AppModel {
         code: "restore_before_preview",
         message: "Restore your iPhone's real location first, then try Preview.")
 
-    /// True when a phone may still be showing a fake location, so Preview must wait for Restore.
-    private var phoneMayStillBeFake: Bool {
-        heldLocation != nil && (locationUncertainty != nil || route.failedPhoneRoute)
+    static let stopBeforePreview = ParrotError(
+        code: "stop_before_preview",
+        message: "Stop the iPhone session first, then try Preview.")
+
+    private func allowPreview() -> Bool {
+        if case .possiblySimulating = spoofState {
+            lastError = Self.restoreBeforePreview
+            return false
+        }
+        if route.hasPhoneSession {
+            lastError = Self.stopBeforePreview
+            return false
+        }
+        if route.failedPhoneRoute || locationUncertainty != nil || showsPhoneRouteRecovery {
+            lastError = Self.restoreBeforePreview
+            return false
+        }
+        return true
     }
 
     func previewAmbient(_ kind: AmbientKind) async {
-        guard !quitting, !spoofState.isBusy, !startingPhoneRoute, route.canBeginAmbient,
+        guard !quitting, !spoofState.isBusy, !startingPhoneRoute, allowPreview(), route.canBeginAmbient,
               let plan = ambient.plan(for: kind) else { return }
         startListening()
-        if case .failed = route.playbackState { await route.stop() }
-        guard !quitting else { return }
-        await route.stop()
-        guard !quitting else { return }
-        guard !phoneMayStillBeFake else { lastError = Self.restoreBeforePreview; return }
         await route.startAmbient(plan, target: .preview(timeScale: Double(route.previewSpeed.rawValue)))
     }
 

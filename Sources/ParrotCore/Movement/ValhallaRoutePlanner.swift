@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct StraightLineRoutePlanner: RoutePlanner {
     public init() {}
@@ -49,6 +50,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     private let session: URLSession
     private let usesMPH: Bool
     private let stopSigns: OverpassStopSigns
+    private let isAllowed: @Sendable () -> Bool
 
     private static let routingSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -59,43 +61,60 @@ public struct ValhallaRoutePlanner: RoutePlanner {
 
     public init(baseURL: URL = URL(string: "https://valhalla1.openstreetmap.de")!,
                 session: URLSession? = nil, locale: Locale = .current,
-                overpassURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!) {
+                overpassURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!,
+                isAllowed: @escaping @Sendable () -> Bool = { true }) {
         self.baseURL = baseURL
         self.session = session ?? Self.routingSession
         usesMPH = locale.measurementSystem != .metric
         stopSigns = OverpassStopSigns(url: overpassURL, session: session)
+        self.isAllowed = isAllowed
     }
 
     public func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
         let points = try validWaypoints(waypoints)
-        let trip = await fetchTrip(mode: mode, points: points)
+        // Once a request is denied, keep this plan offline even if consent changes again.
+        let denied = OSAllocatedUnfairLock(initialState: false)
+        let allowsRequest: @Sendable () -> Bool = {
+            denied.withLock { denied in
+                if !denied { denied = !isAllowed() }
+                return !denied
+            }
+        }
+        let trip = await fetchTrip(mode: mode, points: points, isAllowed: allowsRequest)
         try checkPlanningCancellation()
-        if let trip, let routed = try roadRoute(trip: trip, mode: mode, waypoints: points) {
-            async let trace = fetchTrace(mode: mode, shape: routed.shape)
-            async let stops = mode == .walk ? [] : stopSigns.fetch(around: routed.shape)
-            let enriched = await trace?.enrich(routed.route, routedShape: routed.shape, usesMPH: usesMPH,
-                                               pointLimit: maximumRoutePoints)
-            let nodes = await stops
+        if let trip, allowsRequest(), let routed = try roadRoute(trip: trip, mode: mode, waypoints: points) {
+            async let trace = fetchTrace(mode: mode, shape: routed.shape, isAllowed: allowsRequest)
+            async let stops = mode == .walk ? [] : stopSigns.fetch(around: routed.shape, isAllowed: allowsRequest)
+            let (attributes, nodes) = await (trace, stops)
             try checkPlanningCancellation()
-            let route = StopSignMatching.insert(nodes, into: enriched?.route ?? routed.route,
-                                                traceEdges: enriched?.edges ?? [], roadSpan: routed.roadSpan,
-                                                pointLimit: maximumRoutePoints)
-            try checkPlanningCancellation()
-            return route
+            if allowsRequest() {
+                let enriched = attributes?.enrich(routed.route, routedShape: routed.shape, usesMPH: usesMPH,
+                                                  pointLimit: maximumRoutePoints)
+                let route = StopSignMatching.insert(nodes, into: enriched?.route ?? routed.route,
+                                                    traceEdges: enriched?.edges ?? [], roadSpan: routed.roadSpan,
+                                                    pointLimit: maximumRoutePoints)
+                try checkPlanningCancellation()
+                if allowsRequest() { return route }
+            }
         }
         return try makeRoute(mode: mode, waypoints: points, shape: points, segments: [], source: .straightLine)
     }
 
-    private func fetchTrip(mode: TravelMode, points: [Coordinate]) async -> RouteResponse.Trip? {
-        let response: RouteResponse? = await post("route", body: RouteRequest(mode: mode, waypoints: points))
+    private func fetchTrip(
+        mode: TravelMode, points: [Coordinate], isAllowed: @Sendable () -> Bool
+    ) async -> RouteResponse.Trip? {
+        let response: RouteResponse? = await post("route", body: RouteRequest(mode: mode, waypoints: points),
+                                                   isAllowed: isAllowed)
         return response?.trip
     }
 
-    private func fetchTrace(mode: TravelMode, shape: [Coordinate]) async -> ValhallaTraceAttributes? {
+    private func fetchTrace(
+        mode: TravelMode, shape: [Coordinate], isAllowed: @escaping @Sendable () -> Bool
+    ) async -> ValhallaTraceAttributes? {
         guard !Task.isCancelled else { return nil }
         let body = ValhallaTraceRequest(mode: mode, encoded_polyline: Polyline6.encode(shape))
         return await withTaskGroup(of: ValhallaTraceAttributes?.self) { group in
-            group.addTask { await post("trace_attributes", body: body) }
+            group.addTask { await post("trace_attributes", body: body, isAllowed: isAllowed) }
             group.addTask {
                 try? await Task.sleep(for: .seconds(10))
                 return nil
@@ -106,14 +125,16 @@ public struct ValhallaRoutePlanner: RoutePlanner {
         }
     }
 
-    private func post<Response: Decodable>(_ endpoint: String, body: some Encodable) async -> Response? {
+    private func post<Response: Decodable>(
+        _ endpoint: String, body: some Encodable, isAllowed: @Sendable () -> Bool
+    ) async -> Response? {
         do {
             var request = URLRequest(url: baseURL.appendingPathComponent(endpoint), timeoutInterval: 10)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("Parrot/0.2 (open-source location simulator)", forHTTPHeaderField: "User-Agent")
             request.httpBody = try JSONEncoder().encode(body)
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled, isAllowed() else { return nil }
             let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
             guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
             return try JSONDecoder().decode(Response.self, from: data)

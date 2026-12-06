@@ -7,7 +7,7 @@ final class WanderSource: AmbientSource {
     static let minimumHop = 30.0
     static let maxAttempts = 3
     static let minimumRequestGap = 20.0
-    static let strayAllowance = 0.2
+    static let strayAllowance = 0.05
 
     struct Destination {
         var coordinate: Coordinate
@@ -154,10 +154,17 @@ final class WanderSource: AmbientSource {
     // MARK: Behaviour
 
     private func startMoving() {
-        guard let current = pending, let route = current.route else { return }
+        guard var current = pending, let route = current.route else { return }
+        let connected = AmbientRoutes.prepending(motion.position, to: route)
+        // The person may have shuffled while waiting for the route or the end of a linger.
+        guard accepts(connected) else {
+            current.route = nil
+            current.destination = chooseDestination(from: motion.position)
+            pending = current
+            return
+        }
         pending = nil
-        motion.move(route: AmbientRoutes.prepending(motion.position, to: route), speedFactor: 1,
-                    seed: random.nextSeed())
+        motion.move(route: connected, speedFactor: 1, seed: random.nextSeed())
         phase = .moving(current.destination)
     }
 
@@ -277,11 +284,14 @@ final class WanderSource: AmbientSource {
 
     private var reportLimit: Double { area.radiusMeters * (1 + Self.strayAllowance) }
 
-    /// Rejects legs that wander well outside the circle or are absurdly long.
     private func accepts(_ route: PlannedRoute) -> Bool {
-        guard route.path.count >= 2, route.path.allSatisfy(\.isValid) else { return false }
+        guard route.path.count >= 2, let end = route.path.last, end.isValid, isInsideArea(end),
+              route.distanceMeters <= legLimit * 3 else { return false }
+        // The circle is geodesically convex, so the path and its connector stay
+        // within the limit whenever both endpoints of every edge do.
         let limit = reportLimit
-        guard route.path.allSatisfy({ MovementGeodesy.distance(from: area.center, to: $0) <= limit }) else { return false }
-        return route.distanceMeters <= legLimit * 3
+        return route.path.allSatisfy {
+            $0.isValid && MovementGeodesy.distance(from: area.center, to: $0) <= limit
+        }
     }
 }

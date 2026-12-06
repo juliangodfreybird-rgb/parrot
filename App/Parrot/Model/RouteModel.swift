@@ -41,7 +41,10 @@ enum PreviewSpeed: Int, CaseIterable {
 
 @Observable @MainActor
 final class RouteModel {
-    private static let routePrivacyKey = "followRealRoads"
+    private nonisolated static let routePrivacyKey = "followRealRoads"
+    nonisolated static var realRoadsAllowed: Bool {
+        UserDefaults.standard.object(forKey: routePrivacyKey) as? Bool == true
+    }
     private let defaults: UserDefaults
     private let roadPlanner: (any RoutePlanner)?
     private(set) var followRealRoads: Bool?
@@ -59,6 +62,7 @@ final class RouteModel {
     private var commandID = UUID()
     private var settingsTask: Task<Void, Never>?
     private var pendingSettings: MovementSettings?
+    private var shuttingDown = false
 
     private enum PreferenceKey {
         static let units = "routeUnits"
@@ -178,6 +182,7 @@ final class RouteModel {
         defaults.set(enabled, forKey: Self.routePrivacyKey)
         followRealRoads = enabled
         replan()
+        if !enabled, let player { Task { await player.cancelRoadPlanning() } }
     }
 
     var previewPosition: Coordinate? {
@@ -185,16 +190,22 @@ final class RouteModel {
         return sample?.reported
     }
 
-    var canEdit: Bool { playingRoute == nil && playingAmbient == nil && !commandInProgress }
+    var canEdit: Bool { playingRoute == nil && playingAmbient == nil && !commandInProgress && !shuttingDown }
     var canStart: Bool { plannedRoute != nil && player != nil && canEdit }
     var canStartAmbient: Bool { player != nil && canEdit }
-    /// Start is allowed even while something else is playing; AppModel stops that first.
-    var canBeginAmbient: Bool { player != nil && !commandInProgress }
+    /// Ambient controls can request a replacement while playback is active.
+    var canBeginAmbient: Bool { player != nil && !commandInProgress && !shuttingDown }
+    var canBeginRoutePreview: Bool { plannedRoute != nil && canBeginAmbient }
+    var hasPhoneSession: Bool {
+        if case .phone? = target { return true }
+        return false
+    }
+    private var canStartPreview: Bool { canBeginAmbient && !hasPhoneSession && !failedPhoneRoute }
     /// A route, Wander or House session is running (or paused/finished).
     var isActive: Bool { playingRoute != nil || playingAmbient != nil }
 
     var canPauseOrResume: Bool {
-        guard !commandInProgress else { return false }
+        guard !commandInProgress, !shuttingDown else { return false }
         switch playbackState {
         case .playing, .paused: return true
         default: return false
@@ -313,7 +324,13 @@ final class RouteModel {
     }
 
     func start(target: PlaybackTarget) async {
-        guard canStart, let plannedRoute else { return }
+        guard let plannedRoute else { return }
+        switch target {
+        case .preview: guard canStartPreview else { return }
+        case .phone: guard canStart else { return }
+        }
+        playingAmbient = nil
+        ambientActivity = nil
         playingRouteUsesTowers = plannedRouteUsesTowers
         playingRoute = plannedRoute
         self.target = target
@@ -326,7 +343,11 @@ final class RouteModel {
     }
 
     func startAmbient(_ plan: AmbientPlan, target: PlaybackTarget) async {
-        guard canStartAmbient else { return }
+        switch target {
+        case .preview: guard canStartPreview else { return }
+        case .phone: guard canStartAmbient else { return }
+        }
+        playingRoute = nil
         playingAmbient = plan
         ambientActivity = nil
         self.target = target
@@ -358,7 +379,9 @@ final class RouteModel {
     }
 
     func shutdown() async {
+        shuttingDown = true
         planTask?.cancel()
+        await player?.invalidateForShutdown()
         await stop()
         stateTask?.cancel()
         sampleTask?.cancel()

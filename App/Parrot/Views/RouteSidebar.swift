@@ -222,7 +222,7 @@ struct RouteSidebar: View {
                         .frame(maxWidth: .infinity, minHeight: 20)
                 }
                 .buttonStyle(.bordered)
-                .disabled(!route.canStart || model.spoofState.isBusy)
+                .disabled(!route.canBeginRoutePreview || model.spoofState.isBusy)
                 .help("See the route move on the map.")
                 Picker("Preview speed", selection: $route.previewSpeed) {
                     ForEach(PreviewSpeed.allCases, id: \.self) { speed in

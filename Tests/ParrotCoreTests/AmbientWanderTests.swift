@@ -84,7 +84,7 @@ struct AmbientWanderTests {
             #expect(MovementGeodesy.distance(from: wanderCenter, to: request.waypoints[1]) <= 800.5)
         }
         for sample in harness.samples {
-            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.onPath) <= 800 * 1.2 + 1)
+            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.onPath) <= 800 * 1.05 + 0.001)
             #expect(!sample.finished)
         }
     }
@@ -153,7 +153,7 @@ struct AmbientWanderTests {
     @Test func restingRefixStaysWithinTheAllowedCircle() throws {
         let radius = 100.0
         let limit = radius * (1 + WanderSource.strayAllowance)
-        let edge = MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: limit - 0.01)
+        let edge = MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: radius - 0.01)
         let favorite = FavoriteSpot(coordinate: MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: 95),
                                     weight: 5)
         let source = try WanderSource(area: area(radius: radius, mode: .bike, favorites: [favorite]),
@@ -186,7 +186,7 @@ struct AmbientWanderTests {
         let harness = try WanderHarness(area: area(radius: 300, favorites: [outside]), seed: 4, hasPlanner: false)
         harness.run(seconds: 7_200, dt: 2)
         for sample in harness.samples {
-            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.onPath) <= 300 * 1.2)
+            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.onPath) <= 300)
         }
         #expect(!harness.activities.contains { $0.contains("Far") })
     }
@@ -208,7 +208,7 @@ struct AmbientWanderTests {
 
     @Test func plannedLegsThatStrayFarOutsideTheCircleAreRejectedThenFallBackToAShortHop() throws {
         func strays(_ request: AmbientPlanRequest) -> PlannedRoute {
-            let far = MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: 320)
+            let far = MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: 220)
             var route = AmbientRoutes.straight(mode: request.mode, points: [request.waypoints[0], far, request.waypoints[1]])
             route.source = .roads
             return route
@@ -218,7 +218,7 @@ struct AmbientWanderTests {
         #expect(harness.requests.count == 3)
         #expect(harness.samples.last!.distanceCoveredMeters > 20)
         for sample in harness.samples {
-            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.onPath) <= 200 * 1.2)
+            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.onPath) <= 200)
         }
         // Planner errors count the same way.
         let failing = try WanderHarness(area: area(radius: 200), seed: 9) { _ in
@@ -227,6 +227,22 @@ struct AmbientWanderTests {
         failing.run(seconds: 60, dt: 1)
         #expect(failing.requests.count == 3)
         #expect(failing.samples.last!.distanceCoveredMeters > 20)
+    }
+
+    @Test func aLegWithATooLongConnectorRetriesAndFallsBackInsideTheCircle() throws {
+        let radius = 8_000.0
+        let harness = try WanderHarness(area: area(radius: radius)) { request in
+            // The planned leg on its own is valid and fully inside the circle.
+            let start = MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: radius - 2)
+            let end = MovementGeodesy.destination(from: wanderCenter, bearing: 90, distance: radius - 1)
+            return .success(AmbientRoutes.straight(mode: request.mode, from: start, to: end))
+        }
+        harness.run(seconds: 60)
+        #expect(harness.requests.count == 3)
+        #expect(harness.samples.last!.distanceCoveredMeters > 20)
+        #expect(harness.samples.allSatisfy {
+            MovementGeodesy.distance(from: wanderCenter, to: $0.onPath) <= 1_500
+        })
     }
 
     @Test func activityNamesTheFavouriteAndWalksAreDescribed() throws {

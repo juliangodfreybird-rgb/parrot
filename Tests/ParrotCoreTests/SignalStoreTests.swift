@@ -16,6 +16,7 @@ struct SignalStoreTests {
             let installed = try #require(await store.installedCountries().first)
             #expect(installed.isoCode == "GB")
             #expect(installed.towerCount == 13)
+            #expect(installed.missingMobileCountryCodes == [])
             #expect(installed.downloadedAt != nil)
             #expect(stub.files == ["234.csv.gz", "235.csv.gz"])
             #expect(stub.requests.allSatisfy { $0.url?.path == "/ocid/downloads" })
@@ -235,7 +236,7 @@ struct SignalStoreTests {
         .json(400, #"{"status":"error","code":"FILE_NOT_FOUND","message":"The requested archive is unavailable"}"#)
     ])
     fileprivate func skipsMissingMCCAndInstallsTheRest(_ response: TowerStub.Response) async throws {
-        try await withStore { store, stub, _ in
+        try await withStore { store, stub, directory in
             try await store.setToken(stub.token)
             for mcc in 310...316 {
                 stub.set(response, for: "\(mcc).csv.gz")
@@ -247,6 +248,47 @@ struct SignalStoreTests {
             let installed = await store.installedCountries()
             #expect(installed.map(\.isoCode) == ["US"])
             #expect(installed.first?.towerCount == 1)
+            #expect(installed.first?.missingMobileCountryCodes == [310, 312, 313, 314, 315, 316])
+
+            let reopened = OpenCellIDStore(directory: directory, session: stub.session, tokenStorage: MemoryTokenStorage())
+            #expect(await reopened.installedCountries() == installed)
+
+            // Updating an already partial download is allowed if it loses no installed region.
+            try await store.download(countryCode: "US") { _ in }
+            #expect(await store.installedCountries().first?.missingMobileCountryCodes == installed.first?.missingMobileCountryCodes)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func aMissingPreviouslyInstalledMCCPreservesTheIndex(legacy: Bool) async throws {
+        try await withStore { store, stub, directory in
+            try await store.setToken(stub.token)
+            try await store.download(countryCode: "GB") { _ in }
+            let file = directory.appending(path: "GB.towers")
+            if legacy {
+                // Version 1 used the same layout with no missing-MCC field.
+                var index = try Data(contentsOf: file)
+                index[4] = 1
+                index.removeSubrange(24..<28)
+                try index.write(to: file, options: .atomic)
+            }
+            let original = try Data(contentsOf: file)
+            let reopened = OpenCellIDStore(directory: directory, session: stub.session, tokenStorage: MemoryTokenStorage())
+            try await reopened.setToken(stub.token)
+            let installed = try #require(await reopened.installedCountries().first)
+            #expect(installed.towerCount == 13)
+            #expect(installed.missingMobileCountryCodes == (legacy ? nil : []))
+            stub.set(.json(404, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), for: "235.csv.gz")
+            do throws(ParrotError) {
+                try await reopened.download(countryCode: "GB") { _ in }
+                Issue.record("Expected the replacement to preserve the existing index.")
+            } catch {
+                #expect(error.code == "tower_no_data")
+                #expect(error.message.contains("235"))
+            }
+            #expect(await reopened.installedCountries() == [installed])
+            #expect(try Data(contentsOf: file) == original)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["GB.towers"])
         }
     }
 

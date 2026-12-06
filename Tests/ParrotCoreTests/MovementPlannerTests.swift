@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import ParrotCore
 
@@ -407,6 +408,39 @@ struct MovementPlannerTests {
         #expect(stub.requests.isEmpty)
     }
 
+    @Test func revokingConsentWhileTheRouteIsPendingPreventsEnrichment() async throws {
+        let allowed = OSAllocatedUnfairLock(initialState: true)
+        let shape = Polyline6.encode([start, end])
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"\(shape)"}]}}
+            """, beforeReply: { allowed.withLock { $0 = false } }))
+        let planner = stub.planner(isAllowed: { allowed.withLock { $0 } })
+        let route = try await planner.plan(mode: .drive, waypoints: [start, end])
+
+        #expect(route.source == .straightLine)
+        #expect(route.waypoints == [start, end])
+        #expect(stub.allRequests.map { $0.url?.path } == ["/route"])
+    }
+
+    @Test(arguments: [(0, 0), (2, 1), (3, 2)])
+    func checksConsentBeforeEachRequest(allowedChecks: Int, expectedRequests: Int) async throws {
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let shape = Polyline6.encode([start, end])
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"\(shape)"}]}}
+            """))
+        let planner = stub.planner {
+            calls.withLock {
+                $0 += 1
+                return $0 <= allowedChecks
+            }
+        }
+        let route = try await planner.plan(mode: .drive, waypoints: [start, end])
+
+        #expect(route.source == .straightLine)
+        #expect(stub.allRequests.count == expectedRequests)
+    }
+
     @Test func cancelledPlansDoNotBuildFallbacksOrMakeRequests() async {
         let stub = PlannerStub(.networkError)
         for planner in [stub.planner as any RoutePlanner, StraightLineRoutePlanner()] {
@@ -466,7 +500,7 @@ func recordedRequestBody(_ request: URLRequest) throws -> Data {
 
 final class PlannerStub: Sendable {
     enum Response: Sendable {
-        case http(Int, String)
+        case http(Int, String, beforeReply: @Sendable () -> Void = {})
         case networkError
         case timeout
     }
@@ -489,9 +523,10 @@ final class PlannerStub: Sendable {
 
     var planner: ValhallaRoutePlanner { planner(locale: .current) }
 
-    func planner(locale: Locale) -> ValhallaRoutePlanner {
+    func planner(locale: Locale = .current,
+                 isAllowed: @escaping @Sendable () -> Bool = { true }) -> ValhallaRoutePlanner {
         ValhallaRoutePlanner(baseURL: URL(string: "https://\(host)")!, session: session, locale: locale,
-                             overpassURL: URL(string: "https://\(host)/api/interpreter")!)
+                             overpassURL: URL(string: "https://\(host)/api/interpreter")!, isAllowed: isAllowed)
     }
 
     var allRequests: [URLRequest] { StubURLProtocol.registry.requests(for: host) }
@@ -551,7 +586,8 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
         case .timeout:
             client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
-        case let .http(statusCode, json):
+        case let .http(statusCode, json, beforeReply):
+            beforeReply()
             let response = HTTPURLResponse(
                 url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: nil
             )!

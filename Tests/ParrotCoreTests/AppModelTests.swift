@@ -275,6 +275,59 @@ import Testing
         #expect(await service.clearTargets == [first.udid])
     }
 
+    @Test(arguments: [
+        PlaybackState.playing(.phone(udid: "first")),
+        .paused(.phone(udid: "first")),
+        .finished(.phone(udid: "first"))
+    ])
+    func previewLeavesAnActivePhoneSessionAlone(_ state: PlaybackState) async throws {
+        let (model, service, _) = try await makeModel()
+        model.ambient.wanderClick(pin)
+        if case .finished = state {
+            let end = MapPin(coordinate: Coordinate(latitude: 1.000_000_01, longitude: 2), name: "Nearby")
+            try await startRoute(model, end: end)
+        } else {
+            try await startRoute(model)
+            if case .paused = state { await model.toggleRoutePause() }
+        }
+        try await waitUntil { model.route.playbackState == state }
+        let fences = await service.routeFences
+
+        await model.previewAmbient(.wander)
+        #expect(model.lastError == AppModel.stopBeforePreview)
+        #expect(model.route.playbackState == state)
+        #expect(model.route.playingAmbient == nil)
+
+        await model.previewRoute()
+        #expect(model.lastError == AppModel.stopBeforePreview)
+        #expect(model.route.playbackState == state)
+        #expect(await service.routeFences == fences)
+        #expect(await service.clearTargets.isEmpty)
+        await service.failNextFence()
+        await model.stopRoute()
+    }
+
+    @Test func routeAndWanderPreviewsCanReplaceEachOther() async throws {
+        let (model, service, _) = try await makeModel()
+        model.route.chooseRealRoads(false)
+        model.route.add(pin)
+        model.route.add(MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "End"))
+        model.ambient.wanderClick(pin)
+        try await waitUntil { model.route.canStart }
+        await model.previewAmbient(.wander)
+        #expect(model.route.playingAmbient != nil)
+
+        await model.previewRoute()
+        #expect(model.route.playingAmbient == nil)
+        #expect(model.route.playingRoute != nil)
+
+        await model.previewAmbient(.wander)
+        #expect(model.route.playingAmbient != nil)
+        #expect(model.route.playingRoute == nil)
+        #expect(await service.routeBindings == 0)
+        await model.stopRoute()
+    }
+
     @Test func previewCannotCallTheRoadPlannerBeforeThePrivacyChoice() async throws {
         let planner = CountingRoadPlanner()
         let (model, service, _) = try await makeModel(planner: planner)
@@ -383,6 +436,8 @@ import Testing
         await service.failNextFence()
         await model.stopRoute()
         #expect(model.locationUncertainty?.code == "location_uncertain")
+        let failedState = model.route.playbackState
+        let fences = await service.routeFences
 
         for (lat, lon) in [(1.0, 2.0), (1.0, 2.001), (1.001, 2.001), (1.001, 2.0)] {
             model.ambient.houseClick(MapPin(coordinate: Coordinate(latitude: lat, longitude: lon), name: "Dropped pin"))
@@ -396,8 +451,32 @@ import Testing
         await model.previewRoute()
         #expect(model.route.playingRoute == nil)
         #expect(model.lastError == AppModel.restoreBeforePreview)
+        #expect(model.route.playbackState == failedState)
+        #expect(await service.routeFences == fences)
         #expect(await service.routeWrites.count == 1)
         #expect(await service.clearTargets.isEmpty)
+    }
+
+    @Test func quitInvalidatesAmbientStartWhileSignalEstimationIsSuspended() async throws {
+        let estimator = SlowStartupEstimator()
+        let (model, service, _) = try await makeModel(startupEstimator: estimator)
+        model.ambient.wanderClick(pin)
+        let starting = Task { await model.startPhoneAmbient(.wander) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await !estimator.isEstimating && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await estimator.isEstimating)
+        #expect(model.route.commandInProgress)
+
+        #expect(await model.shutdown(deadline: .now + .seconds(8)))
+        await starting.value
+
+        #expect(model.route.playbackState == .idle)
+        #expect(await service.routeBindings == 0)
+        #expect(await service.routeWrites.isEmpty)
+        #expect(await service.routeFences == 0)
+        #expect(await service.shutdownTarget == first.udid)
     }
 
     @Test func quittingReportsUncertainFenceEvenAfterSendingTheRestore() async throws {
@@ -591,11 +670,13 @@ import Testing
         try #require(await service.fenceIsWaiting)
     }
 
-    private func makeModel(planner: (any RoutePlanner)? = nil) async throws -> (AppModel, TestLocationService, TestTunnelProvider) {
+    private func makeModel(planner: (any RoutePlanner)? = nil, startupEstimator: (any SignalEstimator)? = nil)
+        async throws -> (AppModel, TestLocationService, TestTunnelProvider) {
         let service = TestLocationService(phones: [first])
         let tunnel = TestTunnelProvider()
         let model = AppModel(locationService: service, tunnel: tunnel, places: PlacesStore(file: placesFile),
-                             routePlanner: planner, routePlayer: RoutePlayer(locationService: service, seed: 1),
+                             routePlanner: planner, routePlayer: RoutePlayer(locationService: service, seed: 1,
+                                                                            signalEstimator: startupEstimator),
                              routeDefaults: MemoryDefaults())
         model.startListening()
         try await waitUntil { model.connectionReady }
@@ -622,6 +703,17 @@ private struct TestSignalEstimator: SignalEstimator {
     }
 }
 
+private actor SlowStartupEstimator: SignalEstimator {
+    private(set) var isEstimating = false
+
+    func annotate(_ route: PlannedRoute) async -> PlannedRoute {
+        isEstimating = true
+        try? await Task.sleep(for: .milliseconds(300))
+        isEstimating = false
+        return route
+    }
+}
+
 private actor TestLocationService: LocationService {
     struct RouteWrite: Sendable {
         let coordinate: Coordinate
@@ -631,6 +723,8 @@ private actor TestLocationService: LocationService {
     nonisolated let events: AsyncStream<EngineEvent>
     private let routeGeneration = UUID()
     private(set) var routeWrites: [RouteWrite] = []
+    private(set) var routeBindings = 0
+    private(set) var routeFences = 0
     private var routeReply: CheckedContinuation<Bool, Never>?
     private var fenceReply: CheckedContinuation<Void, Never>?
     private var fenceFails = false
@@ -682,7 +776,8 @@ private actor TestLocationService: LocationService {
 
     func failNextClear() { clearFails = true }
     func bindRouteLocation(udid: String) -> RouteLocationBinding {
-        RouteLocationBinding(session: LocationSessionID(generation: routeGeneration, requestID: 0), usbDeviceID: 7)
+        routeBindings += 1
+        return RouteLocationBinding(session: LocationSessionID(generation: routeGeneration, requestID: 0), usbDeviceID: 7)
     }
 
     func setRouteLocation(
@@ -710,6 +805,7 @@ private actor TestLocationService: LocationService {
     func failNextFence() { fenceFails = true }
 
     func fenceLocationWrites(udid: String, binding: RouteLocationBinding) async -> LocationWriteFence {
+        routeFences += 1
         if fenceFails {
             fenceFails = false
             acknowledgeRouteWrite(success: false)

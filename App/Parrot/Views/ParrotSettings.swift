@@ -136,6 +136,14 @@ struct ParrotSettings: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                if let missing = country.missingMobileCountryCodes, !missing.isEmpty {
+                    let total = country.mobileCountryCodes.count
+                    let codes = missing.map(String.init).joined(separator: ", ")
+                    Text("Installed \(total - missing.count) of \(total) \(country.isoCode) regions — OpenCelliD has no data for \(codes)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer()
             Button("Remove", role: .destructive) {

@@ -1,10 +1,11 @@
 import Foundation
 
-/// A versioned file with a sorted 0.01° grid directory followed by packed tower records.
+/// A versioned header with MCC metadata, a sorted 0.01° grid directory, and packed tower records.
 /// Only the small directory is decoded eagerly. Records are read from the mapped file.
 struct CellTowerIndex: Sendable {
     private static let magic: UInt32 = 0x58444943 // CIDX
-    private static let version: UInt32 = 1
+    private static let legacyVersion: UInt32 = 1
+    private static let version: UInt32 = 2
     private static let headerSize = 24
     private static let cellSize = 12
     private static let recordSize = 12
@@ -30,16 +31,36 @@ struct CellTowerIndex: Sendable {
     private let recordsStart: Int
     let towerCount: Int
     let downloadedAt: Date
+    let missingMobileCountryCodes: [Int]?
 
     init(contentsOf url: URL) throws {
         let data = try Data(contentsOf: url, options: .alwaysMapped)
         let decoded = try data.withUnsafeBytes { bytes in
-            guard bytes.count >= Self.headerSize, bytes.u32(at: 0) == Self.magic,
-                  bytes.u32(at: 4) == Self.version else { throw Self.invalidExport }
+            guard bytes.count >= Self.headerSize, bytes.u32(at: 0) == Self.magic else { throw Self.invalidExport }
+            let missingMobileCountryCodes: [Int]?
+            let cellsStart: Int
+            switch bytes.u32(at: 4) {
+            case Self.legacyVersion:
+                missingMobileCountryCodes = nil
+                cellsStart = Self.headerSize
+            case Self.version:
+                let codesStart = Self.headerSize + 4
+                guard bytes.count >= codesStart else { throw Self.invalidExport }
+                let count = Int(bytes.u32(at: Self.headerSize))
+                cellsStart = codesStart + count * 4
+                guard count <= 900, bytes.count >= cellsStart else { throw Self.invalidExport }
+                let codes = stride(from: codesStart, to: cellsStart, by: 4).map { Int(bytes.u32(at: $0)) }
+                guard codes.allSatisfy({ (100...999).contains($0) }), Set(codes).count == count else {
+                    throw Self.invalidExport
+                }
+                missingMobileCountryCodes = codes
+            default:
+                throw Self.invalidExport
+            }
             let cellCount = Int(bytes.u32(at: 8))
             let towerCount = Int(bytes.u32(at: 12))
             let downloadedAt = Date(timeIntervalSince1970: Double(bytes.u64(at: 16)))
-            let recordsStart = Self.headerSize + cellCount * Self.cellSize
+            let recordsStart = cellsStart + cellCount * Self.cellSize
             guard cellCount > 0, towerCount >= cellCount,
                   bytes.count == recordsStart + towerCount * Self.recordSize else { throw Self.invalidExport }
             var cells: [Cell] = []
@@ -47,7 +68,7 @@ struct CellTowerIndex: Sendable {
             var coverage: Set<Int> = []
             var previousKey = -1
             var previousEnd = 0
-            for offset in stride(from: Self.headerSize, to: recordsStart, by: Self.cellSize) {
+            for offset in stride(from: cellsStart, to: recordsStart, by: Self.cellSize) {
                 try Task.checkCancellation()
                 let key = Int(bytes.u32(at: offset))
                 let start = Int(bytes.u32(at: offset + 4))
@@ -60,10 +81,10 @@ struct CellTowerIndex: Sendable {
                 previousEnd = start + count
             }
             guard previousEnd == towerCount else { throw Self.invalidExport }
-            return (cells, coverage, recordsStart, towerCount, downloadedAt)
+            return (cells, coverage, recordsStart, towerCount, downloadedAt, missingMobileCountryCodes)
         }
         self.data = data
-        (cells, coverage, recordsStart, towerCount, downloadedAt) = decoded
+        (cells, coverage, recordsStart, towerCount, downloadedAt, missingMobileCountryCodes) = decoded
     }
 
     /// There are no country boundaries in the exports. Nearby 0.25° tiles
@@ -223,7 +244,7 @@ struct CellTowerIndex: Sendable {
             return !digits.isEmpty && digits.allSatisfy { (48...57).contains($0) }
         }
 
-        func write(to url: URL) throws {
+        func write(to url: URL, missingMobileCountryCodes: [Int]) throws {
             guard towerCount > 0, towerCount <= Int(UInt32.max) else { throw CellTowerIndex.invalidExport }
             defer { towers.removeAll() }
 
@@ -253,6 +274,8 @@ struct CellTowerIndex: Sendable {
             buffer.appendLE(cellCount)
             buffer.appendLE(UInt32(towerCount))
             buffer.appendLE(UInt64(Date().timeIntervalSince1970))
+            buffer.appendLE(UInt32(missingMobileCountryCodes.count))
+            for code in missingMobileCountryCodes { buffer.appendLE(UInt32(code)) }
             var start = 0
             while start < towers.count {
                 let key = towers[start].key

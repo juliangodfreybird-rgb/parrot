@@ -26,15 +26,18 @@ public struct CellTowerCountry: Codable, Sendable, Hashable, Identifiable {
     /// Filled in once downloaded.
     public var towerCount: Int?
     public var downloadedAt: Date?
+    /// MCCs explicitly unavailable at download time. Nil for legacy or uninstalled data.
+    public var missingMobileCountryCodes: [Int]?
     public var id: String { isoCode }
 
     public init(isoCode: String, name: String, mobileCountryCodes: [Int],
-                towerCount: Int? = nil, downloadedAt: Date? = nil) {
+                towerCount: Int? = nil, downloadedAt: Date? = nil, missingMobileCountryCodes: [Int]? = nil) {
         self.isoCode = isoCode
         self.name = name
         self.mobileCountryCodes = mobileCountryCodes
         self.towerCount = towerCount
         self.downloadedAt = downloadedAt
+        self.missingMobileCountryCodes = missingMobileCountryCodes
     }
 }
 

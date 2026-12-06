@@ -44,23 +44,10 @@ enum ServiceFactory {
             testTowerToken = liveStore.testToken
         }
         let estimator = LocalSignalEstimator(towers: store)
-        let planner = ValhallaRoutePlanner()
+        let planner = ValhallaRoutePlanner(isAllowed: { RouteModel.realRoadsAllowed })
         return Services(location: location, tunnel: tunnel, routePlanner: planner,
-                        routePlayer: RoutePlayer(locationService: location, planner: PrivacyGatedPlanner(roads: planner),
+                        routePlayer: RoutePlayer(locationService: location, planner: planner,
                                                  signalEstimator: estimator),
                         signalEstimator: estimator, cellTowers: store, testTowerToken: testTowerToken)
-    }
-}
-
-/// Wander plans its own legs inside RoutePlayer, so it must honour the same
-/// "Use real roads" privacy choice as the Route tab. Read at call time: until the
-/// user has chosen "Use real roads", nothing is sent and legs are straight lines.
-struct PrivacyGatedPlanner: RoutePlanner {
-    let roads: any RoutePlanner
-
-    func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
-        let allowed = UserDefaults.standard.object(forKey: "followRealRoads") as? Bool == true
-        let planner: any RoutePlanner = allowed ? roads : StraightLineRoutePlanner()
-        return try await planner.plan(mode: mode, waypoints: waypoints)
     }
 }
