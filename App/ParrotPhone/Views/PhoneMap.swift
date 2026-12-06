@@ -13,6 +13,8 @@ struct PhoneMap: View {
     let confirmed: Bool
     let onDrop: (Coordinate) -> Void
     let onFavorite: (Place) -> Void
+    /// Height of the map hidden behind the bottom sheet. The map centres in the part above it.
+    var coveredBottom: CGFloat = 0
 
     @State private var routeLines: [RouteMapGeometry.Line] = []
     @State private var parkPaths: [ParkMapPath] = []
@@ -61,6 +63,7 @@ struct PhoneMap: View {
             }
             .mapStyle(.standard(elevation: .flat))
             .mapControls {}
+            .safeAreaPadding(.bottom, coveredBottom)
             .simultaneousGesture(SpatialTapGesture().onEnded { tap in
                 for place in favorites {
                     guard let point = proxy.convert(place.coordinate.mapCoordinate, to: .local),

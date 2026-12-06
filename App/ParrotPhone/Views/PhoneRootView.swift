@@ -30,6 +30,7 @@ struct PhoneRootView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var tab = PhoneTab.teleport
     @State private var detent = Self.small
+    @State private var mapHeight: CGFloat = 800
     @State private var panelPresented = false
     @State private var modal: Modal?
     @State private var camera = MapCameraPosition.region(
@@ -84,8 +85,9 @@ struct PhoneRootView: View {
         PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
                  favorites: places.favorites, current: session.current,
                  confirmed: session.isConnected && !session.isLocationUncertain,
-                 onDrop: dropPin, onFavorite: chooseFavorite)
+                 onDrop: dropPin, onFavorite: chooseFavorite, coveredBottom: coveredBottom)
             .ignoresSafeArea()
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { mapHeight = $0 }
             .overlay(alignment: .topTrailing) { mapControls.padding(.top, 8).padding(.trailing, 16) }
             .overlay(alignment: .bottomLeading) {
                 if showsJoystick {
@@ -343,6 +345,15 @@ struct PhoneRootView: View {
         center(on: place.coordinate)
     }
 
+    /// How much of the map the sheet hides, per resting size (not while dragging, so the map doesn't jitter).
+    /// Like Apple Maps, a searched place then lands in the middle of the visible map.
+    private var coveredBottom: CGFloat {
+        guard panelPresented else { return 0 }
+        if detent == Self.small { return Self.smallHeight }
+        if detent == .medium { return mapHeight / 2 }
+        return mapHeight * 0.6  // large: the map is mostly hidden; keep the point in the strip that's left
+    }
+
     private func center(on coordinate: Coordinate, distance: Double = 2_100) {
         withAnimation(.easeInOut(duration: 0.3)) {
             camera = .camera(MapCamera(centerCoordinate: coordinate.mapCoordinate, distance: distance))
@@ -382,6 +393,9 @@ struct PhoneRootView: View {
         }
         // Debug screenshots of the other tabs: PARROT_DEMO_TAB=route|wander|house
         switch environment["PARROT_DEMO_TAB"] {
+        case "search":
+            try? await Task.sleep(for: .seconds(1))
+            center(on: palace.coordinate)
         case "route":
             tab = .route
             routeDraft.add(crissy.coordinate)
