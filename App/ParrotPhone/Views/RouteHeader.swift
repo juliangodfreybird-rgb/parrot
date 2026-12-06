@@ -1,7 +1,7 @@
 import ParrotCore
 import SwiftUI
 
-/// Summary plus Start / Pause / Stop: the part that stays visible at the small detent.
+/// Summary plus Start / Pause / Stop. The sheet opens to medium when playback starts so these stay reachable.
 struct RouteHeader: View {
     let session: PhoneSession
     let draft: PhoneRouteDraft
@@ -55,7 +55,7 @@ struct RouteHeader: View {
 
     private var canStart: Bool {
         draft.plannedRoute != nil && !draft.isPlanning && draft.canEdit && session.isConnected
-            && session.teleportDestination == nil && session.goHomePhase == .idle
+            && session.teleportDestination == nil && session.goHomePhase == .idle && !session.isRunningCommand
     }
 
     private var startButton: some View {

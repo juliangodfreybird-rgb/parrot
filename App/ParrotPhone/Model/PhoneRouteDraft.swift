@@ -97,14 +97,6 @@ final class PhoneRouteDraft {
         return true
     }
 
-    /// Brings the draft back after the tab was recreated, from the route the map still holds.
-    func restore(from route: PlannedRoute) {
-        guard waypoints.isEmpty, canEdit else { return }
-        waypoints = route.waypoints.enumerated().map { PhoneRouteWaypoint(coordinate: $1, name: "Point \($0 + 1)") }
-        mode = route.mode
-        plannedRoute = route
-    }
-
     func setNotice(_ message: String?) { notice = message }
 
     func replan() {

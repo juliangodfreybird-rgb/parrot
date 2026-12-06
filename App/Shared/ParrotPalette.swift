@@ -8,8 +8,9 @@ import UIKit
 
 /// Every colour used by both Parrot apps lives here, so Mac and iPhone always match.
 enum ParrotPalette {
-    /// Asset-backed (identical AccentColor.colorset in both apps).
-    static let accent = Color.accentColor
+    /// Parrot's own teal from the AccentColor asset (identical in both apps).
+    /// Not `Color.accentColor`: on the Mac that follows the user's system accent instead.
+    static let accent = Color("AccentColor")
 
     // Semantic colours
     static let warning = Color.orange
@@ -76,12 +77,20 @@ private extension Color {
         #if canImport(AppKit)
         guard let rgb = NSColor(self).usingColorSpace(.deviceRGB) else { return opacity(0.65) }
         let (r, g, b) = (rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
-        #else
-        var (r, g, b, a) = (CGFloat(0), CGFloat(0), CGFloat(0), CGFloat(0))
-        guard UIColor(self).getRed(&r, green: &g, blue: &b, alpha: &a) else { return opacity(0.65) }
-        #endif
         return Color(red: r * (1 - amount) + amount,
                      green: g * (1 - amount) + amount,
                      blue: b * (1 - amount) + amount)
+        #else
+        // Resolved per appearance so light and dark mode each blend their own variant.
+        let base = UIColor(self)
+        return Color(UIColor { traits in
+            var (r, g, b, a) = (CGFloat(0), CGFloat(0), CGFloat(0), CGFloat(0))
+            guard base.resolvedColor(with: traits).getRed(&r, green: &g, blue: &b, alpha: &a) else {
+                return base.withAlphaComponent(0.65)
+            }
+            return UIColor(red: r * (1 - amount) + amount, green: g * (1 - amount) + amount,
+                           blue: b * (1 - amount) + amount, alpha: 1)
+        })
+        #endif
     }
 }

@@ -101,14 +101,9 @@ struct PhoneRouteTests {
         #expect(draft.waypoints.count == 2)
     }
 
-    @Test func loadCapsAndRestoreRebuildsFromRoute() async {
+    @Test func loadCaps() async {
         let draft = draft()
         draft.load(mode: .bike, points: (0..<40).map(Self.point))
         #expect(draft.waypoints.count == 25)
-        let route = makeRoute(Self.point(0), Self.point(1))
-        let fresh = self.draft()
-        fresh.restore(from: route)
-        #expect(fresh.points == [Self.point(0), Self.point(1)])
-        #expect(fresh.mode == route.mode)
     }
 }

@@ -40,7 +40,6 @@ struct PhoneRootView: View {
     @State private var pinHaptic = 0
     @State private var places: PlacesStore
     // Drafts belong to the sheet tabs. The map also displays plans from the active session.
-    @State private var draftRoute: PlannedRoute?
     @State private var draftWander: WanderArea?
     @State private var draftHouse: HouseArea?
     // Shared with the Mac app's code: Saved items (Route/Wander/House) and the Wander/House editors.
@@ -67,7 +66,7 @@ struct PhoneRootView: View {
         _places = State(initialValue: PlacesStore())
     }
 
-    private var route: PlannedRoute? { session.pendingRoute ?? session.playingRoute ?? (tab == .route ? draftRoute : nil) }
+    private var route: PlannedRoute? { session.pendingRoute ?? session.playingRoute ?? (tab == .route ? routeDraft.plannedRoute : nil) }
     private var wander: WanderArea? {
         if case let .wander(area)? = session.playingAmbient { return area }
         return tab == .wander ? draftWander : nil
@@ -134,6 +133,13 @@ struct PhoneRootView: View {
                     center(on: coordinate, distance: 1_500)
                 }
             }
+            // Watched here (not in RouteTab) so a change made from any tab re-plans the draft.
+            .onChange(of: session.settings.followRealRoads) { _, _ in routeDraft.replan() }
+            // Pause/Stop don't fit the small sheet, so open it to medium when playback starts.
+            .onChange(of: session.hasPlayback) { _, playing in
+                if playing, detent == Self.small { detent = .medium }
+                if !playing { library.reportLoad(nil) }
+            }
             .onChange(of: typeSize) { _, size in
                 if size.isAccessibilitySize, detent == Self.small { detent = .medium }
             }
@@ -168,7 +174,7 @@ struct PhoneRootView: View {
                             showsDetails: detent != Self.small,
                             onChoose: selectPlace, onSearchFocus: expandDetails)
             case .route:
-                RouteTab(session: session, library: library, plannedRoute: $draftRoute, pin: pin?.coordinate, draft: routeDraft)
+                RouteTab(session: session, library: library, pin: pin?.coordinate, draft: routeDraft)
             case .wander:
                 WanderTab(session: session, ambient: ambient, library: library, area: $draftWander, pin: pin?.coordinate)
             case .house:

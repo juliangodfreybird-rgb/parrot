@@ -4,7 +4,6 @@ import SwiftUI
 struct RouteTab: View {
     let session: PhoneSession
     let library: LibraryModel
-    @Binding var plannedRoute: PlannedRoute?
     let pin: Coordinate?
 
     let draft: PhoneRouteDraft
@@ -38,8 +37,6 @@ struct RouteTab: View {
         .onChange(of: pin) { _, new in
             if let new { draft.add(new) }
         }
-        .onChange(of: draft.plannedRoute) { _, new in plannedRoute = new }
-        .onChange(of: session.settings.followRealRoads) { _, _ in draft.replan() }
     }
 
     private var effectiveSettings: MovementSettings {

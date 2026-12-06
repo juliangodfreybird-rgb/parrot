@@ -30,6 +30,7 @@ import ParrotCore
     /// True while a session owns the location, so editing and loading are blocked.
     static func isBusy(_ session: PhoneSession) -> Bool {
         session.playingAmbient != nil || session.playingRoute != nil || session.hasPlayback
+            || session.isRestoring || session.isRunningCommand
     }
 
     static func movement(_ session: PhoneSession) -> MovementSettings {

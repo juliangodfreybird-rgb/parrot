@@ -341,6 +341,8 @@ final class PhoneSession {
     @ObservationIgnored private var candidateStartSpot: Coordinate?
     @ObservationIgnored private var keepAliveID: UUID?
     private var pendingCommands = 0
+    /// True while a start/stop/restore command is queued or running; Start buttons stay disabled.
+    var isRunningCommand: Bool { pendingCommands > 0 }
     private var joystickActive = false
 
     init(control: any PhoneLocationControl, startSpots: StartSpotStore, settings: AppSettings,
@@ -447,6 +449,8 @@ final class PhoneSession {
                 pendingRoute = nil
                 homePlanNote = nil
             } else {
+                // A second quick tap on Start is queued behind the first: ignore it.
+                guard playingRoute == nil, playingAmbient == nil else { return }
                 resetGoHome()
             }
             resetJoystick()
@@ -461,6 +465,7 @@ final class PhoneSession {
 
     func startAmbient(plan: AmbientPlan, settings: MovementSettings) async {
         await withCommand {
+            guard playingRoute == nil, playingAmbient == nil else { return }
             resetGoHome()
             resetJoystick()
             message = nil
