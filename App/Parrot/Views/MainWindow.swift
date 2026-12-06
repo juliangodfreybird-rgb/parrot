@@ -56,6 +56,14 @@ struct MainWindow: View {
                 case .joystick, .house:
                     Spacer()
                 }
+                Divider()
+                SettingsLink {
+                    Label("Settings", systemImage: "gearshape")
+                }
+                .buttonStyle(.borderless)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
             .navigationSplitViewColumnWidth(min: 290, ideal: 320, max: 390)
             .accessibilityIdentifier("Parrot sidebar")

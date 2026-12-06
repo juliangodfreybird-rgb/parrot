@@ -14,6 +14,7 @@ struct OverpassStopSigns: Sendable {
     private static let maximumDistance = 50_000.0
 
     struct WayPosition: Sendable {
+        let id: Int64
         let path: PathDistances
         let position: Double
     }
@@ -68,7 +69,7 @@ struct OverpassStopSigns: Sendable {
                 guard points.count == ids.count else { continue }
                 let path = PathDistances(points)
                 for (index, id) in ids.enumerated() where tags[id] != nil {
-                    ways[id, default: []].append(WayPosition(path: path, position: path.values[index]))
+                    ways[id, default: []].append(WayPosition(id: element.id, path: path, position: path.values[index]))
                 }
             }
 

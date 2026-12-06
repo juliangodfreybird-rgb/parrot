@@ -7,10 +7,12 @@ struct ParrotApp: App {
     @NSApplicationDelegateAdaptor(ParrotAppDelegate.self) private var delegate
     private let model: AppModel
     private let cellTowers: any CellTowerData
+    private let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
 
     init() {
         let services = ServiceFactory.make()
         cellTowers = services.cellTowers
+        testTowerToken = services.testTowerToken
         model = AppModel(locationService: services.location, tunnel: services.tunnel,
                          routePlanner: services.routePlanner, routePlayer: services.routePlayer,
                          signalEstimator: services.signalEstimator)
@@ -26,7 +28,7 @@ struct ParrotApp: App {
         .commands { ParrotCommands(model: model) }
 
         Settings {
-            ParrotSettings(route: model.route, cellTowers: cellTowers)
+            ParrotSettings(route: model.route, cellTowers: cellTowers, testTowerToken: testTowerToken)
         }
 
         MenuBarExtra("Parrot", systemImage: "location.circle") {

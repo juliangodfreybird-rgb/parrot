@@ -41,7 +41,7 @@ struct LocationMap: View {
                 }
                 ForEach(Array(waypoints.enumerated()), id: \.element.id) { index, waypoint in
                     Annotation("Point \(index + 1), \(waypoint.pin.name)",
-                               coordinate: waypoint.pin.coordinate.mapCoordinate) {
+                               coordinate: waypoint.pin.coordinate.mapCoordinate, anchor: .center) {
                         waypointBadge(index + 1, waypoint: waypoint, proxy: proxy)
                     }
                 }
@@ -51,33 +51,34 @@ struct LocationMap: View {
                 }
                 if let phoneLocation {
                     let title = phoneLocation.isConfirmed ? "Current iPhone location" : "Last confirmed iPhone location"
-                    Annotation(title, coordinate: phoneLocation.pin.coordinate.mapCoordinate, anchor: .top) {
-                        VStack(spacing: 4) {
-                            Image(systemName: phoneLocation.isConfirmed ? "iphone.gen3" : "clock")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(phoneLocation.isConfirmed ? Color.white : Color.orange)
-                                .padding(7)
-                                .background(phoneLocation.isConfirmed ? AnyShapeStyle(.indigo) : AnyShapeStyle(.regularMaterial),
-                                            in: Circle())
-                                .overlay {
-                                    Circle().strokeBorder(phoneLocation.isConfirmed ? Color.white : Color.orange, lineWidth: 2)
-                                }
-                            if !phoneLocation.isConfirmed {
-                                Text(title)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3)
-                                    .background(.regularMaterial, in: Capsule())
+                    Annotation(title, coordinate: phoneLocation.pin.coordinate.mapCoordinate, anchor: .center) {
+                        Image(systemName: phoneLocation.isConfirmed ? "iphone.gen3" : "clock")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(phoneLocation.isConfirmed ? Color.white : Color.orange)
+                            .frame(width: 28, height: 28)
+                            .background(phoneLocation.isConfirmed ? AnyShapeStyle(.indigo) : AnyShapeStyle(.regularMaterial),
+                                        in: Circle())
+                            .overlay {
+                                Circle().strokeBorder(phoneLocation.isConfirmed ? Color.white : Color.orange, lineWidth: 2)
                             }
-                        }
-                        .shadow(radius: 2, y: 1)
-                        .padding(.top, 4)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(title) at \(phoneLocation.pin.name)")
+                            .overlay(alignment: .bottom) {
+                                if !phoneLocation.isConfirmed {
+                                    Text(title)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 3)
+                                        .background(.regularMaterial, in: Capsule())
+                                        .fixedSize()
+                                        .alignmentGuide(.bottom) { $0[.top] - 4 }
+                                }
+                            }
+                            .shadow(radius: 2, y: 1)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("\(title) at \(phoneLocation.pin.name)")
                     }
                 }
                 if let previewPosition {
-                    Annotation("Preview position", coordinate: previewPosition.mapCoordinate) {
+                    Annotation("Preview position", coordinate: previewPosition.mapCoordinate, anchor: .center) {
                         Circle()
                             .fill(.white)
                             .overlay { Circle().strokeBorder(.blue, lineWidth: 3) }

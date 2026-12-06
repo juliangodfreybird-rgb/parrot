@@ -109,7 +109,7 @@ struct RouteHUD: View {
                 PercentButton(symbol: "minus", label: "Lower speed", enabled: route.speedPercent > range.lowerBound) {
                     route.setSpeedPercent(route.speedPercent - $0)
                 }
-                .frame(width: 26, height: 22)
+                .frame(width: 26, height: 26)
                 Text(route.speedPercent.formatted(.number) + "%")
                     .font(.callout.weight(.semibold).monospacedDigit())
                     .frame(minWidth: 42)
@@ -120,7 +120,7 @@ struct RouteHUD: View {
                 PercentButton(symbol: "plus", label: "Raise speed", enabled: route.speedPercent < range.upperBound) {
                     route.setSpeedPercent(route.speedPercent + $0)
                 }
-                .frame(width: 26, height: 22)
+                .frame(width: 26, height: 26)
             }
             Text("% of automatic speed")
                 .font(.caption2)
@@ -214,11 +214,18 @@ private struct PercentButton: NSViewRepresentable {
 
     func makeNSView(context: Context) -> RepeatButton {
         let button = RepeatButton()
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .bold)
+            .applying(.init(paletteColors: [.white]))
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+            .withSymbolConfiguration(config)
         button.setAccessibilityLabel(label)
         button.toolTip = label
-        button.controlSize = .small
-        button.bezelStyle = .rounded
+        // Light-blue circle with a white symbol (user's design).
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.wantsLayer = true
+        button.layer?.backgroundColor = RepeatButton.fill.cgColor
+        button.layer?.masksToBounds = true
         button.target = button
         button.action = #selector(RepeatButton.click)
         return button
@@ -226,12 +233,25 @@ private struct PercentButton: NSViewRepresentable {
 
     func updateNSView(_ button: RepeatButton, context: Context) {
         button.isEnabled = enabled
+        button.alphaValue = enabled ? 1 : 0.4
         if !enabled { button.endPress() }
         button.step = step
     }
 
     final class RepeatButton: NSButton {
+        static let fill = NSColor(calibratedRed: 0.42, green: 0.74, blue: 0.98, alpha: 1)
+        static let pressedFill = NSColor(calibratedRed: 0.27, green: 0.60, blue: 0.90, alpha: 1)
         var step: ((Int) -> Void)?
+
+        override func layout() {
+            super.layout()
+            layer?.cornerRadius = min(bounds.width, bounds.height) / 2
+        }
+
+        override func highlight(_ flag: Bool) {
+            super.highlight(flag)
+            layer?.backgroundColor = (flag ? Self.pressedFill : Self.fill).cgColor
+        }
         private var repeatTask: Task<Void, Never>?
         private var repeated = false
 
@@ -312,17 +332,27 @@ private struct SpeedLimitSign: View {
     @ViewBuilder
     private func sign(value: Double) -> some View {
         if units == .miles {
-            VStack(spacing: 1) {
-                Text("SPEED LIMIT")
-                    .font(.system(size: 6, weight: .black))
+            // US regulatory sign (MUTCD R2-1): tall white panel, thick inset black
+            // border with rounded corners, "SPEED / LIMIT" stacked over a big number.
+            VStack(spacing: 0) {
+                Text("SPEED")
+                    .font(.system(size: 9.5, weight: .medium).width(.condensed))
+                Text("LIMIT")
+                    .font(.system(size: 9.5, weight: .medium).width(.condensed))
                 Text(value, format: .number.precision(.fractionLength(0)))
-                    .font(.system(size: 17, weight: .black, design: .monospaced))
+                    .font(.system(size: 22, weight: .heavy).width(.condensed))
+                    .minimumScaleFactor(0.6)
+                    .lineLimit(1)
+                    .padding(.top, 1)
             }
-            .frame(width: 45, height: 34)
-            .background(.white, in: RoundedRectangle(cornerRadius: 3))
+            .tracking(0.3)
+            .padding(.horizontal, 4)
+            .frame(width: 38, height: 54)
+            .background(.white, in: RoundedRectangle(cornerRadius: 4))
             .overlay {
-                RoundedRectangle(cornerRadius: 3).inset(by: 2).strokeBorder(.black, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 3).inset(by: 2.5).strokeBorder(.black, lineWidth: 1.8)
             }
+            .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
         } else {
             Text(value, format: .number.precision(.fractionLength(0)))
                 .font(.system(size: 15, weight: .black, design: .monospaced))

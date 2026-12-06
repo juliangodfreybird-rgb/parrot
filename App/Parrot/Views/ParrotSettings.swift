@@ -4,6 +4,7 @@ import SwiftUI
 struct ParrotSettings: View {
     @Bindable var route: RouteModel
     let cellTowers: any CellTowerData
+    let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
 
     @State private var token = ""
     @State private var tokenSaved = false
@@ -14,6 +15,8 @@ struct ParrotSettings: View {
     @State private var downloadID: UUID?
     @State private var isCancelling = false
     @State private var changingTowers = false
+    @State private var testingToken = false
+    @State private var tokenVerified = false
     @State private var error: ParrotError?
 
     var body: some View {
@@ -36,7 +39,10 @@ struct ParrotSettings: View {
                 .buttonStyle(.bordered)
 
                 tokenControls
-                    .disabled(changingTowers || downloadTask != nil)
+                    .disabled(changingTowers || testingToken || downloadTask != nil)
+                if tokenVerified {
+                    Label("OpenCelliD accepted the token", systemImage: "checkmark.circle")
+                }
                 downloadControls
                 ForEach(installed) { country in
                     installedRow(country)
@@ -45,6 +51,7 @@ struct ParrotSettings: View {
                 if let error {
                     Label(error.message, systemImage: "exclamationmark.circle")
                         .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Text("Cell data © OpenCelliD contributors, CC BY-SA 4.0")
                     .font(.caption)
@@ -71,11 +78,19 @@ struct ParrotSettings: View {
                     .accessibilityLabel("Remove access token")
             } else {
                 SecureField("Access token", text: $token)
-                Button("Save") { saveToken(token.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                    .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .onChange(of: token) { tokenVerified = false }
+                Button("Save") { saveToken(token) }
+                    .disabled(trimmedToken.isEmpty)
+                if let testTowerToken {
+                    Button(testingToken ? "Testing…" : "Test token") { testToken(using: testTowerToken) }
+                        .disabled(trimmedToken.isEmpty)
+                        .help("Uses one cell lookup without spending a file download.")
+                }
             }
         }
     }
+
+    private var trimmedToken: String { token.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var downloadableCountries: [CellTowerCountry] {
         cellTowers.availableCountries.filter { country in !installed.contains { $0.id == country.id } }
@@ -140,6 +155,7 @@ struct ParrotSettings: View {
     private func saveToken(_ value: String?) {
         changingTowers = true
         error = nil
+        tokenVerified = false
         token = ""
         Task {
             defer { changingTowers = false }
@@ -148,6 +164,22 @@ struct ParrotSettings: View {
                 tokenSaved = await cellTowers.hasToken()
             } catch {
                 self.error = error
+            }
+        }
+    }
+
+    private func testToken(using check: @escaping @Sendable (String) async throws(ParrotError) -> Void) {
+        let candidate = trimmedToken
+        testingToken = true
+        tokenVerified = false
+        error = nil
+        Task {
+            defer { testingToken = false }
+            do throws(ParrotError) {
+                try await check(candidate)
+                tokenVerified = trimmedToken == candidate
+            } catch {
+                if trimmedToken == candidate { self.error = error }
             }
         }
     }

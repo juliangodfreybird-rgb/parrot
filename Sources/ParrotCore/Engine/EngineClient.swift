@@ -58,6 +58,7 @@ public actor EngineClient {
     private let eventContinuation: AsyncStream<EngineEvent>.Continuation
     private let engineDirectory: URL
     private let log: @Sendable (String) -> Void
+    private let waitForFenceDeadline: @Sendable (ContinuousClock.Instant) async throws -> Void
     private var helper: Helper?
     private var retirement: Retirement?
     private var fencedBindings: [String: Int] = [:]
@@ -72,6 +73,15 @@ public actor EngineClient {
         engineDirectory: URL? = nil,
         log: @escaping @Sendable (String) -> Void = { _ in }
     ) {
+        self.init(engineDirectory: engineDirectory, log: log) { deadline in
+            try await Task.sleep(until: deadline, clock: .continuous)
+        }
+    }
+
+    init(
+        engineDirectory: URL?, log: @escaping @Sendable (String) -> Void = { _ in },
+        waitForFenceDeadline: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void
+    ) {
         let packageEngine = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -82,6 +92,7 @@ public actor EngineClient {
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
         self.engineDirectory = engineDirectory ?? override ?? packageEngine
         self.log = log
+        self.waitForFenceDeadline = waitForFenceDeadline
         (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(256))
     }
 
@@ -179,8 +190,14 @@ public actor EngineClient {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Payload, LocationSessionID), any Error>) in
-                let timer = Task { [weak self] in
-                    do { try await Task.sleep(until: deadline, clock: .continuous) }
+                let timer = Task { [weak self, waitForFenceDeadline] in
+                    do {
+                        if isFence {
+                            try await waitForFenceDeadline(deadline)
+                        } else {
+                            try await Task.sleep(until: deadline, clock: .continuous)
+                        }
+                    }
                     catch { return }
                     await self?.fail(id, helperID: helper.id, error: EngineClientError.timeout(command))
                 }

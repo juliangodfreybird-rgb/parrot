@@ -122,7 +122,7 @@ struct StopSignPlannerTests {
         let outbound = Coordinate(latitude: 40, longitude: -74.9994)
         let returning = Coordinate(latitude: 40, longitude: -74.9983)
         let stub = PlannerStub(trip(waypoints), trace: trace(waypoints, edges: """
-            {"begin_shape_index":0,"end_shape_index":1,"forward":true}
+            {"begin_shape_index":0,"end_shape_index":1,"way_id":20,"forward":true}
             """), overpass: stops([
                 node(1, outbound, #", "direction":"backward""#),
                 node(2, returning, #", "direction":"forward","stop":"all""#),
@@ -159,27 +159,61 @@ struct StopSignPlannerTests {
         #expect(route.trafficControls.compactMap { rules[$0.pathIndex] } == [.outbound, .returnOnly])
     }
 
-    @Test func skipsDirectionalSignsWhenMatchingWayOrdersDisagree() async throws {
+    @Test(arguments: [false, true])
+    func skipsDirectionalSignsWhenMatchingWayOrdersDisagree(_ hasWayIDs: Bool) async throws {
         let directional = Coordinate(latitude: 40, longitude: -74.9994)
         let allWay = Coordinate(latitude: 40, longitude: -74.9988)
         let undirected = Coordinate(latitude: 40, longitude: -74.9982)
         let intersection = Coordinate(latitude: 40, longitude: -74.9993)
-        let points = [start, intersection, end]
-        let stub = PlannerStub(trip(points), trace: trace(points, edges: """
-            {"begin_shape_index":0,"end_shape_index":1,"forward":true},
-            {"begin_shape_index":1,"end_shape_index":2,"forward":true}
-            """), overpass: stops([
+        let points = hasWayIDs ? [start, directional, allWay, undirected, end] : [start, intersection, end]
+        let trace = hasWayIDs ? self.trace(points, edges: """
+            {"begin_shape_index":0,"end_shape_index":1,"way_id":20},
+            {"begin_shape_index":1,"end_shape_index":2,"way_id":21},
+            {"begin_shape_index":2,"end_shape_index":3,"way_id":20},
+            {"begin_shape_index":3,"end_shape_index":4,"way_id":20}
+            """) : self.trace(points, edges: """
+            {"begin_shape_index":0,"end_shape_index":1},
+            {"begin_shape_index":1,"end_shape_index":2}
+            """)
+        let stub = PlannerStub(trip(points), trace: trace, overpass: stops([
                 node(1, directional, #", "direction":"forward""#),
                 node(2, allWay, #", "direction":"forward","stop":"all""#), node(3, undirected),
                 point(10, start), point(11, end), way(20, [10, 1, 2, 3, 11]), way(21, [11, 3, 2, 1, 10]),
             ]))
         let route = try await stub.planner.plan(mode: .drive, waypoints: waypoints)
-        #expect(route.trafficControls.count == 2)
-        for (control, expected) in zip(route.trafficControls, [allWay, undirected]) {
-            #expect(MovementGeodesy.distance(from: route.path[control.pathIndex], to: expected) < 0.01)
-        }
-        let first = try #require(route.trafficControls.first)
-        #expect(StopSignRule.rules(in: route)[first.pathIndex] == .allWay)
+        try #require(route.trafficControls.count == 1)
+        let control = try #require(route.trafficControls.first)
+        #expect(MovementGeodesy.distance(from: route.path[control.pathIndex], to: undirected) < 0.01)
+    }
+
+    @Test(arguments: [false, true])
+    func acceptsShortWaysTraversedEndToEndAndUsesWayIDsWhenPresent(_ hasWayIDs: Bool) async throws {
+        let shortStart = Coordinate(latitude: 40, longitude: -74.9991)
+        let stop = Coordinate(latitude: 40, longitude: -74.999)
+        let shortEnd = Coordinate(latitude: 40, longitude: -74.9989)
+        let parallel = Coordinate(latitude: 40.000012, longitude: -74.998)
+        let points = [start, shortStart, shortEnd, end]
+        let stub = PlannerStub(trip(points), trace: trace(points, edges: hasWayIDs ? """
+            {"begin_shape_index":0,"end_shape_index":1,"way_id":30},
+            {"begin_shape_index":1,"end_shape_index":2,"way_id":"20"},
+            {"begin_shape_index":2,"end_shape_index":3,"way_id":31}
+            """ : """
+            {"begin_shape_index":0,"end_shape_index":1},
+            {"begin_shape_index":1,"end_shape_index":2},
+            {"begin_shape_index":2,"end_shape_index":3}
+            """), overpass: stops([
+                node(1, stop, #", "direction":"forward""#), node(2, parallel),
+                point(10, shortStart), point(11, shortEnd),
+                point(12, .init(latitude: parallel.latitude, longitude: shortEnd.longitude)),
+                point(13, .init(latitude: parallel.latitude, longitude: end.longitude)),
+                way(20, [10, 1, 11]), way(21, [12, 2, 13]),
+            ]))
+        let route = try await stub.planner.plan(mode: .drive, waypoints: waypoints)
+        #expect(stub.requests.map { $0.url?.path } == ["/route", "/trace_attributes"])
+        #expect(route.trafficControls.count == (hasWayIDs ? 1 : 2))
+        let control = try #require(route.trafficControls.first)
+        #expect(StopSignRule.rules(in: route)[control.pathIndex] == .outbound)
+        #expect(MovementGeodesy.distance(from: route.path[control.pathIndex], to: stop) < 0.01)
     }
 
     @Test func trafficSignalTakesPrecedenceAndAnExistingStopGainsTheAllWayRule() async throws {

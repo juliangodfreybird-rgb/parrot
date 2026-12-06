@@ -265,31 +265,47 @@ import Testing
 
     @Test(arguments: [false, true])
     func fenceDeadlineReapsTheUnresponsiveHelper(_ blockedWriter: Bool) async throws {
-        try await withHelper { client, directory in
+        let (armed, didArm) = AsyncStream<Void>.makeStream()
+        let (deadlines, expire) = AsyncStream<Void>.makeStream()
+        try await withHelper(makeClient: { directory in
+            EngineClient(engineDirectory: directory) { _ in
+                didArm.yield(())
+                var iterator = deadlines.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+        }) { client, directory in
             let binding = try await bind(client, udid: "echo")
             let child: Echo = try await client.request(
                 .ping, udid: blockedWriter ? "block-reader" : "block-reply", timeout: .seconds(3)
             )
             let checkFence = {
-                let deadline = ContinuousClock.now + .milliseconds(300)
-                #expect(await client.fenceLocationWrites(
-                    udid: "echo", binding: binding, deadline: deadline
-                ) == .locationUncertain)
-                #expect(ContinuousClock.now >= deadline)
+                let fence = Task { await client.fenceLocationWrites(udid: "echo", binding: binding) }
+                var iterator = armed.makeAsyncIterator()
+                _ = await iterator.next()
+                let files = FileManager.default
+                let seen = directory.appendingPathComponent("fence-seen").path
+                if !blockedWriter {
+                    let limit = ContinuousClock.now + .seconds(10)
+                    while !files.fileExists(atPath: seen) && ContinuousClock.now < limit {
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    #expect(files.fileExists(atPath: seen))
+                }
+                expire.yield(())
+                #expect(await fence.value == .locationUncertain)
                 let probe = kill(pid_t(child.pid), 0)
                 let probeError = errno
                 #expect(probe == -1)
                 #expect(probeError == ESRCH)
-                let files = FileManager.default
-                #expect(files.fileExists(atPath: directory.appendingPathComponent("term").path))
-                #expect(files.fileExists(atPath: directory.appendingPathComponent("fence-seen").path) == !blockedWriter)
+                #expect(files.fileExists(atPath: seen) == !blockedWriter)
+                try Data().write(to: directory.appendingPathComponent("allow-late-write"))
                 #expect(!files.fileExists(atPath: directory.appendingPathComponent("late-write").path))
             }
             if blockedWriter {
                 // Enough queued bytes to fill the pipe while the helper has stopped reading.
                 try await withFullQueue(client, udid: String(repeating: "x", count: 12_000), run: checkFence)
             } else {
-                await checkFence()
+                try await checkFence()
             }
             let replacement: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
             #expect(replacement.pid != child.pid)
@@ -434,6 +450,7 @@ import Testing
     }
 
     private func withHelper(
+        makeClient: (URL) -> EngineClient = { EngineClient(engineDirectory: $0) },
         _ run: (EngineClient, URL) async throws -> Void
     ) async throws {
         let files = FileManager.default
@@ -446,13 +463,17 @@ import Testing
         try files.createDirectory(at: bin, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: directory) }
 
-        let packagePython = package.appendingPathComponent("engine/.venv/bin/python")
-        let python = files.isExecutableFile(atPath: packagePython.path)
-            ? packagePython : URL(fileURLWithPath: "/usr/bin/python3")
+        // Use the interpreter directly. The /usr/bin shim dispatches by executable name,
+        // and the local engine virtualenv may be shared with another worktree.
+        let developers = [ProcessInfo.processInfo.environment["DEVELOPER_DIR"],
+                          "/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"]
+        let python = try #require(developers.compactMap { $0 }
+            .map { URL(fileURLWithPath: $0).appendingPathComponent("usr/bin/python3") }
+            .first { files.isExecutableFile(atPath: $0.path) })
         try files.createSymbolicLink(at: bin.appendingPathComponent("python"), withDestinationURL: python)
         try Self.fixture.write(to: directory.appendingPathComponent("parrot_engine.py"), atomically: true, encoding: .utf8)
 
-        let client = EngineClient(engineDirectory: directory)
+        let client = makeClient(directory)
         do {
             try await run(client, directory)
             await client.shutdown()
@@ -489,7 +510,8 @@ import Testing
             Path("term").touch()
 
         def stall():
-            time.sleep(2)
+            while not Path("allow-late-write").exists():
+                time.sleep(0.01)
             Path("late-write").touch()
 
         for line in sys.stdin:

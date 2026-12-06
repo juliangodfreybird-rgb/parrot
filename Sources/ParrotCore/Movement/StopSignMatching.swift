@@ -59,7 +59,7 @@ enum StopSignMatching {
             }
             let nearby = existing[firstExisting...].prefix { $0.position <= position + controlSpacing }
             guard nearby.allSatisfy({ $0.kind == .stopSign }) else { continue }
-            let wayDirections = matchingWayDirections(for: match, on: path, roadSpan: roadSpan)
+            let wayDirections = matchingWayDirections(for: match, on: path, roadSpan: roadSpan, traceEdges: traceEdges)
             guard !wayDirections.isEmpty,
                   let rule = stopRule(for: match, wayDirections: wayDirections, intersections: intersections)
             else { continue }
@@ -111,7 +111,8 @@ enum StopSignMatching {
     private static func stopRule(for match: Match, wayDirections: Set<Bool>, intersections: [Double]) -> StopSignRule? {
         let node = match.node
         let direction: Bool?
-        if let wayForward = node.wayForward, wayDirections.count == 1, let routeForward = wayDirections.first {
+        if let wayForward = node.wayForward {
+            guard wayDirections.count == 1, let routeForward = wayDirections.first else { return nil }
             direction = wayForward == routeForward
         } else if node.isAllWay || node.tags["direction"] == "both" {
             direction = nil
@@ -129,17 +130,38 @@ enum StopSignMatching {
     }
 
     private static func matchingWayDirections(for match: Match, on path: PathDistances,
-                                              roadSpan: ClosedRange<Double>) -> Set<Bool> {
+                                              roadSpan: ClosedRange<Double>,
+                                              traceEdges: [ValhallaTraceAttributes.MatchedEdge]) -> Set<Bool> {
+        let first = firstIndex(in: traceEdges) { $0.end >= match.position - tolerance }
+        let nearby = traceEdges[first...].prefix { $0.start <= match.position + tolerance }
+        let identified = nearby.filter { ($0.wayID ?? 0) > 0 }
+        if !identified.isEmpty {
+            var directions: Set<Bool> = []
+            for way in match.node.ways {
+                for edge in identified where edge.wayID == way.id {
+                    let local = localWayDirections(at: min(edge.end, max(edge.start, match.position)),
+                                                   on: path, span: edge.start...edge.end, way: way)
+                    directions.formUnion(local.isEmpty ? [true, false] : local)
+                }
+            }
+            return directions
+        }
+
         var directions: Set<Bool> = []
         for way in match.node.ways {
-            for forward in [true, false] where !directions.contains(forward) {
+            let required = min(minimumWayOverlap, way.path.length)
+            guard required > 0 else { continue }
+            let candidates: Set<Bool> = required < minimumWayOverlap
+                ? localWayDirections(at: match.position, on: path, span: roadSpan, way: way)
+                : [true, false]
+            for forward in candidates where !directions.contains(forward) {
                 let orientation = forward ? 1.0 : -1.0
                 func overlap(_ direction: Double) -> Double {
                     let wayDirection = direction * orientation
                     let routeAvailable = direction > 0 ? roadSpan.upperBound - match.position
                         : match.position - roadSpan.lowerBound
                     let wayAvailable = wayDirection > 0 ? way.path.length - way.position : way.position
-                    let limit = min(minimumWayOverlap, routeAvailable, wayAvailable)
+                    let limit = min(required, routeAvailable, wayAvailable)
                     var covered = 0.0
                     while covered < limit {
                         let next = min(limit, covered + waySampleSpacing)
@@ -150,10 +172,36 @@ enum StopSignMatching {
                     }
                     return covered
                 }
-                if overlap(-1) + overlap(1) >= minimumWayOverlap - 1e-6 {
+                let overlapTolerance = required < minimumWayOverlap ? 0.1 : 1e-6
+                if overlap(-1) + overlap(1) >= required - overlapTolerance {
                     directions.insert(forward)
                 }
             }
+        }
+        return directions
+    }
+
+    private static func localWayDirections(at position: Double, on path: PathDistances, span: ClosedRange<Double>,
+                                           way: OverpassStopSigns.WayPosition) -> Set<Bool> {
+        let routePoint = path.coordinate(at: position)
+        let wayPoint = way.path.coordinate(at: way.position)
+        var directions: Set<Bool> = []
+        for side in [-1.0, 1.0] {
+            let routeAvailable = side > 0 ? span.upperBound - position : position - span.lowerBound
+            guard routeAvailable > 0.01 else { continue }
+            func alignment(forward: Bool) -> Double {
+                let waySide = forward ? side : -side
+                let wayAvailable = waySide > 0 ? way.path.length - way.position : way.position
+                let distance = min(5, routeAvailable, wayAvailable)
+                guard distance > 0.01 else { return -1 }
+                let routeHeading = MovementGeodesy.bearing(from: routePoint, to: path.coordinate(at: position + side * distance))
+                let wayHeading = MovementGeodesy.bearing(from: wayPoint, to: way.path.coordinate(at: way.position + waySide * distance))
+                return cos((routeHeading - wayHeading) * .pi / 180)
+            }
+            let forward = alignment(forward: true)
+            let backward = alignment(forward: false)
+            if forward >= 0.5, forward >= backward - 0.01 { directions.insert(true) }
+            if backward >= 0.5, backward >= forward - 0.01 { directions.insert(false) }
         }
         return directions
     }

@@ -54,6 +54,7 @@ public actor RoutePlayer: RoutePlaying {
 
     private let locationService: any LocationService
     private let seed: UInt64
+    private let previewClock: @Sendable (@escaping @Sendable () async -> Bool) async -> Void
     private let sampleContinuation: AsyncStream<MovementSample>.Continuation
     private let stateContinuation: AsyncStream<PlaybackState>.Continuation
     private let fixContinuation: AsyncStream<AcknowledgedRouteFix>.Continuation
@@ -74,8 +75,16 @@ public actor RoutePlayer: RoutePlaying {
     private var transition = UUID()
 
     public init(locationService: any LocationService, seed: UInt64? = nil) {
+        self.init(locationService: locationService, seed: seed) { tick in
+            await Self.runClock(every: .milliseconds(100), tick: tick)
+        }
+    }
+
+    init(locationService: any LocationService, seed: UInt64? = nil,
+         previewClock: @escaping @Sendable (@escaping @Sendable () async -> Bool) async -> Void) {
         self.locationService = locationService
         self.seed = seed ?? UInt64.random(in: .min ... .max)
+        self.previewClock = previewClock
         (samples, sampleContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         (stateUpdates, stateContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(16))
         (acknowledgedFixes, fixContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -132,8 +141,8 @@ public actor RoutePlayer: RoutePlaying {
 
         switch target {
         case .preview:
-            driver = Task { [weak self] in
-                await Self.runClock(every: .milliseconds(100)) { [weak self] in
+            driver = Task { [weak self, previewClock] in
+                await previewClock { [weak self] in
                     await self?.tick(id: id, target: target) ?? false
                 }
             }

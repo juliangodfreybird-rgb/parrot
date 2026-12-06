@@ -68,7 +68,7 @@ struct MovementPlannerTests {
         let attributes = try #require(filters["attributes"] as? [String])
         #expect(Set(attributes).isSuperset(of: [
             "shape", "edge.speed_limit", "edge.road_class", "edge.use", "edge.tunnel", "edge.length",
-            "edge.begin_shape_index", "edge.end_shape_index", "edge.traffic_signal", "node.traffic_signal"
+            "edge.begin_shape_index", "edge.end_shape_index", "edge.way_id", "edge.traffic_signal", "node.traffic_signal"
         ]))
 
         #expect(route.source == .roads)

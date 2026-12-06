@@ -9,6 +9,7 @@ enum ServiceFactory {
         let routePlayer: any RoutePlaying
         let signalEstimator: any SignalEstimator
         let cellTowers: any CellTowerData
+        let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
     }
 
     /// Demo mode runs the whole app without an iPhone, using simulated services.
@@ -32,10 +33,19 @@ enum ServiceFactory {
 
         // Demo mode keeps a fake tower store (no Keychain, no downloads); the
         // estimator is real in both modes so Preview shows genuine signal levels.
-        let store: any CellTowerData = isDemoMode ? MockCellTowerData() : OpenCellIDStore()
+        let store: any CellTowerData
+        let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
+        if isDemoMode {
+            store = MockCellTowerData()
+            testTowerToken = nil
+        } else {
+            let liveStore = OpenCellIDStore()
+            store = liveStore
+            testTowerToken = liveStore.testToken
+        }
         let estimator = LocalSignalEstimator(towers: store)
         return Services(location: location, tunnel: tunnel, routePlanner: ValhallaRoutePlanner(),
                         routePlayer: RoutePlayer(locationService: location),
-                        signalEstimator: estimator, cellTowers: store)
+                        signalEstimator: estimator, cellTowers: store, testTowerToken: testTowerToken)
     }
 }

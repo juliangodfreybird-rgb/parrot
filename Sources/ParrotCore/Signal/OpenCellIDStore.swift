@@ -70,6 +70,49 @@ public actor OpenCellIDStore: CellTowerData {
         }
     }
 
+    /// Check API authentication with one cell lookup, using API credits instead of a file download.
+    public func testToken(_ token: String) async throws(ParrotError) {
+        let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { throw Self.badToken }
+        // OpenCelliD's documented example cell. A "Cell not found" reply still confirms authentication.
+        var endpoint = URLComponents(string: "https://opencellid.org/cell/get?mcc=260&mnc=2&lac=10250&cellid=26511&radio=UMTS&format=json")!
+        endpoint.queryItems?.append(URLQueryItem(name: "key", value: token))
+        endpoint.percentEncodedQuery = endpoint.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = endpoint.url else { throw Self.badToken }
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        let response: URLResponse
+        let data: Data
+        do {
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            (data, response) = try await session.data(for: request, delegate: RejectRedirects())
+        } catch {
+            let friendly = Self.friendlyError(for: error)
+            if friendly.code == "tower_offline" { throw friendly }
+            throw Self.tokenCheckFailed
+        }
+        guard let http = response as? HTTPURLResponse else { throw Self.tokenCheckFailed }
+        let lookup = try? JSONDecoder().decode(CellLookup.self, from: data)
+        if http.statusCode == 401 || lookup?.code == 2 { throw Self.badToken }
+        if http.statusCode == 429 || lookup?.code == 7 {
+            throw ParrotError(code: "tower_api_limit", message: "OpenCelliD’s daily API lookup limit was reached. Try testing the token tomorrow.")
+        }
+        if http.statusCode == 403 || lookup?.code == 4 {
+            throw ParrotError(code: "tower_api_access", message: "OpenCelliD refused API access for this token.")
+        }
+        guard http.statusCode == 200, let lookup,
+              (lookup.code == nil && lookup.lat != nil && lookup.lon != nil) ||
+                (lookup.code == 1 && lookup.error?.lowercased() == "cell not found")
+        else { throw Self.tokenCheckFailed }
+    }
+
+    private struct CellLookup: Decodable {
+        let lat: Double?
+        let lon: Double?
+        let code: Int?
+        let error: String?
+    }
+
     public func download(countryCode: String, progress: @escaping @Sendable (Double?) -> Void) async throws(ParrotError) {
         let code = countryCode.uppercased()
         guard let country = availableCountries.first(where: { $0.isoCode == code }) else {
@@ -158,6 +201,7 @@ public actor OpenCellIDStore: CellTowerData {
         let export = TowerExport(limits: limits)
         progress(0)
         let step = 0.9 / Double(country.mobileCountryCodes.count)
+        var downloadedMCC = false
         for (index, mcc) in country.mobileCountryCodes.enumerated() {
             try Task.checkCancellation()
             let base = Double(index) * step
@@ -169,15 +213,19 @@ public actor OpenCellIDStore: CellTowerData {
                               URLQueryItem(name: "file", value: "\(mcc).csv.gz")]
             url.percentEncodedQuery = url.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             guard let endpoint = url.url else { throw badToken }
-            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData)
-            request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            let download = TowerArchiveDownload(export: export, mcc: mcc) { fraction in
+            let request = TowerArchiveDownload.archiveRequest(to: endpoint)
+            let download = TowerArchiveDownload(export: export, mcc: mcc, token: token) { fraction in
                 progress(fraction.map { base + $0 * step * 0.8 })
             }
-            try await download.run(request, configuration: configuration)
+            do {
+                try await download.run(request, configuration: configuration)
+                downloadedMCC = true
+            } catch let error as ParrotError where error == missingArchive {
+                // Some countries list MCCs for which OpenCelliD has no file.
+            }
             progress(base + step)
         }
+        guard downloadedMCC else { throw missingArchive }
         try Task.checkCancellation()
         try export.builder.write(to: indexFile)
         try Task.checkCancellation()
@@ -200,17 +248,20 @@ public actor OpenCellIDStore: CellTowerData {
     static let dailyLimit = ParrotError(code: "tower_daily_limit", message:
         "OpenCelliD’s daily download limit was reached. Try downloading again tomorrow.")
 
+    static let missingArchive = ParrotError(code: "tower_no_data", message:
+        "OpenCelliD has no tower files for this country.")
+
+    static let rejectedRedirect = ParrotError(code: "tower_redirect", message:
+        "OpenCelliD redirected the download too many times or to an untrusted address.")
+
+    private static let tokenCheckFailed = ParrotError(code: "tower_token_check", message:
+        "OpenCelliD couldn’t verify the token. Try again later.")
+
     private static func friendlyError(for error: any Error) -> ParrotError {
         if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
             return ParrotError(code: "cancelled", message: "The tower download was cancelled.")
         }
-        switch (error as? ParrotError)?.code {
-        case badToken.code: return badToken
-        case dailyLimit.code: return dailyLimit
-        case CellTowerIndex.invalidExport.code: return CellTowerIndex.invalidExport
-        case TowerExport.tooLarge.code: return TowerExport.tooLarge
-        default: break
-        }
+        if let friendly = error as? ParrotError { return friendly }
         if isOutOfSpace(error as NSError) {
             return ParrotError(code: "tower_disk_full", message: "There isn’t enough disk space for this country’s tower data.")
         }

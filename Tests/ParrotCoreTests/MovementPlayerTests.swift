@@ -5,7 +5,8 @@ import Testing
 struct MovementPlayerTests {
     @Test func previewScalesTicksAndPreservesStateDuringPause() async throws {
         let service = MovementLocationFake()
-        let player = RoutePlayer(locationService: service, seed: 12)
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: service, seed: 12) { clock.yield($0) }
         let route = movementTestRoute(mode: .walk, meters: 35)
         let target = PlaybackTarget.preview(timeScale: 100)
         var samples = player.samples.makeAsyncIterator()
@@ -16,21 +17,30 @@ struct MovementPlayerTests {
         #expect(await states.next() == .playing(target))
         let start = try #require(await samples.next())
         #expect(start.elapsed == 0)
+        var driver = ticks.makeAsyncIterator()
+        let tick = try #require(await driver.next())
+        #expect(await tick())
         let first = try #require(await samples.next())
         #expect(first.elapsed == 10)
         #expect(first.distanceCoveredMeters > 0)
 
         await player.pause()
         #expect(await states.next() == .paused(target))
-        try await Task.sleep(for: .milliseconds(250))
+        #expect(await tick())
+        #expect(await tick())
         #expect(await player.state == .paused(target))
         await player.resume()
         #expect(await states.next() == .playing(target))
+        #expect(await tick())
         let resumed = try #require(await samples.next())
         #expect(resumed.elapsed == 20)
         #expect(resumed.distanceCoveredMeters > first.distanceCoveredMeters)
 
-        #expect(try await eventually { await player.state == .finished(target) })
+        for _ in 0..<10 {
+            if await player.state == .finished(target) { break }
+            #expect(await tick())
+        }
+        try #require(await player.state == .finished(target))
         let final = try #require(await samples.next())
         #expect(final.finished)
         #expect(final.onPath == route.path.last)
@@ -41,17 +51,22 @@ struct MovementPlayerTests {
     }
 
     @Test func updatesWhilePausedApplyAfterResumeWithoutRestarting() async throws {
-        let player = RoutePlayer(locationService: MovementLocationFake(), seed: 25)
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: MovementLocationFake(), seed: 25) { clock.yield($0) }
         let target = PlaybackTarget.preview(timeScale: 100)
         let route = movementTestRoute(mode: .walk, meters: 500)
         var samples = player.samples.makeAsyncIterator()
         await player.start(route: route, settings: .init(gpsWobble: false), target: target)
         _ = await samples.next()
+        var driver = ticks.makeAsyncIterator()
+        let tick = try #require(await driver.next())
+        #expect(await tick())
         let before = try #require(await samples.next())
         await player.pause()
         await player.update(settings: .init(repeatMode: .loop, gpsWobble: false, speedPercent: 200))
         #expect(await player.state == .paused(target))
         await player.resume()
+        #expect(await tick())
         let after = try #require(await samples.next())
         #expect(after.elapsed == before.elapsed + 10)
         #expect(after.distanceCoveredMeters > before.distanceCoveredMeters)

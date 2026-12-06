@@ -18,7 +18,7 @@ struct ValhallaTraceRequest: Encodable {
     struct Filters: Encodable {
         let action = "include"
         let attributes = [
-            "shape", "edge.begin_shape_index", "edge.end_shape_index", "edge.length",
+            "shape", "edge.begin_shape_index", "edge.end_shape_index", "edge.length", "edge.way_id",
             "edge.speed_limit", "edge.road_class", "edge.use", "edge.tunnel",
             "edge.traffic_signal", "node.traffic_signal",
         ]
@@ -52,6 +52,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
 
         let beginShapeIndex: Int
         let endShapeIndex: Int
+        let wayID: Int64?
         let length: Double?
         let roadClass: String?
         let use: String?
@@ -66,6 +67,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
         enum CodingKeys: String, CodingKey {
             case beginShapeIndex = "begin_shape_index"
             case endShapeIndex = "end_shape_index"
+            case wayID = "way_id"
             case roadClass = "road_class"
             case trafficSignal = "traffic_signal"
             case stopSign = "stop_sign"
@@ -79,6 +81,8 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             beginShapeIndex = try values.decode(Int.self, forKey: .beginShapeIndex)
             endShapeIndex = try values.decode(Int.self, forKey: .endShapeIndex)
+            wayID = (try? values.decode(Int64.self, forKey: .wayID))
+                ?? (try? values.decode(String.self, forKey: .wayID)).flatMap(Int64.init)
             length = try values.decodeIfPresent(Double.self, forKey: .length)
             roadClass = try values.decodeIfPresent(String.self, forKey: .roadClass)
             use = try values.decodeIfPresent(String.self, forKey: .use)
@@ -155,6 +159,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
     struct MatchedEdge {
         let start: Double
         let end: Double
+        let wayID: Int64?
     }
 
     func enrich(_ route: PlannedRoute, routedShape: [Coordinate], usesMPH: Bool,
@@ -282,7 +287,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             cutIndices[distance].map { TrafficControl(pathIndex: $0, kind: kind) }
         }
         enriched.segments.append(contentsOf: enriched.trafficControls.map { MovementTraffic.marker(at: $0.pathIndex) })
-        return (enriched, ranges.map { MatchedEdge(start: $0.start, end: $0.end) })
+        return (enriched, ranges.map { MatchedEdge(start: $0.start, end: $0.end, wayID: $0.edge.wayID) })
     }
 }
 
