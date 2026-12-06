@@ -52,9 +52,10 @@ public struct OverpassStreets: Sendable {
         guard area.center.isValid, WanderArea.radiusRange.contains(area.radius), area.mode != .drive else { return nil }
         let highways = (Self.commonHighways + (area.mode == .walk ? Self.walkHighways : Self.bikeHighways))
             .joined(separator: "|")
+        let services = Self.excludedServices.joined(separator: "|")
         let query = """
             [out:json][timeout:25][maxsize:67108864];
-            way["highway"~"^(\(highways))$"](\(Self.boundingBox(area)))->.streets;
+            way["highway"~"^(\(highways))$"]["area"!="yes"]["service"!~"^(\(services))$"](\(Self.boundingBox(area)))->.streets;
             .streets out body \(Self.maxWays);
             node(w.streets);
             out skel \(Self.maxNodes);
@@ -99,6 +100,8 @@ public struct OverpassStreets: Sendable {
         "primary", "primary_link", "secondary", "secondary_link", "tertiary", "tertiary_link",
         "unclassified", "residential", "living_street", "service", "track", "path", "cycleway",
     ]
+    /// Driveways, parking aisles and the like lead into yards and lots, never explore them.
+    private static let excludedServices = ["driveway", "parking_aisle", "drive-through", "emergency_access"]
     private static let walkHighways = ["pedestrian", "footway", "steps"]
     private static let bikeHighways = ["pedestrian", "footway", "bridleway"]
 
@@ -172,6 +175,8 @@ public struct OverpassStreets: Sendable {
                   (OverpassStreets.commonHighways + (mode == .walk ? OverpassStreets.walkHighways : OverpassStreets.bikeHighways))
                     .contains(highway), tags["area"] != "yes", tags["motorroad"] != "yes" else { return nil }
             let modeAccess = tags[mode == .walk ? "foot" : "bicycle"]
+            if highway == "service", tags["service"] != "alley" { return nil }
+            if let service = tags["service"], OverpassStreets.excludedServices.contains(service) { return nil }
             let allowed = ["yes", "designated", "permissive", "official"]
             if let modeAccess, !allowed.contains(modeAccess) { return nil }
             if modeAccess == nil {

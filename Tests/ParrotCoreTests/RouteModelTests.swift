@@ -79,7 +79,12 @@ struct RouteModelTests {
         }
         #expect(await planner.cancellations == 2)
         #expect(model.plannedRoute?.source == .straightLine)
-        #expect(await player.state == .playing(target))
+        // Town never walks without real streets, so revoking consent while loading stops it.
+        guard case let .failed(error) = await player.state else {
+            Issue.record("Expected Town to stop once consent was revoked.")
+            return
+        }
+        #expect(error.code == "wander_needs_real_roads")
         await model.shutdown()
     }
 

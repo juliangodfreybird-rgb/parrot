@@ -210,6 +210,35 @@ final class AmbientModel {
         parkPathIsOpen
     }
 
+    private static let minimumLoopLength = 60.0
+    private static let loopTooSmallMessage = "Make the loop a bit bigger before closing it."
+
+    /// The open path has enough points and length to close back onto its own start.
+    var canCloseParkLoop: Bool {
+        guard parkPathIsOpen, let path = parkPaths.last, path.count >= 3, path.first != path.last else { return false }
+        return ParkPathGeometry(paths: [path]).paths[0].length >= Self.minimumLoopLength
+    }
+
+    func closeParkLoop() {
+        guard let first = parkPaths.last?.first, canCloseParkLoop else { return }
+        _ = closeParkLoop(at: first)
+    }
+
+    private func closeParkLoop(at first: Coordinate) -> Bool {
+        var candidate = parkPaths
+        candidate[candidate.count - 1].append(first)
+        if let failure = ParkPathGeometry(paths: candidate).failure {
+            wanderEditMessage = failure == .crossings ? Self.parkCrossingMessage : Self.parkPathSpacingMessage
+            return false
+        }
+        parkPaths = candidate
+        parkPathIsOpen = false
+        wanderEditMessage = nil
+        saveWander()
+        resetWanderTool()
+        return true
+    }
+
     func finishParkPath() {
         guard canFinishParkPath else { return }
         if parkPaths.last?.count == 1 { parkPaths.removeLast() }
@@ -239,6 +268,14 @@ final class AmbientModel {
     }
 
     private func addParkPoint(_ coordinate: Coordinate) -> Bool {
+        if parkPathIsOpen, let path = parkPaths.last, path.count >= 3, let first = path.first, path.last != first,
+           ParkPathGeometry(paths: [path]).isWithinSpacing(coordinate, of: first) {
+            guard canCloseParkLoop else {
+                wanderEditMessage = Self.loopTooSmallMessage
+                return false
+            }
+            return closeParkLoop(at: first)
+        }
         if parkPathIsOpen && parkPaths.last?.count == Self.maxParkPathPoints {
             wanderEditMessage = "This path has \(Self.maxParkPathPoints) points. Finish it to start another."
             return false
@@ -564,6 +601,10 @@ private struct ParkPathGeometry {
         return nil
     }
 
+    func isWithinSpacing(_ coordinate: Coordinate, of other: Coordinate) -> Bool {
+        simd_distance_squared(projection.point(coordinate), projection.point(other)) <= Self.spacing * Self.spacing
+    }
+
     func snapped(_ coordinate: Coordinate, to paths: ArraySlice<Path>) -> Coordinate? {
         let point = projection.point(coordinate)
         var nearest: Coordinate?
@@ -594,6 +635,7 @@ private struct ParkPathGeometry {
         let points: [Point]
         let segments: [Segment]
         private let cumulative: [Double]
+        let length: Double
 
         init(coordinates: [Coordinate], projection: Projection) {
             self.coordinates = coordinates
@@ -607,6 +649,7 @@ private struct ParkPathGeometry {
                 total += simd_length(segment.end - segment.start)
             }
             cumulative = offsets
+            length = total
         }
 
         func contains(_ point: Point) -> Bool {

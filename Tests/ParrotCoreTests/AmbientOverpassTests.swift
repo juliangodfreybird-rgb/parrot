@@ -89,6 +89,34 @@ struct AmbientOverpassTests {
         #expect(graph.edges.count == (mode == .walk ? 6 : 4))
     }
 
+    @Test func drivewaysAndPrivateWaysNeverEnterTheGraph() async throws {
+        let transport: OverpassStreets.Transport = { request in
+            let spots = (0..<20).map { wanderPoint(Double($0 * 10) - 100, 0) }
+            var elements: [[String: Any]] = spots.enumerated().map { index, point in
+                ["type": "node", "id": index + 1, "lat": point.latitude, "lon": point.longitude]
+            }
+            func way(_ id: Int, _ nodes: [Int], _ name: String, _ tags: [String: String]) -> [String: Any] {
+                ["type": "way", "id": id, "nodes": nodes, "tags": tags.merging(["name": name]) { $1 }]
+            }
+            elements += [
+                way(1, [1, 2, 3], "Maple Ct", ["highway": "residential"]),
+                way(2, [3, 4, 5], "Sidewalk", ["highway": "footway", "footway": "sidewalk"]),
+                way(3, [5, 6], "Driveway", ["highway": "service", "service": "driveway"]),
+                way(4, [6, 7], "Aisle", ["highway": "service", "service": "parking_aisle"]),
+                way(5, [7, 8], "Plain service", ["highway": "service"]),
+                way(6, [8, 9], "Private foot", ["highway": "footway", "foot": "private"]),
+                way(7, [9, 10], "Customers", ["highway": "footway", "access": "customers"]),
+                way(8, [10, 11], "Plaza", ["highway": "pedestrian", "area": "yes"]),
+                way(9, [11, 12], "Destination", ["highway": "residential", "access": "destination"]),
+            ]
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (try JSONSerialization.data(withJSONObject: ["elements": elements]), response)
+        }
+        let lookup = try #require(RoutePlanningConsent.streetTestConsent().source(transport).lookup())
+        let graph = try #require(await lookup.fetch(StreetRequest(center: wanderCenter, radius: 300, mode: .walk)))
+        #expect(Set(graph.edges.compactMap(\.name)) == ["Maple Ct", "Sidewalk"])
+    }
+
     @Test func offAndRevokedBeforeDispatchNeverReachTransport() async throws {
         let consent = RoutePlanningConsent.streetTestConsent(false)
         let transport = StreetTransportFake()

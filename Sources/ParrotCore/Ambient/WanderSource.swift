@@ -16,7 +16,6 @@ final class WanderSource: AmbientSource {
     private let area: WanderArea
     private let start: Date
     private let isPark: Bool
-    private let synthetic: StreetGraph?
     private var graph: StreetGraph
     private var node: Int
     private var favoriteNodes: [Int?]
@@ -31,6 +30,8 @@ final class WanderSource: AmbientSource {
     private var componentEdgeCount = 0
     private static let maxSnapDistance = 150.0
     private var clock = 0.0
+    /// Relaxed stroll pace for the whole session (cruise speed, m/s), seeded.
+    private let strollSpeed: Double
 
     private var visited: Set<Int> = []
     private var previousEdge: Int?
@@ -45,7 +46,6 @@ final class WanderSource: AmbientSource {
     private var streetSpan = 0
     private var streetBatchBase = 0.0
     private var nextGraph: StreetGraph?
-    private var nextIsFetched = false
     private var usingFetchedStreets = false
     /// Town only: waiting for the street fetch to resolve; the walker stays still meanwhile.
     private var awaitingStreets = false
@@ -68,26 +68,22 @@ final class WanderSource: AmbientSource {
             ? min(radii.upperBound, max(radii.lowerBound, area.radiusMeters)) : radii.lowerBound
         area.favorites = area.favorites.filter { $0.coordinate.isValid }
         self.start = start
+        var pace = SplitMix64(state: seed ^ 0x5354_524F_4C4C_0001)
+        strollSpeed = area.mode == .bike ? pace.uniform(in: 3.5...5) : pace.uniform(in: 0.9...1.2)
 
         switch area.style {
         case .town:
             isPark = false
             let request = StreetRequest(center: area.center, radius: area.radiusMeters, mode: area.mode)
             area.favorites = area.favorites.filter { request.contains($0.coordinate) }
-            let streets = StreetGraph.synthetic(center: area.center, radius: area.radiusMeters, mode: area.mode)
-            graph = streets
-            synthetic = streets
-            let placed = Self.place(on: streets, from: area.center)!
-            node = placed.node
-            connector = placed.connector
-            origin = placed.origin
-            let reach = streets.reachableNodes(from: node)
-            component = reach
-            componentEdgeCount = streets.edges.filter { reach.contains($0.a) }.count
-            favoriteNodes = Self.favoriteNodes(area.favorites, in: streets, component: reach)
+            // Town walks real streets only: nothing moves until a fetched graph is adopted.
+            graph = StreetGraph.Builder().build()
+            node = 0
+            origin = area.center
+            favoriteNodes = area.favorites.map { _ in nil }
+            awaitingStreets = true
         case let .park(paths):
             isPark = true
-            synthetic = nil
             let drawn = try ParkStreetGraph.build(paths: paths, near: area.center)
             guard !drawn.edges.isEmpty else {
                 throw ParrotError(code: "wander_no_park_paths", message: "Draw at least one path for Park mode.")
@@ -108,6 +104,14 @@ final class WanderSource: AmbientSource {
         motionSeed = seed ^ 0x1234_5678
         motion = AmbientMotion(mode: area.mode, at: origin, settings: settings,
                                seed: motionSeed, signal: signal)
+        Self.calm(&motion)
+    }
+
+    /// At a favourite the reported point stays put, re-fixing only every few minutes by a metre or so.
+    private static func calm(_ motion: inout AmbientMotion) {
+        motion.refixInterval = 120...300
+        motion.refixMeters = 1...4
+        motion.weakSignalSensitive = false
     }
 
     var request: StreetRequest? {
@@ -136,14 +140,12 @@ final class WanderSource: AmbientSource {
         motion.update(settings: settings)
     }
 
-    /// One short connector from `point` to the nearest street, or a direct start on the
-    /// street when it is too far to walk across property.
+    /// Starts on the nearest real street edge; nil when none is within `maxSnapDistance`.
+    /// The only connector is along that edge to its end node, never across property.
     private static func place(on graph: StreetGraph, from point: Coordinate)
         -> (node: Int, connector: [Coordinate], origin: Coordinate)? {
-        guard let snap = graph.snap(point) else { return nil }
-        let end = graph.nodes[snap.node]
-        if snap.distance > maxSnapDistance { return (snap.node, [end], snap.point) }
-        return (snap.node, [snap.point, end], point)
+        guard let snap = graph.snap(point), snap.distance <= maxSnapDistance else { return nil }
+        return (snap.node, [graph.nodes[snap.node]], snap.point)
     }
 
     private static func favoriteNodes(_ favorites: [FavoriteSpot], in graph: StreetGraph,
@@ -151,35 +153,28 @@ final class WanderSource: AmbientSource {
         favorites.map { graph.snap($0.coordinate, within: component)?.node }
     }
 
-    /// Hold still at the start until the street fetch resolves (`useStreets` or `useSyntheticStreets`).
+    /// Hold still at the start until the street fetch resolves (`useStreets`).
     func holdForStreets() {
-        guard !isPark, !committed, !awaitingStreets else { return }
+        guard !isPark, !committed else { return }
         awaitingStreets = true
         motion = AmbientMotion(mode: area.mode, at: area.center, settings: settings,
                                seed: motionSeed, signal: signal)
+        Self.calm(&motion)
         motion.hold(seed: random.nextSeed())
     }
 
-    /// Real streets are only ever adopted before the walk starts; later arrivals are ignored.
-    func useStreets(_ graph: StreetGraph) {
-        guard !isPark, !committed, !graph.edges.isEmpty else { return }
-        nextGraph = graph
-        nextIsFetched = true
-        awaitingStreets = false
-    }
+    /// True for a town session that has not yet been given streets (nothing moves).
+    var isAwaitingStreets: Bool { !isPark && !committed && awaitingStreets }
 
-    /// The fetch failed, timed out or was revoked. Before the walk starts this selects the
-    /// synthetic grid; once walking it changes nothing.
-    func useSyntheticStreets() {
-        guard !isPark, !committed else { return }
-        if awaitingStreets {
-            nextGraph = synthetic
-            nextIsFetched = false
-            awaitingStreets = false
-        } else if nextIsFetched {
-            nextGraph = nil
-            nextIsFetched = false
-        }
+    /// Real streets are only ever adopted before the walk starts. Returns false when no
+    /// street lies within snapping distance of the start (the session should fail).
+    @discardableResult
+    func useStreets(_ graph: StreetGraph) -> Bool {
+        guard !isPark, !committed, !graph.edges.isEmpty,
+              Self.place(on: graph, from: area.center) != nil else { return false }
+        nextGraph = graph
+        awaitingStreets = false
+        return true
     }
 
     func advance(by dt: TimeInterval) -> MovementSample {
@@ -190,7 +185,7 @@ final class WanderSource: AmbientSource {
             if resting == nil {
                 if !committed {
                     if let nextGraph {
-                        switchGraph(to: nextGraph, fetched: nextIsFetched)
+                        switchGraph(to: nextGraph, fetched: true)
                     } else if !awaitingStreets {
                         committed = true
                     }
@@ -231,6 +226,7 @@ final class WanderSource: AmbientSource {
         guard let placed = Self.place(on: next, from: area.center) else { return }
         motion = AmbientMotion(mode: area.mode, at: placed.origin, settings: settings,
                                seed: motionSeed, signal: signal)
+        Self.calm(&motion)
         graph = next
         usingFetchedStreets = fetched
         node = placed.node
@@ -272,7 +268,7 @@ final class WanderSource: AmbientSource {
         }
         connector = []
         // Batch nearby junctions to carry speed and GPS wobble through ordinary turns.
-        while length < area.mode.defaultSpeedMps * 70 || points.count < 2 {
+        while length < strollSpeed * 70 || points.count < 2 {
             let id: Int
             if headingTo != nil {
                 guard let next = detourPath.popFirst() else { break }
@@ -296,9 +292,12 @@ final class WanderSource: AmbientSource {
 
         let route = PlannedRoute(mode: area.mode, waypoints: [points[0], points[points.count - 1]],
                                  path: points, segments: segments, distanceMeters: length,
-                                 expectedDuration: length / area.mode.defaultSpeedMps,
+                                 expectedDuration: length / strollSpeed,
                                  source: usingFetchedStreets ? .roads : .straightLine)
-        motion.move(route: route, speedFactor: 1, seed: random.nextSeed())
+        // Each stretch drifts a few percent around the session pace; junction batches
+        // are short, so these changes read as brief slow-downs at turns.
+        let pace = strollSpeed * random.uniform(in: 0.93...1.05)
+        motion.move(route: route, speedFactor: pace / (area.mode.defaultSpeedMps * 1.09), seed: random.nextSeed())
         moving = true
     }
 
@@ -361,10 +360,15 @@ final class WanderSource: AmbientSource {
     }
 
     private func arrive(at index: Int) {
-        let strength = Double(weight(index) - 1)
-        let duration = isPark
-            ? 120 + 135 * strength + random.uniform(in: 0...240)
-            : random.uniform(in: (300 + 150 * strength)...(900 + 375 * strength))
+        let minutes: ClosedRange<Double>
+        switch weight(index) {
+        case 1: minutes = 3...8
+        case 2: minutes = 6...12
+        case 3: minutes = 10...20
+        case 4: minutes = 15...30
+        default: minutes = 25...45
+        }
+        let duration = random.uniform(in: minutes) * 60
         let until = clock + duration
         availableAfter[index] = until + random.uniform(in: 600...1_800)
         checkFavoritesAt = until + random.uniform(in: 45...90)

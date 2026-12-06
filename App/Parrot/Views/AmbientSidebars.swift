@@ -11,6 +11,12 @@ struct WanderSidebar: View {
     private var ambient: AmbientModel { model.ambient }
     private var route: RouteModel { model.route }
 
+    /// Town only explores real streets, so it needs the "Use real roads" consent.
+    private var townRoadsHint: String? {
+        ambient.wanderStyle == .town && route.followRealRoads != true
+            ? "Town needs \"Use real roads\" — turn it on in the Route tab or Settings, or use Park." : nil
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
@@ -24,7 +30,7 @@ struct WanderSidebar: View {
                 }
             }
             Divider()
-            AmbientPlaybackControls(model: model, kind: .wander, startHint: ambient.wanderStartHint)
+            AmbientPlaybackControls(model: model, kind: .wander, startHint: ambient.wanderStartHint ?? townRoadsHint)
                 .padding(14)
         }
     }
@@ -119,6 +125,8 @@ struct WanderSidebar: View {
             HStack(spacing: 6) {
                 Button("Finish path") { ambient.finishParkPath() }
                     .disabled(!ambient.canFinishParkPath)
+                Button("Close loop") { ambient.closeParkLoop() }
+                    .disabled(!ambient.canCloseParkLoop)
                 Button("Undo point") { ambient.undoParkPoint() }
                     .disabled(ambient.parkPaths.isEmpty)
                 Button("Clear paths", role: .destructive) { ambient.clearParkPaths() }

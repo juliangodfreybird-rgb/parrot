@@ -282,7 +282,9 @@ import Testing
     ])
     func previewLeavesAnActivePhoneSessionAlone(_ state: PlaybackState) async throws {
         let (model, service, _) = try await makeModel()
+        model.ambient.wanderStyle = .park
         model.ambient.wanderClick(pin)
+        model.ambient.wanderClick(MapPin(coordinate: MovementGeodesy.offset(from: pin.coordinate, east: 100, north: 0), name: "p"))
         if case .finished = state {
             let end = MapPin(coordinate: Coordinate(latitude: 1.000_000_01, longitude: 2), name: "Nearby")
             try await startRoute(model, end: end)
@@ -312,7 +314,9 @@ import Testing
         model.route.chooseRealRoads(false)
         model.route.add(pin)
         model.route.add(MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "End"))
+        model.ambient.wanderStyle = .park
         model.ambient.wanderClick(pin)
+        model.ambient.wanderClick(MapPin(coordinate: MovementGeodesy.offset(from: pin.coordinate, east: 100, north: 0), name: "p"))
         try await waitUntil { model.route.canStart }
         await model.previewAmbient(.wander)
         #expect(model.route.playingAmbient != nil)
@@ -434,7 +438,9 @@ import Testing
         model.route.chooseRealRoads(false)
         model.route.add(pin)
         model.route.add(MapPin(coordinate: Coordinate(latitude: 1.01, longitude: 2), name: "End"))
+        model.ambient.wanderStyle = .park
         model.ambient.wanderClick(pin)
+        model.ambient.wanderClick(MapPin(coordinate: MovementGeodesy.offset(from: pin.coordinate, east: 100, north: 0), name: "p"))
         try await waitUntil { model.route.canBeginRoutePreview }
         try #require(model.ambient.plan(for: .wander) != nil)
 
@@ -492,7 +498,9 @@ import Testing
     @Test func quitInvalidatesAmbientStartWhileSignalEstimationIsSuspended() async throws {
         let estimator = SlowStartupEstimator()
         let (model, service, _) = try await makeModel(startupEstimator: estimator)
+        model.ambient.wanderStyle = .park
         model.ambient.wanderClick(pin)
+        model.ambient.wanderClick(MapPin(coordinate: MovementGeodesy.offset(from: pin.coordinate, east: 100, north: 0), name: "p"))
         let starting = Task { await model.startPhoneAmbient(.wander) }
         let deadline = ContinuousClock.now + .seconds(2)
         while await !estimator.isEstimating && ContinuousClock.now < deadline {
@@ -616,6 +624,31 @@ import Testing
         // 90 and 45 degree corners.
         #expect(clicks([(0, 0), (0, 100), (100, 100)]) == [true, true, true])
         #expect(clicks([(0, 0), (0, 100), (70.7, 170.7)]) == [true, true, true])
+    }
+
+    @Test func parkLoopClosesOnItsStartAndRejectsTooSmallLoops() {
+        func point(_ e: Double, _ n: Double) -> MapPin {
+            MapPin(coordinate: MovementGeodesy.offset(from: pin.coordinate, east: e, north: n), name: "p")
+        }
+        let defaults = MemoryDefaults()
+        let ambient = AmbientModel(defaults: defaults)
+        ambient.wanderStyle = .park
+        for p in [point(0, 0), point(100, 0), point(100, 100), point(0, 100)] { #expect(ambient.wanderClick(p)) }
+        #expect(ambient.canCloseParkLoop)
+        #expect(ambient.wanderClick(point(6, 8)))
+        let path = ambient.parkPaths[0]
+        #expect(path.count == 5)
+        #expect(path.last == path.first)
+        #expect(!ambient.canFinishParkPath)
+        #expect(AmbientModel(defaults: defaults).parkPaths == [path])
+
+        let small = AmbientModel(defaults: MemoryDefaults())
+        small.wanderStyle = .park
+        for p in [point(0, 0), point(10, 0), point(10, 10)] { #expect(small.wanderClick(p)) }
+        #expect(!small.canCloseParkLoop)
+        #expect(!small.wanderClick(point(3, 3)))
+        #expect(small.wanderEditMessage == "Make the loop a bit bigger before closing it.")
+        #expect(small.canFinishParkPath)
     }
 
     @Test func wanderStyleAndParkPathsPersistWithTheExistingKey() {

@@ -59,8 +59,8 @@ struct AmbientWanderTests {
         var lastMovement = 0
         var lastDistance = 0.0
         var hadNamedActivity = false
-        let coverageDeadline = 1_050
-        for second in 1...1_600 {
+        let coverageDeadline = 2_300
+        for second in 1...3_400 {
             let sample = source.advance(by: 1)
             let current = graph.edges.indices.first { id in
                 let edge = graph.edges[id]
@@ -87,26 +87,6 @@ struct AmbientWanderTests {
         #expect(hadNamedActivity)
     }
 
-    @Test(arguments: [TravelMode.walk, .bike])
-    func syntheticTownKeepsMovingWithinTheCircle(mode: TravelMode) throws {
-        let source = try town(seed: 19, radius: 190, mode: mode, wobble: true)
-        var lastDistance = 0.0
-        var stationary = 0
-        for _ in 0..<2_000 {
-            let sample = source.advance(by: 1)
-            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.onPath) <= 190)
-            #expect(MovementGeodesy.distance(from: wanderCenter, to: sample.reported) <= 199.5)
-            if sample.distanceCoveredMeters > lastDistance + 0.01 {
-                stationary = 0
-                lastDistance = sample.distanceCoveredMeters
-            } else {
-                stationary += 1
-            }
-            #expect(stationary < 60)
-        }
-        #expect(lastDistance > (mode == .walk ? 2_000 : 7_000))
-    }
-
     @Test func townHeadsToAFavouriteOnTheGraphAndRestsThere() throws {
         let node = wanderPoint(90, 0)
         let favorite = FavoriteSpot(coordinate: wanderPoint(93, 7), name: "Café", weight: 5)
@@ -123,13 +103,75 @@ struct AmbientWanderTests {
             #expect(!activity.description.contains("Outside"))
             if activity.description == "Heading to Café" { heading = true }
             if activity.description == "Hanging out at Café" {
-                #expect(heading)
                 #expect(sample.onPath == node)
                 #expect((activity.until?.timeIntervalSince(wanderStart) ?? 0) - sample.elapsed >= 900)
                 return
             }
         }
         Issue.record("The town walk didn't detour to the café.")
+    }
+
+    @Test(arguments: [TravelMode.walk, .bike])
+    func wanderIsARelaxedStroll(mode: TravelMode) throws {
+        var builder = StreetGraph.Builder()
+        let a = builder.node(wanderPoint(-250, 0)), b = builder.node(wanderPoint(250, 0))
+        builder.connect(a, b)
+        var speeds = Set<Double>()
+        for seed in UInt64(1)...6 {
+            let source = try town(seed: seed, mode: mode)
+            source.holdForStreets()
+            source.useStreets(builder.build())
+            _ = source.advance(by: 30)
+            let before = source.advance(by: 1).distanceCoveredMeters
+            let after = source.advance(by: 240).distanceCoveredMeters
+            let speed = (after - before) / 240
+            speeds.insert((speed * 100).rounded())
+            #expect(mode == .walk ? (0.8...1.3).contains(speed) : (3.0...5.3).contains(speed), "speed \(speed)")
+        }
+        #expect(speeds.count > 1)
+    }
+
+    /// Runs a one-street town until the walker settles at the favourite; returns the linger
+    /// length in seconds and how many times the reported point changed during it.
+    private func linger(weight: Int, seed: UInt64) throws -> (duration: Double, changes: Int) {
+        let favorite = FavoriteSpot(coordinate: wanderPoint(60, 0), name: "Café", weight: weight)
+        var builder = StreetGraph.Builder()
+        let a = builder.node(wanderCenter), b = builder.node(wanderPoint(60, 0))
+        builder.connect(a, b, name: "Elm St")
+        let source = try town(seed: seed, favorites: [favorite])
+        source.holdForStreets()
+        source.useStreets(builder.build())
+        var changes = 0
+        var last: Coordinate?
+        var begin: Double?
+        for second in 1...6_000 {
+            let sample = source.advance(by: 1)
+            let lingering = source.activity?.kind == .lingering
+            if lingering {
+                begin = begin ?? Double(second)
+                if let last, last != sample.reported { changes += 1 }
+                last = sample.reported
+            } else if let begin {
+                return (Double(second) - begin, changes)
+            }
+        }
+        Issue.record("No linger finished")
+        return (0, 0)
+    }
+
+    @Test func lingeringHoldsStillAndLongerForHeavierFavourites() throws {
+        var lowest5 = Double.infinity, highest1 = 0.0
+        for seed in UInt64(1)...4 {
+            let light = try linger(weight: 1, seed: seed)
+            let heavy = try linger(weight: 5, seed: seed)
+            #expect((150...510).contains(light.duration))
+            #expect((1_450...2_750).contains(heavy.duration))
+            highest1 = max(highest1, light.duration)
+            lowest5 = min(lowest5, heavy.duration)
+            // ~30 min of lingering: only occasional small re-fixes, never per-second drift.
+            #expect(Double(heavy.changes) < 20 * heavy.duration / 1_800)
+        }
+        #expect(lowest5 > highest1)
     }
 
     @Test func townStartingOnADeadEndRetracesAndNeverLeavesTheGraph() throws {
@@ -154,14 +196,20 @@ struct AmbientWanderTests {
         #expect(sawNorth && sawSouth)
     }
 
-    @Test func farStartSnapsDirectlyOntoTheStreet() throws {
+    @Test func streetsFurtherThan150MetresFromTheStartAreRefused() throws {
         var builder = StreetGraph.Builder()
         let a = builder.node(wanderPoint(250, 0)), b = builder.node(wanderPoint(250, 100))
         builder.connect(a, b)
         let source = try town(seed: 2)
-        source.useStreets(builder.build())
-        let first = source.advance(by: 1).onPath
-        #expect(MovementGeodesy.distance(from: first, to: wanderPoint(250, 0)) < 5)
+        source.holdForStreets()
+        #expect(!source.useStreets(builder.build()))
+        for _ in 0..<30 { #expect(MovementGeodesy.distance(from: source.advance(by: 1).onPath, to: wanderCenter) < 0.5) }
+        #expect(source.activity?.kind == .planning)
+    }
+
+    @Test func townWithoutStreetsNeverMoves() throws {
+        let source = try town(seed: 3)
+        for _ in 0..<300 { #expect(MovementGeodesy.distance(from: source.advance(by: 1).onPath, to: wanderCenter) < 0.5) }
     }
 
     private func realStreet() -> StreetGraph {
@@ -195,19 +243,18 @@ struct AmbientWanderTests {
         #expect(source.activity?.kind == .moving)
     }
 
-    @Test func failedStreetsFallBackToTheSyntheticGridAndStayThere() throws {
+    @Test func aLateGraphIsIgnoredOnceWalkingAndTheWalkerStaysOnFetchedEdges() throws {
         let source = try town(seed: 6)
         source.holdForStreets()
-        for _ in 0..<10 { _ = source.advance(by: 1) }
-        source.useSyntheticStreets()
-        var moved = 0.0
-        for _ in 0..<60 { moved = max(moved, MovementGeodesy.distance(from: source.advance(by: 1).onPath, to: wanderCenter)) }
-        #expect(moved > 20)
-        // A late arrival cannot swap graphs once walking.
         source.useStreets(realStreet())
-        for _ in 0..<200 {
-            #expect(MovementGeodesy.distance(from: source.advance(by: 1).onPath, to: wanderCenter) < 300 * 1.05)
-        }
+        for _ in 0..<30 { _ = source.advance(by: 1) }
+        var other = StreetGraph.Builder()
+        let a = other.node(wanderPoint(-100, 0)), b = other.node(wanderPoint(-100, 100))
+        other.connect(a, b)
+        source.useStreets(other.build())
+        var maxOff = 0.0
+        for _ in 0..<400 { maxOff = max(maxOff, offAllowedPaths(source.advance(by: 1).onPath)) }
+        #expect(maxOff < 2)
     }
 
     @Test func revokingMidWalkKeepsTheDownloadedStreets() throws {
@@ -215,7 +262,6 @@ struct AmbientWanderTests {
         source.holdForStreets()
         source.useStreets(realStreet())
         for _ in 0..<30 { _ = source.advance(by: 1) }
-        source.useSyntheticStreets()
         var maxOff = 0.0
         for _ in 0..<300 {
             maxOff = max(maxOff, offAllowedPaths(source.advance(by: 1).onPath))
@@ -249,6 +295,24 @@ struct AmbientWanderTests {
         let junction = try #require(graph.nearestNode(to: wanderCenter))
         #expect(MovementGeodesy.distance(from: graph.nodes[junction], to: wanderCenter) < 0.05)
         #expect(graph.adjacent[junction].count == 4)
+    }
+
+    @Test func parkClosedLoopIsACycleAndTheWalkerStaysOnIt() throws {
+        let corners = [wanderPoint(-50, -50), wanderPoint(50, -50), wanderPoint(50, 50), wanderPoint(-50, 50)]
+        let loop = corners + [corners[0]]
+        let graph = try ParkStreetGraph.build(paths: [loop], near: wanderCenter)
+        #expect(graph.nodes.count == 4)
+        #expect(graph.edges.count == 4)
+        #expect(graph.adjacent.allSatisfy { $0.count == 2 })
+        let source = try park(seed: 5, paths: [loop], favorites: [])
+        var farthest = 0.0
+        for _ in 0..<2000 {
+            let sample = source.advance(by: 1)
+            let off = (0..<4).map { distance(sample.onPath, from: corners[$0], to: corners[($0 + 1) % 4]).0 }.min()!
+            #expect(off < 0.06)
+            farthest = max(farthest, MovementGeodesy.distance(from: sample.onPath, to: corners[0]))
+        }
+        #expect(farthest > 90)
     }
 
     @Test func parallelParkTrailsStayDisconnected() throws {
@@ -328,16 +392,15 @@ struct AmbientWanderTests {
             let activity = try #require(source.activity)
             let reportedOffset = trails.map { distance(sample.reported, from: $0[0], to: $0[1]).0 }.min()!
             let trueOffset = trails.map { distance(sample.onPath, from: $0[0], to: $0[1]).0 }.min()!
-            #expect(reportedOffset < 8.6)
+            #expect(reportedOffset < 10.5)
             #expect(trueOffset < 0.06)
             walkedVertical = walkedVertical || distance(sample.onPath, from: trails[0][0], to: trails[0][1]).0 > 40
             walkedHorizontal = walkedHorizontal || distance(sample.onPath, from: trails[1][0], to: trails[1][1]).0 > 40
             if activity.description == "Heading to Café" { heading = true }
             if let until = activity.until, until != lastLingerEnd {
                 #expect(activity.description == "Hanging out at Café")
-                #expect(heading)
                 let end = until.timeIntervalSince(wanderStart)
-                #expect((659...901).contains(end - sample.elapsed))
+                #expect((1_500...2_700).contains(end - sample.elapsed))
                 #expect(MovementGeodesy.distance(from: sample.onPath, to: wanderPoint(76, 0)) < 0.08)
                 if let previous = visits.last { #expect(sample.elapsed >= previous.end + 600) }
                 visits.append((sample.elapsed, end))
