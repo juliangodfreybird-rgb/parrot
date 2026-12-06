@@ -31,6 +31,7 @@ struct PhoneRootView: View {
     @State private var tab = PhoneTab.teleport
     @State private var detent = Self.small
     @State private var mapHeight: CGFloat = 800
+    @State private var searchShowingResults = false
     @State private var panelPresented = false
     @State private var modal: Modal?
     @State private var camera = MapCameraPosition.region(
@@ -170,11 +171,23 @@ struct PhoneRootView: View {
             .padding(.top, 22)
             .padding(.bottom, 12)
 
+            PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
+                             onFocus: expandDetails, isShowingResults: $searchShowingResults)
+                .id(tab)  // each tab starts with an empty search
+                .padding(.bottom, searchShowingResults ? 0 : 4)
+                .opacity(detent == Self.small ? 0 : 1)
+                .allowsHitTesting(detent != Self.small)
+
+            if !searchShowingResults { tabContent }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    @ViewBuilder private var tabContent: some View {
             switch tab {
             case .teleport:
-                TeleportTab(session: session, places: places, search: search, pin: pin,
-                            showsDetails: detent != Self.small,
-                            onChoose: selectPlace, onSearchFocus: expandDetails)
+                TeleportTab(session: session, places: places, pin: pin,
+                            showsDetails: detent != Self.small, onChoose: selectPlace)
             case .route:
                 RouteTab(session: session, library: library, pin: pin?.coordinate, draft: routeDraft)
             case .wander:
@@ -182,8 +195,32 @@ struct PhoneRootView: View {
             case .house:
                 HouseTab(session: session, ambient: ambient, library: library, area: $draftHouse, pin: pin?.coordinate)
             }
+    }
+
+    private var searchPrompt: String {
+        switch tab {
+        case .teleport: "Search places or enter coordinates"
+        case .route: "Search to add a stop"
+        case .wander: ambient.wanderTool == .addFavorite ? "Search to add a favourite spot" : "Search for the middle of the area"
+        case .house: "Search for the house"
         }
-        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    /// A search result does what a touch-and-hold would do in that tab, using the place's real name.
+    private func chooseSearchResult(_ place: PlaceResult) {
+        switch tab {
+        case .teleport:
+            selectPlace(place)
+            return
+        case .route:
+            routeDraft.add(place.coordinate, name: place.name)
+        case .wander:
+            AmbientGlue.route(pin: place.coordinate, name: place.name, kind: .wander, ambient: ambient,
+                              locked: AmbientGlue.isBusy(session))
+        case .house:
+            break  // just show the place; the outline is drawn by touching and holding around it
+        }
+        center(on: place.coordinate, distance: tab == .house ? 600 : 2_100)
     }
 
     private var tabBar: some View {

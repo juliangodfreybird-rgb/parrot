@@ -6,9 +6,10 @@ import ParrotCore
 @MainActor enum AmbientGlue {
     /// Wander pins land in `wanderClick`, House pins in `houseClick`; both ignored while something plays.
     @discardableResult
-    static func route(pin coordinate: Coordinate, kind: AmbientKind, ambient: AmbientModel, locked: Bool) -> Bool {
+    static func route(pin coordinate: Coordinate, name: String = "Dropped pin", kind: AmbientKind,
+                      ambient: AmbientModel, locked: Bool) -> Bool {
         guard !locked else { return false }
-        let pin = MapPin(coordinate: coordinate, name: "Dropped pin")
+        let pin = MapPin(coordinate: coordinate, name: name)
         switch kind {
         case .wander: return ambient.wanderClick(pin)
         case .house: ambient.houseClick(pin); return true

@@ -4,21 +4,13 @@ import SwiftUI
 struct TeleportTab: View {
     let session: PhoneSession
     let places: PlacesStore
-    let search: any PlaceSearching
     let pin: PlaceResult?
     let showsDetails: Bool
     let onChoose: (PlaceResult) -> Void
-    let onSearchFocus: () -> Void
 
-    @State private var query = ""
-    @State private var results: [PlaceResult] = []
-    @State private var searchMessage: String?
-    @State private var isSearching = false
-    @State private var searchTask: Task<Void, Never>?
     @State private var editing: FavoriteEdit?
     @State private var name = ""
     @State private var placeError: ParrotError?
-    @FocusState private var searchFocused: Bool
 
     private enum FavoriteEdit {
         case add(Coordinate)
@@ -27,20 +19,7 @@ struct TeleportTab: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            searchField
-                .padding(.horizontal, 18)
             List {
-                if !results.isEmpty {
-                    Section("Search results") {
-                        ForEach(results) { result in
-                            Button { choose(result) } label: {
-                                placeLabel(result.name, subtitle: result.subtitle)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                if let searchMessage { Text(searchMessage).font(.footnote).foregroundStyle(.secondary) }
                 if let pin { pinSection(pin) }
                 favoritesSection
                 Section {
@@ -61,16 +40,6 @@ struct TeleportTab: View {
             .allowsHitTesting(showsDetails)
             .accessibilityHidden(!showsDetails)
         }
-        .onChange(of: searchFocused) { _, focused in
-            if focused { onSearchFocus() }
-        }
-        .onChange(of: query) { _, _ in
-            searchTask?.cancel()
-            isSearching = false
-            results = []
-            searchMessage = nil
-        }
-        .onDisappear { searchTask?.cancel() }
         .alert(editorTitle, isPresented: Binding(get: { editing != nil }, set: {
             if !$0 { editing = nil }
         }), presenting: editing) { edit in
@@ -121,28 +90,6 @@ struct TeleportTab: View {
     private var editorTitle: String {
         if case .rename? = editing { return "Rename favorite" }
         return "Save favorite"
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-            TextField("Search places or enter coordinates", text: $query,
-                      prompt: Text("Search places or enter coordinates").foregroundStyle(.secondary))
-                .focused($searchFocused)
-                .submitLabel(.search)
-                .onSubmit(performSearch)
-            if isSearching {
-                ProgressView().controlSize(.small).accessibilityLabel("Searching for place")
-            } else if !query.isEmpty {
-                Button("Clear search", systemImage: "xmark.circle.fill") { query = "" }
-                    .labelStyle(.iconOnly)
-                    .foregroundStyle(.secondary)
-                    .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 44)
-        .background(.quaternary.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func pinSection(_ pin: PlaceResult) -> some View {
@@ -197,42 +144,7 @@ struct TeleportTab: View {
         .contentShape(Rectangle())
     }
 
-    private func choose(_ place: PlaceResult) {
-        searchFocused = false
-        query = ""
-        results = []
-        searchMessage = nil
-        onChoose(place)
-    }
-
-    private func performSearch() {
-        searchTask?.cancel()
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        let parts = text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-        if parts.count == 2, let latitude = Double(parts[0]), let longitude = Double(parts[1]) {
-            let coordinate = Coordinate(latitude: latitude, longitude: longitude)
-            if coordinate.isValid {
-                choose(PlaceResult(name: "Dropped pin", subtitle: "", coordinate: coordinate))
-            } else {
-                searchMessage = "Enter a valid latitude and longitude."
-            }
-            return
-        }
-        searchFocused = false
-        isSearching = true
-        searchTask = Task {
-            defer { if !Task.isCancelled { isSearching = false } }
-            do {
-                let matches = try await search.search(text)
-                guard !Task.isCancelled else { return }
-                results = matches
-                searchMessage = matches.isEmpty ? "No places found." : nil
-            } catch {
-                if !Task.isCancelled { searchMessage = "Couldn’t search for places. Try again." }
-            }
-        }
-    }
+    private func choose(_ place: PlaceResult) { onChoose(place) }
 
     private func saveFavorite(_ edit: FavoriteEdit) {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
