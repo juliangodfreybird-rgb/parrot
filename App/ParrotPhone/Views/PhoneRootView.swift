@@ -299,7 +299,7 @@ struct PhoneRootView: View {
     }
 
     private var playbackButtons: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 8) {
             switch session.state {
             case .paused:
                 Button("Resume", systemImage: "play.fill") { Task { await session.resume() } }
@@ -311,8 +311,9 @@ struct PhoneRootView: View {
             Button("Stop", systemImage: "stop.fill") { Task { await session.stop() } }
         }
         .labelStyle(.iconOnly)
-        .buttonStyle(.borderless)
-        .font(.body)
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.circle)
+        .controlSize(.large)
     }
 
     private var activityDescription: String {
@@ -448,6 +449,17 @@ struct PhoneRootView: View {
         }
         // Debug screenshots of the other tabs: PARROT_DEMO_TAB=route|wander|house
         switch environment["PARROT_DEMO_TAB"] {
+        case "playing":  // debug: a driving route already playing, Advanced on, so the live HUD shows
+            tab = .route
+            session.settings.advancedControls = true
+            session.settings.followRealRoads = true
+            routeDraft.mode = .drive
+            routeDraft.add(crissy.coordinate, name: crissy.name)
+            routeDraft.add(palace.coordinate, name: palace.name)
+            await routeDraft.waitForPlanning()
+            if let route = routeDraft.plannedRoute {
+                await session.start(route: route, settings: routeDraft.movement)
+            }
         case "search":
             try? await Task.sleep(for: .seconds(1))
             center(on: palace.coordinate)

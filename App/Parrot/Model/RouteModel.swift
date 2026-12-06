@@ -6,21 +6,6 @@ struct RouteWaypoint: Identifiable {
     var pin: MapPin
 }
 
-enum RouteUnits: String, CaseIterable, Identifiable {
-    case kilometers, miles
-
-    var id: Self { self }
-    var speedLabel: String { self == .kilometers ? "km/h" : "mph" }
-
-    static func forLocale(_ locale: Locale) -> Self {
-        locale.measurementSystem == .metric ? .kilometers : .miles
-    }
-
-    func speed(_ metersPerSecond: Double) -> Double {
-        metersPerSecond * (self == .kilometers ? 3.6 : 3600 / 1609.344)
-    }
-}
-
 // INTEGRATION: When the real estimator can report tower use, forward that
 // result here so the map attributes only estimates based on OpenCelliD data.
 protocol AttributedSignalEstimator: SignalEstimator {

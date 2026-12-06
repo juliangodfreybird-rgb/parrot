@@ -33,6 +33,9 @@ struct AmbientPlaybackBar: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                PhonePlaybackHUD(session: session) { delta in
+                    session.setSpeedPercent(session.movement.speedPercent + delta)
+                }
                 HStack {
                     Button {
                         Task { isPaused ? await session.resume() : await session.pause() }

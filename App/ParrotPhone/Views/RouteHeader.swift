@@ -6,6 +6,7 @@ struct RouteHeader: View {
     let session: PhoneSession
     let draft: PhoneRouteDraft
     let settings: MovementSettings
+    let changeSpeedPercent: (Int) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -124,6 +125,7 @@ struct RouteHeader: View {
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
+            PhonePlaybackHUD(session: session, changeSpeedPercent: changeSpeedPercent)
             HStack {
                 Button {
                     Task { if isPaused { await session.resume() } else { await session.pause() } }
@@ -153,7 +155,7 @@ struct RouteHeader: View {
     private func activity(_ route: PlannedRoute) -> String {
         let name = route.mode.routeName
         return switch session.state {
-        case .playing: "\(name) — \(session.settings.unit.format(metersPerSecond: session.sample?.speedMps ?? 0))"
+        case .playing: name
         case .paused: "\(name) paused"
         case .finished: "\(name) finished"
         case .idle, .failed: "Starting route…"

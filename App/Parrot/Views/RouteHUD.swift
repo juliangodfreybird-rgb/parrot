@@ -18,15 +18,8 @@ struct RouteHUD: View {
                     Divider().frame(height: 28)
                     signalReadout
                 }
-                if mode == .drive, route.isStoppedAtRedLight {
-                    Label("Red light", systemImage: "circle.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ParrotPalette.danger)
-                } else if route.isStoppedAtStopSign {
-                    Label("Stop sign", systemImage: "octagon.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ParrotPalette.danger)
-                }
+                HUDTrafficStop(redLight: mode == .drive && route.isStoppedAtRedLight,
+                               stopSign: route.isStoppedAtStopSign)
                 if route.advancedControls {
                     Divider()
                     HStack(alignment: .top, spacing: 14) {
@@ -81,55 +74,21 @@ struct RouteHUD: View {
     }
 
     private func speedReadout(mode: TravelMode) -> some View {
-        HStack(spacing: 8) {
-            if mode == .drive {
-                if let limit = route.sample?.speedLimitMps {
-                    SpeedLimitSign(metersPerSecond: limit, units: route.units, source: route.speedLimitSource ?? .estimated)
-                }
-            } else {
+        HUDSpeedReadout(speed: route.sample?.speedMps,
+                        limit: mode == .drive ? route.sample?.speedLimitMps : nil,
+                        source: route.speedLimitSource, units: route.units,
+                        font: compact ? .title2 : .title) {
+            if mode != .drive {
                 Image(systemName: mode.symbol)
                     .font(.title3)
                     .foregroundStyle(mode.color)
                     .accessibilityHidden(true)
             }
-            VStack(alignment: .leading, spacing: 0) {
-                if let speed = route.sample?.speedMps {
-                    Text(route.units.speed(speed), format: .number.precision(.fractionLength(0...1)))
-                        .contentTransition(.numericText())
-                } else {
-                    Text("—")
-                }
-                Text(route.units.speedLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .font((compact ? Font.title2 : .title).weight(.semibold).monospacedDigit())
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Live speed")
-            .accessibilityValue(route.sample.map {
-                "\(route.units.speed($0.speedMps).formatted(.number.precision(.fractionLength(0...1)))) \(route.units.speedLabel)"
-            } ?? "Waiting")
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var signalReadout: some View {
-        let level = route.sample?.signalLevel
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .bottom, spacing: 3) {
-                ForEach(SignalLevel.allCases) { bar in
-                    barShape(bar, filled: level.map { bar <= $0 } ?? false)
-                }
-            }
-            Text(level?.label ?? "Signal")
-                .font(.caption.weight(.medium))
-            if route.sample?.lagging == true {
-                LagIndicator()
-            }
-        }
-        .foregroundStyle(level?.indicatorColor ?? .secondary)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(level?.label ?? "Waiting for signal")\(route.sample?.lagging == true ? ", lagging" : "")")
+        HUDSignalReadout(level: route.sample?.signalLevel, lagging: route.sample?.lagging == true)
     }
 
     private var percentControl: some View {
@@ -162,52 +121,9 @@ struct RouteHUD: View {
     }
 
     private var signalControl: some View {
-        let manualLevel = if case let .manual(level) = route.signalSetting { level } else { nil as SignalLevel? }
-        return HStack(spacing: 1) {
-            Button {
-                route.setSignal(.auto)
-            } label: {
-                Text("Auto")
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 6)
-                    .frame(height: 23)
-                    .background(manualLevel == nil ? Color.accentColor.opacity(0.19) : .clear,
-                                in: RoundedRectangle(cornerRadius: 4))
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Automatic signal")
-            .accessibilityAddTraits(manualLevel == nil ? .isSelected : [])
-
-            Divider().frame(height: 13).padding(.horizontal, 2)
-
-            HStack(alignment: .bottom, spacing: 0) {
-                ForEach(SignalLevel.allCases) { bar in
-                    Button {
-                        route.setSignal(.manual(bar))
-                    } label: {
-                        barShape(bar, filled: manualLevel.map { bar <= $0 } ?? false)
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 13, height: 23, alignment: .bottom)
-                            .padding(.bottom, 4)
-                            .contentShape(Rectangle())
-                    }
-                    .help(bar.label)
-                    .accessibilityLabel(bar.label)
-                    .accessibilityAddTraits(manualLevel == bar ? .isSelected : [])
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .padding(2)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
-        .fixedSize()
+        HUDSignalControl(setting: route.signalSetting, setSignal: route.setSignal)
     }
 
-    private func barShape(_ bar: SignalLevel, filled: Bool) -> some View {
-        RoundedRectangle(cornerRadius: 1.25)
-            .opacity(filled ? 1 : 0.23)
-            .frame(width: 5, height: CGFloat(3 + bar.rawValue * 3))
-    }
 }
 
 struct RouteStopButton: View {
@@ -301,19 +217,12 @@ private struct PercentButton: NSViewRepresentable {
             repeated = false
             let start = ContinuousClock.now
             repeatTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(350))
+                try? await Task.sleep(for: PercentRepeat.initialDelay)
                 while let self, !Task.isCancelled {
                     repeated = true
-                    let held = start.duration(to: .now)
-                    step?(held >= .seconds(2) ? 3 : 1)
-                    let delay = if held >= .seconds(2) {
-                        25
-                    } else if held >= .seconds(1) {
-                        70
-                    } else {
-                        160
-                    }
-                    try? await Task.sleep(for: .milliseconds(delay))
+                    let repeatStep = PercentRepeat.step(after: start.duration(to: .now))
+                    step?(repeatStep.amount)
+                    try? await Task.sleep(for: repeatStep.delay)
                 }
             }
         }
@@ -345,96 +254,6 @@ private struct PercentButton: NSViewRepresentable {
 
         private func contains(_ event: NSEvent) -> Bool {
             bounds.contains(convert(event.locationInWindow, from: nil))
-        }
-    }
-}
-
-private struct SpeedLimitSign: View {
-    let metersPerSecond: Double
-    let units: RouteUnits
-    let source: SpeedLimitSource
-
-    var body: some View {
-        let increment = source == .estimated ? (units == .miles ? 5.0 : 10.0) : 1
-        let limit = (units.speed(metersPerSecond) / increment).rounded() * increment
-        let caption = source == .posted ? "Posted limit (OpenStreetMap)" : "Estimated limit"
-        VStack(spacing: 2) {
-            sign(value: limit)
-                .foregroundStyle(.black)
-            Text(source == .posted ? "Posted" : "Estimated")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-        }
-        .help(caption)
-        .accessibilityLabel("\(caption), \(limit.formatted(.number)) \(units.speedLabel)")
-    }
-
-    @ViewBuilder
-    private func sign(value: Double) -> some View {
-        if units == .miles {
-            // US regulatory sign (MUTCD R2-1): tall white panel, thick inset black
-            // border with rounded corners, "SPEED / LIMIT" stacked over a big number.
-            VStack(spacing: 0) {
-                Text("SPEED")
-                    .font(.system(size: 8, weight: .semibold).width(.condensed))
-                Text("LIMIT")
-                    .font(.system(size: 8, weight: .semibold).width(.condensed))
-                Text(value, format: .number.precision(.fractionLength(0)))
-                    .font(.system(size: 21, weight: .heavy).width(.condensed))
-                    .minimumScaleFactor(0.6)
-                    .lineLimit(1)
-                    .padding(.top, 1)
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 6)
-            .frame(width: 44, height: 60)
-            .background(.white, in: RoundedRectangle(cornerRadius: 4))
-            .overlay {
-                RoundedRectangle(cornerRadius: 3).inset(by: 2.5).strokeBorder(.black, lineWidth: 1.8)
-            }
-            .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
-        } else {
-            Text(value, format: .number.precision(.fractionLength(0)))
-                .font(.system(size: 15, weight: .black, design: .monospaced))
-                .frame(width: 35, height: 35)
-                .background(.white, in: Circle())
-                .overlay { Circle().strokeBorder(ParrotPalette.danger, lineWidth: 3) }
-        }
-    }
-}
-
-private struct LagIndicator: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulsing = false
-
-    var body: some View {
-        Label {
-            Text("Lagging")
-        } icon: {
-            Circle()
-                .fill(ParrotPalette.warning)
-                .frame(width: 5, height: 5)
-                .opacity(pulsing ? 0.35 : 1)
-        }
-        .font(.caption2.weight(.medium))
-        .foregroundStyle(.secondary)
-        .onChange(of: reduceMotion, initial: true) { _, reduced in
-            withAnimation(reduced ? nil : .easeInOut(duration: 0.65).repeatForever()) {
-                pulsing = !reduced
-            }
-        }
-    }
-}
-
-extension SignalLevel {
-    var label: String {
-        switch self {
-        case .four: "Strong signal"
-        case .three: "Good signal"
-        case .two: "Weak signal"
-        case .one: "Very weak signal"
         }
     }
 }

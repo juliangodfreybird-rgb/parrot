@@ -7,7 +7,13 @@ final class AppSettings {
     private let defaults: UserDefaults
     /// Shared with ParrotCore's planner: the only gate for sending route points to OpenStreetMap.
     let consent = RoutePlanningConsent()
-    var advancedControls: Bool { didSet { defaults.set(advancedControls, forKey: "advanced") } }
+    @ObservationIgnored var onMovementPreferencesChanged: (() -> Void)?
+    var advancedControls: Bool {
+        didSet {
+            defaults.set(advancedControls, forKey: "advanced")
+            if oldValue != advancedControls { onMovementPreferencesChanged?() }
+        }
+    }
     var unit: SpeedUnit { didSet { defaults.set(unit.rawValue, forKey: "unit") } }
     private(set) var realRoadsChoice: Bool? {
         didSet {
@@ -20,7 +26,12 @@ final class AppSettings {
         set { realRoadsChoice = newValue }
     }
     /// 0 = Auto, 1...4 = fixed bars (only honoured while Advanced is on).
-    var manualBars: Int { didSet { defaults.set(manualBars, forKey: "manualBars") } }
+    var manualBars: Int {
+        didSet {
+            defaults.set(manualBars, forKey: "manualBars")
+            onMovementPreferencesChanged?()
+        }
+    }
 
     var signalSetting: SignalSetting {
         guard advancedControls, let level = SignalLevel(rawValue: manualBars) else { return .auto }

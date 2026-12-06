@@ -312,6 +312,29 @@ final class PhoneSession {
 
     private(set) var state: PlaybackState = .idle
     private(set) var sample: MovementSample?
+    private var hudContext: MovementHUDContext?
+    var speedLimitSource: SpeedLimitSource? {
+        sample.flatMap { hudContext?.speedLimitSource(for: $0) }
+    }
+    var isStoppedAtRedLight: Bool {
+        sample.map { hudContext?.isStoppedAtRedLight($0) ?? false } ?? false
+    }
+    var isStoppedAtStopSign: Bool {
+        sample.map { hudContext?.isStoppedAtStopSign($0) ?? false } ?? false
+    }
+
+    private var requestedMovement = MovementSettings()
+    var movement: MovementSettings {
+        var result = requestedMovement
+        if !settings.advancedControls {
+            result.speedPercent = 100
+            result.signal = .auto
+        }
+        return result
+    }
+    @ObservationIgnored private var playbackID: UUID?
+    @ObservationIgnored private var pendingMovementID: UUID?
+    @ObservationIgnored private var movementTask: Task<Void, Never>?
     private(set) var ambientActivity: AmbientActivity?
     private(set) var playingRoute: PlannedRoute?
     private(set) var playingAmbient: AmbientPlan?
@@ -359,6 +382,13 @@ final class PhoneSession {
                                  streetSource: OverpassStreets(consent: settings.consent))
         self.player = player
 
+        settings.onMovementPreferencesChanged = { [weak self] in
+            guard let self else { return }
+            var next = requestedMovement
+            next.signal = self.settings.signalSetting
+            updateMovement(next)
+        }
+
         service.willWrite = { [weak self] in
             guard let self, !isFaking else { return }
             candidateStartSpot = await startSpots.readForFake()
@@ -405,6 +435,7 @@ final class PhoneSession {
         moveTask?.cancel()
         planTask?.cancel()
         arrivalTask?.cancel()
+        movementTask?.cancel()
         keepAlive?.stop()
     }
 
@@ -458,7 +489,10 @@ final class PhoneSession {
             sample = nil
             playingAmbient = nil
             playingRoute = route
-            await player.start(route: route, settings: settings, target: target)
+            playbackID = UUID()
+            requestedMovement = Self.clampedMovement(settings)
+            hudContext = MovementHUDContext(route: route, repeatMode: movement.repeatMode)
+            await player.start(route: route, settings: movement, target: target)
             await syncState()
         }
     }
@@ -473,8 +507,50 @@ final class PhoneSession {
             sample = nil
             playingRoute = nil
             playingAmbient = plan
-            await player.startAmbient(plan, settings: settings, target: target)
+            playbackID = UUID()
+            requestedMovement = Self.clampedMovement(settings)
+            await player.startAmbient(plan, settings: movement, target: target)
             await syncState()
+        }
+    }
+
+    private static func clampedMovement(_ settings: MovementSettings) -> MovementSettings {
+        var result = settings
+        let range = MovementSettings.speedPercentRange
+        result.speedPercent = min(range.upperBound, max(range.lowerBound, result.speedPercent))
+        return result
+    }
+
+    func setSpeedPercent(_ percent: Int) {
+        guard settings.advancedControls else { return }
+        var next = requestedMovement
+        next.speedPercent = percent
+        updateMovement(next)
+    }
+
+    func setSignal(_ signal: SignalSetting) {
+        guard settings.advancedControls, playbackID != nil else { return }
+        settings.manualBars = if case let .manual(level) = signal { level.rawValue } else { 0 }
+    }
+
+    func updateMovement(_ settings: MovementSettings) {
+        guard let playbackID else { return }
+        requestedMovement = Self.clampedMovement(settings)
+        pendingMovementID = playbackID
+        guard movementTask == nil else { return }
+        movementTask = Task { [weak self] in
+            guard let self else { return }
+            defer { movementTask = nil }
+            while pendingMovementID != nil, !Task.isCancelled {
+                // Coalesce repeat presses and apply changes in the same order as
+                // start, pause, stop and restore, only to their original playback.
+                await withCommand {
+                    let requestedID = pendingMovementID
+                    pendingMovementID = nil
+                    guard requestedID == self.playbackID, requestedID != nil, hasPlayback else { return }
+                    await player.update(settings: movement)
+                }
+            }
         }
     }
 
@@ -558,10 +634,13 @@ final class PhoneSession {
     }
 
     private func stopPlayback() async {
+        playbackID = nil
+        pendingMovementID = nil
         await player.stop()
         playingRoute = nil
         playingAmbient = nil
         sample = nil
+        hudContext = nil
         ambientActivity = nil
         await syncState()
     }

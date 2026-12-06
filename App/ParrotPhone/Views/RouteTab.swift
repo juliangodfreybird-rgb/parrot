@@ -24,7 +24,7 @@ struct RouteTab: View {
     }
 
     private var header: some View {
-        RouteHeader(session: session, draft: draft, settings: effectiveSettings)
+        RouteHeader(session: session, draft: draft, settings: effectiveSettings, changeSpeedPercent: changeSpeedPercent)
     }
 
     var body: some View {
@@ -145,16 +145,22 @@ struct RouteTab: View {
                 get: { session.settings.followRealRoads },
                 set: { session.settings.followRealRoads = $0 }
             ))
+            .disabled(!canEdit)
             Picker("Repeat", selection: $draft.movement.repeatMode) {
                 Text("Once").tag(RepeatMode.once)
                 Text("Loop").tag(RepeatMode.loop)
                 Text("There and back").tag(RepeatMode.backAndForth)
             }
+            .disabled(!canEdit)
             Toggle("Realistic GPS wobble", isOn: $draft.movement.gpsWobble)
+                .disabled(!canEdit)
             if session.settings.advancedControls {
-                Stepper(value: $draft.speedPercent, in: MovementSettings.speedPercentRange, step: 10) {
-                    Text("Speed: \(draft.speedPercent)%")
+                HStack {
+                    Text("Speed")
+                    Spacer()
+                    PhoneSpeedPercentControl(percent: speedPercent, changePercent: changeSpeedPercent)
                 }
+                .disabled(!canEdit && !canChangePlayingSpeed)
             }
         } header: {
             Label("Options", systemImage: "slider.horizontal.3")
@@ -163,7 +169,22 @@ struct RouteTab: View {
                 Text("Parrot sends your route points and travel mode to the Valhalla server at valhalla1.openstreetmap.de to follow real roads. Turn this off to keep route planning on this iPhone.")
             }
         }
-        .disabled(!canEdit)
+    }
+
+    private var canChangePlayingSpeed: Bool {
+        session.playingRoute != nil && session.hasPlayback
+    }
+
+    private var speedPercent: Int {
+        canChangePlayingSpeed ? session.movement.speedPercent : draft.speedPercent
+    }
+
+    private func changeSpeedPercent(_ delta: Int) {
+        guard session.settings.advancedControls, canEdit || canChangePlayingSpeed else { return }
+        let range = MovementSettings.speedPercentRange
+        let next = min(range.upperBound, max(range.lowerBound, speedPercent + delta))
+        draft.speedPercent = next
+        if canChangePlayingSpeed { session.setSpeedPercent(next) }
     }
 }
 
