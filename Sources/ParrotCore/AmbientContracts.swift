@@ -35,15 +35,41 @@ public struct WanderArea: Codable, Sendable, Equatable {
     public var favorites: [FavoriteSpot]
     /// `.walk` or `.bike` only (Wander never drives).
     public var mode: TravelMode
+    /// Town = explore the streets inside the circle; Park = follow paths the user drew.
+    public var style: WanderStyle
 
     public static let radiusRange: ClosedRange<Double> = 50...10_000
 
-    public init(center: Coordinate, radiusMeters: Double, favorites: [FavoriteSpot] = [], mode: TravelMode = .walk) {
+    public init(center: Coordinate, radiusMeters: Double, favorites: [FavoriteSpot] = [],
+                mode: TravelMode = .walk, style: WanderStyle = .town) {
         self.center = center
         self.radiusMeters = radiusMeters
         self.favorites = favorites
         self.mode = mode
+        self.style = style
     }
+
+    private enum CodingKeys: String, CodingKey { case center, radiusMeters, favorites, mode, style }
+
+    // Tolerant decoding so Wander setups saved before `style` existed still load.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        center = try c.decode(Coordinate.self, forKey: .center)
+        radiusMeters = try c.decode(Double.self, forKey: .radiusMeters)
+        favorites = try c.decodeIfPresent([FavoriteSpot].self, forKey: .favorites) ?? []
+        mode = try c.decodeIfPresent(TravelMode.self, forKey: .mode) ?? .walk
+        style = try c.decodeIfPresent(WanderStyle.self, forKey: .style) ?? .town
+    }
+}
+
+public enum WanderStyle: Codable, Sendable, Equatable {
+    /// Like a couple strolling through town: purposefully explores the streets
+    /// inside the circle, preferring roads it hasn't walked yet, never aimless.
+    case town
+    /// The user drew one or more paths (e.g. park trails). The person walks only
+    /// along them, choosing directions at junctions/ends, and returns to favourite
+    /// spots placed on the paths. Paths whose ends are within ~10 m are joined.
+    case park(paths: [[Coordinate]])
 }
 
 /// House: someone at home, moving slowly and somewhat randomly inside an outline.

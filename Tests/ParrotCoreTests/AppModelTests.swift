@@ -602,6 +602,127 @@ import Testing
         #expect(reloaded.plan(for: .house) == nil)
     }
 
+    @Test func wanderStyleAndParkPathsPersistWithTheExistingKey() {
+        let defaults = MemoryDefaults()
+        let legacy = Data(#"{"center":{"latitude":1,"longitude":2},"radiusMeters":500}"#.utf8)
+        defaults.set(legacy, forKey: "ambient.wander.v1")
+
+        let ambient = AmbientModel(defaults: defaults)
+        #expect(ambient.wanderStyle == .town)
+        #expect(ambient.wanderCenter == pin.coordinate)
+        #expect(ambient.wanderArea?.style == .town)
+
+        let second = MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "Dropped pin")
+        let third = MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2.001), name: "Dropped pin")
+        ambient.wanderStyle = .park
+        #expect(ambient.wanderClick(pin))
+        #expect(ambient.wanderClick(second))
+        #expect(ambient.canFinishParkPath)
+        ambient.finishParkPath()
+        #expect(ambient.wanderClick(third))
+
+        let reloaded = AmbientModel(defaults: defaults)
+        let firstPath = [pin.coordinate, second.coordinate]
+        #expect(reloaded.wanderStyle == .park)
+        #expect(reloaded.parkPaths == [firstPath, [third.coordinate]])
+        #expect(reloaded.wanderArea?.style == .park(paths: [firstPath]))
+        #expect(!reloaded.canFinishParkPath)
+
+        reloaded.wanderStyle = .town
+        let reopenedInTown = AmbientModel(defaults: defaults)
+        #expect(reopenedInTown.wanderArea?.style == .town)
+        reopenedInTown.wanderStyle = .park
+        #expect(reopenedInTown.wanderClick(pin))
+        #expect(reopenedInTown.parkPaths == [firstPath, [third.coordinate, pin.coordinate]])
+        #expect(reopenedInTown.canFinishParkPath)
+        reopenedInTown.undoParkPoint()
+        #expect(reopenedInTown.parkPaths == [firstPath, [third.coordinate]])
+        reopenedInTown.clearParkPaths()
+        let cleared = AmbientModel(defaults: defaults)
+        #expect(cleared.wanderStyle == .park)
+        #expect(cleared.parkPaths.isEmpty)
+    }
+
+    @Test func parkStartAndPreviewRequireADrawnPath() async throws {
+        let (model, service, _) = try await makeModel()
+        let ambient = model.ambient
+        try #require(model.route.canBeginAmbient && model.phoneRouteUnavailable == nil)
+
+        ambient.wanderStyle = .park
+        #expect(ambient.wanderStartHint == "Draw at least one path")
+        #expect(ambient.wanderClick(pin))
+        #expect(ambient.wanderCenter == pin.coordinate)
+        #expect(ambient.wanderStartHint == "Draw at least one path")
+        #expect(ambient.plan(for: .wander) == nil)
+        await model.previewAmbient(.wander)
+        await model.startPhoneAmbient(.wander)
+        #expect(model.route.playingAmbient == nil)
+        #expect(model.heldLocation == nil)
+        #expect(await service.routeWrites.isEmpty)
+
+        let second = MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "Dropped pin")
+        #expect(ambient.wanderClick(second))
+        #expect(ambient.wanderStartHint == nil)
+        let area = try #require(ambient.wanderArea)
+        #expect(area.style == .park(paths: [[pin.coordinate, second.coordinate]]))
+        #expect(ambient.plan(for: .wander) == .wander(area))
+        ambient.undoParkPoint()
+        #expect(ambient.wanderStartHint == "Draw at least one path")
+    }
+
+    @Test func parkPathEditingEnforcesPathAndPointLimits() {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderStyle = .park
+
+        for point in 0..<AmbientModel.maxParkPathPoints {
+            let coordinate = Coordinate(latitude: 1 + Double(point) / 10_000, longitude: 2)
+            #expect(ambient.wanderClick(MapPin(coordinate: coordinate, name: "Dropped pin")))
+        }
+        let second = MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "Dropped pin")
+        #expect(!ambient.wanderClick(second))
+        #expect(ambient.parkPaths.first?.count == AmbientModel.maxParkPathPoints)
+        ambient.finishParkPath()
+
+        for _ in 1..<AmbientModel.maxParkPaths {
+            #expect(ambient.wanderClick(pin))
+            #expect(ambient.wanderClick(second))
+            ambient.finishParkPath()
+        }
+        #expect(!ambient.wanderClick(pin))
+        #expect(ambient.parkPaths.count == AmbientModel.maxParkPaths)
+        #expect(ambient.wanderEditMessage == "You can draw up to 20 paths.")
+    }
+
+    @Test func wanderFavouriteClickValidatesCircleAndSelectsTheSpot() throws {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderClick(pin)
+        ambient.setRadius(250)
+        ambient.wanderStyle = .park
+        ambient.wanderTool = .addFavorite
+
+        let outside = MapPin(coordinate: Coordinate(latitude: 1.01, longitude: 2), name: "Dropped pin")
+        #expect(!ambient.wanderClick(outside))
+        #expect(ambient.favorites.isEmpty)
+        #expect(ambient.wanderEditMessage == "Favourites must be inside the circle.")
+        #expect(ambient.wanderTool == .addFavorite)
+        #expect(ambient.wanderCenter == pin.coordinate)
+
+        let inside = MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "Dropped pin")
+        #expect(ambient.wanderClick(inside))
+        let spot = try #require(ambient.favorites.first)
+        #expect(spot.coordinate == inside.coordinate)
+        #expect(ambient.wanderArea?.favorites == [spot])
+        #expect(ambient.selectedFavoriteID == spot.id)
+        #expect(ambient.wanderEditMessage == nil)
+        #expect(ambient.wanderTool == .drawPath)
+        let request = ambient.favoriteSelectionRequest
+        ambient.selectFavorite(spot.id)
+        #expect(ambient.favoriteSelectionRequest == request + 1)
+        ambient.removeFavorite(spot.id)
+        #expect(ambient.selectedFavoriteID == nil)
+        #expect(ambient.favorites.isEmpty)
+    }
+
     @Test func houseStartsOnPhoneAndTeleportOrRestoreStopsIt() async throws {
         let (model, service, _) = try await makeModel()
         #expect(model.ambient.plan(for: .house) == nil)

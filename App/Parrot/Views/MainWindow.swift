@@ -224,7 +224,13 @@ struct MainWindow: View {
         let ambient = model.ambient
         let ambientContent: AmbientMapContent? = switch mode {
         case .wander:
-            AmbientMapContent(wander: ambient.wanderArea, canDragCenter: route.canEdit,
+            AmbientMapContent(wander: ambient.wanderArea,
+                              parkPaths: ambient.wanderStyle == .park ? ambient.parkPaths : [],
+                              selectedFavoriteID: ambient.selectedFavoriteID,
+                              onSelectFavorite: route.canEdit ? { id in
+                                  if route.canEdit { ambient.selectFavorite(id) }
+                              } : nil,
+                              canDragCenter: route.canEdit,
                               onDragCenter: { if route.canEdit { ambient.wanderCenter = $0 } })
         case .house:
             AmbientMapContent(houseOutline: ambient.houseOutline, bedroom: ambient.bedroom)
@@ -264,10 +270,11 @@ struct MainWindow: View {
 
     private func chooseWanderPlace(_ pin: MapPin) {
         guard model.route.canEdit else { return }
-        let wasCenter = model.ambient.wanderTool == .setCenter
-        model.ambient.wanderClick(pin)
+        let ambient = model.ambient
+        let tool = ambient.wanderTool
+        if tool != .drawPath, !ambient.wanderClick(pin) { return }
         mapDestination = MapDestination(pin: pin,
-                                        meters: wasCenter ? max(1_500, model.ambient.wanderRadius * 3) : 7_000)
+                                        meters: tool == .setCenter ? max(1_500, ambient.wanderRadius * 3) : 7_000)
     }
 
     private func findHouse(_ pin: MapPin) {

@@ -73,9 +73,17 @@ struct MovementTrack: Sendable {
         }
         edges = builtEdges
         length = distance
-        controls = controlsAtBoundary.keys.sorted().compactMap { boundary in
-            guard builtEdges.indices.contains(boundary - 1), let control = controlsAtBoundary[boundary] else { return nil }
-            return MovementTraffic(control: control, endEdgeIndex: boundary - 1, distance: builtEdges[boundary - 1].endDistance)
+        let boundaries = controlsAtBoundary.keys.filter { builtEdges.indices.contains($0 - 1) }.sorted()
+        controls = boundaries.enumerated().compactMap { index, boundary in
+            guard let control = controlsAtBoundary[boundary] else { return nil }
+            let edge = builtEdges[boundary - 1]
+            let previous = index > 0 ? builtEdges[boundaries[index - 1] - 1].endDistance : 0
+            let next = index + 1 < boundaries.count ? builtEdges[boundaries[index + 1] - 1].endDistance : distance
+            return MovementTraffic(
+                control: control, endEdgeIndex: boundary - 1, distance: edge.endDistance,
+                isMajorRoad: edge.leg.segment?.isMajorRoad == true || edge.leg.segment?.roadKind == .highway,
+                roomBeforeLine: (edge.endDistance - previous) / 2, roomPastLine: (next - edge.endDistance) / 2
+            )
         }
         updateBrakingSpeeds(multiplier: speedMultiplier, deceleration: deceleration)
     }

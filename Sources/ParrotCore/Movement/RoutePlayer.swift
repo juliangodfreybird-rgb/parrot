@@ -58,13 +58,15 @@ public actor RoutePlayer: RoutePlaying {
     private let seed: UInt64
     private let previewClock: @Sendable (@escaping @Sendable () async -> Bool) async -> Void
     private let planner: (any RoutePlanner)?
+    private let streetSource: OverpassStreets?
     private let signalEstimator: (any SignalEstimator)?
     private let realNow: @Sendable () -> Duration
-    /// Real-time minimum between Wander planner requests, kept across sessions.
+    /// Real-time minimum between town street requests, kept across sessions.
     static let minimumPlannerGap = Duration.seconds(20)
     private let plannerTimeout: Duration
     private var lastPlannerRequest: Duration?
-    private var planSerial = 0
+    private var streetLookup: StreetLookup?
+    private var requestedStreets = false
     /// Ambient sessions only write when the reported point changes (plus a slow keep-alive).
     static let ambientKeepAlive = Duration.seconds(60)
     private var lastWrittenReport: (coordinate: Coordinate, at: Duration)?
@@ -112,19 +114,20 @@ public actor RoutePlayer: RoutePlaying {
     private var shuttingDown = false
 
     public init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
-                signalEstimator: (any SignalEstimator)? = nil) {
+                signalEstimator: (any SignalEstimator)? = nil, streetSource: OverpassStreets? = nil) {
         self.init(locationService: locationService, planner: planner, seed: seed,
-                  signalEstimator: signalEstimator) { tick in
+                  signalEstimator: signalEstimator, streetSource: streetSource) { tick in
             await Self.runClock(every: .milliseconds(100), tick: tick)
         }
     }
 
     init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
-         signalEstimator: (any SignalEstimator)? = nil, realNow: (@Sendable () -> Duration)? = nil,
-         plannerTimeout: Duration = .seconds(20),
+         signalEstimator: (any SignalEstimator)? = nil, streetSource: OverpassStreets? = nil,
+         realNow: (@Sendable () -> Duration)? = nil, plannerTimeout: Duration = .seconds(25),
          previewClock: @escaping @Sendable (@escaping @Sendable () async -> Bool) async -> Void) {
         self.locationService = locationService
         self.planner = planner
+        self.streetSource = streetSource
         self.signalEstimator = signalEstimator
         self.plannerTimeout = plannerTimeout
         if let realNow {
@@ -184,13 +187,16 @@ public actor RoutePlayer: RoutePlaying {
         }
         failedPhoneRoute = nil
         var newAmbient: (any AmbientSource)?
+        var newStreetLookup: StreetLookup?
         if case let .ambient(plan) = content {
+            if case let .wander(area) = plan, case .town = area.style, area.mode != .drive {
+                newStreetLookup = makeStreetLookup()
+            }
             let signal = await startingSignal(for: plan)
             guard transition == operation else { return }
             do throws(ParrotError) {
                 newAmbient = try AmbientFactory.make(
-                    plan: plan, settings: settings, seed: seed, start: ambientStart ?? Date(),
-                    hasPlanner: planner != nil, signal: signal
+                    plan: plan, settings: settings, seed: seed, start: ambientStart ?? Date(), signal: signal
                 )
             } catch {
                 publishActivity(nil)
@@ -241,6 +247,8 @@ public actor RoutePlayer: RoutePlaying {
         case .ambient:
             simulator = nil
             ambient = newAmbient
+            streetLookup = newStreetLookup
+            requestedStreets = false
         }
         holdTicks = 0
         heldLastTick = false
@@ -593,8 +601,7 @@ public actor RoutePlayer: RoutePlaying {
         generation = nil
         simulator = nil
         ambient = nil
-        // The deadline stays armed, and the worker keeps its slot until it actually returns.
-        plannerWork?.cancel()
+        cancelRoadPlanning()
         publishActivity(nil)
         delivery.revokeOutstanding()
         acknowledgedSession = nil
@@ -604,7 +611,10 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     private func advanceSimulation(by seconds: TimeInterval) -> MovementSample? {
-        if let ambient { return ambient.advance(by: seconds) }
+        if let ambient {
+            if let streetLookup, !streetLookup.isAllowed() { cancelRoadPlanning() }
+            return ambient.advance(by: seconds)
+        }
         return simulator?.advance(by: seconds)
     }
 
@@ -615,28 +625,41 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     public func cancelRoadPlanning() {
+        streetLookup = nil
+        planDeadlineTask?.cancel()
+        planDeadlineTask = nil
+        // The worker keeps its slot until it actually returns.
         plannerWork?.cancel()
+        (ambient as? WanderSource)?.useSyntheticStreets()
     }
 
-    /// Publishes the status line and runs at most one planner request at a time.
+    private func makeStreetLookup() -> StreetLookup? {
+        if let streetSource { return streetSource.lookup() }
+        // Preserve the explicit planner injection used by existing RoutePlayer clients.
+        // Live town sessions use the street source exclusively.
+        guard let planner, !(planner is ValhallaRoutePlanner) else { return nil }
+        let estimator = signalEstimator
+        return StreetLookup(isAllowed: { true }, fetch: { request in
+            let end = MovementGeodesy.destination(from: request.center, bearing: 90, distance: request.radius * 0.65)
+            guard var route = try? await planner.plan(mode: request.mode, waypoints: [request.center, end]),
+                  !Task.isCancelled else { return nil }
+            if let estimator { route = await estimator.annotate(route) }
+            guard !Task.isCancelled, route.source == .roads else { return nil }
+            return StreetGraph.fromRoute(route, inside: request)
+        })
+    }
+
+    /// Publishes the status line and dispatches at most one town request per session.
     private func afterAmbientAdvance(id: UUID) {
         guard let ambient else { return }
         publishActivity(ambient.activity)
-        guard planDeadlineTask == nil, let planner else { return }
-        // Real-time gate: the source keeps its request until the gap has passed, and the
-        // person keeps lingering meanwhile.
+        guard !requestedStreets, plannerWork == nil, let lookup = streetLookup,
+              let request = (ambient as? WanderSource)?.request, lookup.isAllowed() else { return }
         let now = realNow()
         if let last = lastPlannerRequest, now - last < Self.minimumPlannerGap { return }
-        guard let request = ambient.takeRequest() else { return }
-        if plannerWork != nil {
-            // The previous request timed out but is still running. Keep Wander going offline.
-            ambient.deliver(.success(request.straightRoute), request: request.id)
-            return
-        }
+
+        requestedStreets = true
         lastPlannerRequest = now
-        planSerial += 1
-        let serial = planSerial
-        let estimator = signalEstimator
         let deadline = ContinuousClock.now + plannerTimeout
         planDeadlineTask = Task { [weak self] in
             do {
@@ -644,41 +667,28 @@ public actor RoutePlayer: RoutePlaying {
             } catch {
                 return
             }
-            await self?.ambientPlanTimedOut(request, id: id, serial: serial)
+            await self?.streetLookupTimedOut(id: id)
         }
-        // A structured race would wait for an uncooperative planner or estimator on exit.
+        // An uncooperative fetch must never block movement or let another request overlap.
         plannerWork = Task.detached { [weak self] in
-            let result: Result<PlannedRoute, ParrotError>
-            do throws(ParrotError) {
-                var route = try await planner.plan(mode: request.mode, waypoints: request.waypoints)
-                if let estimator, !Task.isCancelled { route = await estimator.annotate(route) }
-                result = .success(route)
-            } catch {
-                result = .failure(error)
-            }
-            await self?.ambientPlanReturned(result, request: request, id: id)
+            let result = await lookup.fetch(request)
+            await self?.streetLookupReturned(Task.isCancelled ? nil : result, id: id)
         }
     }
 
-    private func ambientPlanTimedOut(_ request: AmbientPlanRequest, id: UUID, serial: Int) {
-        guard planSerial == serial, planDeadlineTask != nil else { return }
+    private func streetLookupTimedOut(id: UUID) {
+        guard generation == id, planDeadlineTask != nil else { return }
+        planDeadlineTask = nil
         plannerWork?.cancel()
-        finishAmbientPlan(.success(request.straightRoute), request: request.id, id: id)
     }
 
-    private func ambientPlanReturned(
-        _ result: Result<PlannedRoute, ParrotError>, request: AmbientPlanRequest, id: UUID
-    ) {
+    private func streetLookupReturned(_ graph: StreetGraph?, id: UUID) {
         plannerWork = nil
-        guard planDeadlineTask != nil else { return }
-        finishAmbientPlan(Task.isCancelled ? .success(request.straightRoute) : result, request: request.id, id: id)
-    }
-
-    private func finishAmbientPlan(_ result: Result<PlannedRoute, ParrotError>, request: Int, id: UUID) {
+        guard generation == id, planDeadlineTask != nil else { return }
         planDeadlineTask?.cancel()
         planDeadlineTask = nil
-        guard generation == id else { return }
-        ambient?.deliver(result, request: request)
+        guard let graph, streetLookup?.isAllowed() == true else { return }
+        (ambient as? WanderSource)?.useStreets(graph)
     }
 
     /// The signal where an ambient session begins (a tiny route there), or nil for the default.
@@ -688,7 +698,7 @@ public actor RoutePlayer: RoutePlaying {
         let mode: TravelMode
         switch plan {
         case let .wander(area):
-            // An old leg may still be awaiting this estimator.
+            // An old request may still be awaiting this estimator.
             guard plannerWork == nil else { return nil }
             spot = area.center
             mode = area.mode == .drive ? .walk : area.mode

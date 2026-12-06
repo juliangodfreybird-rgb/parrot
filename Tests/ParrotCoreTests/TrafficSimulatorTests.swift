@@ -10,17 +10,89 @@ struct TrafficSimulatorTests {
         let stops = timedStops(simulator: &simulator, route: route, step: 0.25)
         let rate = Double(stops.count) / Double(route.trafficControls.count)
         #expect((0.54...0.70).contains(rate))
-        #expect(stops.allSatisfy { (14.75...90.25).contains($0) })
+        let longestWait = mode == .drive ? 97.75 : 90.25
+        #expect(stops.allSatisfy { (14.75...longestWait).contains($0) })
         #expect(stops.filter { $0 <= 60 }.count > stops.count * 3 / 4)
         #expect(stops.contains { $0 > 60 })
     }
 
-    @Test func allWayStopSignsHoldAtTheLineAndRespectDeceleration() {
+    @Test func allWayStopSignsHoldBeforeTheLineAndRespectDeceleration() {
         let route = controlledRoute(mode: .drive, kind: .stopSign, count: 6, spacing: 35, allWay: true)
         var simulator = MovementSimulator(route: route, settings: .init(gpsWobble: false, speedPercent: 300), seed: 52)
         let stops = timedStops(simulator: &simulator, route: route, step: 0.05)
         #expect(stops.count == 6)
         #expect(stops.allSatisfy { (1.95...4.05).contains($0) })
+    }
+
+    @Test func drivingSignalStopsVaryByEncounter() {
+        let route = controlledRoute(mode: .drive, kind: .trafficSignal, count: 100, spacing: 100)
+        let settings = MovementSettings(signal: .manual(.four))
+        var simulator = MovementSimulator(route: route, settings: settings, seed: 99)
+        var replay = simulator
+        var stops: [Double] = []
+        var stopped = false
+        for _ in 0..<18_000 {
+            let sample = simulator.advance(by: 0.25)
+            let repeated = replay.advance(by: 0.25)
+            #expect(sample == repeated)
+            if sample.finished { break }
+            if sample.speedMps == 0 {
+                let line = (sample.distanceCoveredMeters / 100).rounded() * 100
+                let actual = sample.distanceCoveredMeters - line
+                let reported = MovementGeodesy.forwardDistance(
+                    from: route.path[Int(line / 100)], to: sample.reported, heading: 90
+                )
+                #expect(reported <= 1.5)
+                if !stopped { stops.append(actual) }
+            }
+            stopped = sample.speedMps == 0
+        }
+        #expect(stops.count > 45)
+        #expect(stops.allSatisfy { (-20...1.5).contains($0) })
+        #expect(stops.filter { (-4 ... -0.5).contains($0) }.count > stops.count / 2)
+        #expect(stops.contains { (0.5...1).contains($0) })
+        #expect(stops.contains { (-20 ... -6).contains($0) })
+        #expect(Set(stops.map { Int(($0 * 10).rounded()) }).count > 20)
+    }
+
+    @Test func majorRoadQueuesHoldAfterTheSameLightTurnsGreen() {
+        let local = controlledRoute(mode: .drive, kind: .trafficSignal, count: 1, spacing: 100)
+        var major = local
+        major.segments[0].isMajorRoad = true
+        let settings = MovementSettings(gpsWobble: false, signal: .manual(.four))
+
+        func stationarity(on route: PlannedRoute, seed: UInt64) -> (position: Double, wait: Double, start: MovementSample)? {
+            var simulator = MovementSimulator(route: route, settings: settings, seed: seed)
+            var first: MovementSample?
+            var last: MovementSample?
+            for _ in 0..<2_400 {
+                let sample = simulator.advance(by: 0.05)
+                if sample.finished { return nil }
+                if sample.speedMps == 0 {
+                    if first == nil { first = sample }
+                    last = sample
+                } else if let first, let last {
+                    #expect(sample.distanceCoveredMeters >= last.distanceCoveredMeters)
+                    #expect(sample.distanceCoveredMeters - last.distanceCoveredMeters < 0.003)
+                    #expect((0...0.100_001).contains(sample.speedMps))
+                    return (first.distanceCoveredMeters, sample.elapsed - first.elapsed, sample)
+                }
+            }
+            return nil
+        }
+
+        var compared = 0
+        for seed in 0..<128 {
+            guard let normal = stationarity(on: local, seed: UInt64(seed)),
+                  let queued = stationarity(on: major, seed: UInt64(seed)),
+                  normal.position >= 96, queued.position <= 94 else { continue }
+            let extra = queued.wait - normal.wait
+            let cars = ((100 - queued.position) / 5.8).rounded()
+            #expect((cars * 1.5 - 0.1...cars * 2.5 + 0.1).contains(extra))
+            #expect(queued.start.distanceCoveredMeters < normal.position)
+            compared += 1
+        }
+        #expect(compared >= 3)
     }
 
     @Test(arguments: [TrafficControl.Kind.pedestrianCrossing, .trafficSignal])
@@ -52,12 +124,15 @@ struct TrafficSimulatorTests {
             }) else { continue }
             stoppedWithHeading[Int(sample.headingDegrees.rounded()), default: []].insert(sample.onPath)
         }
-        #expect(stoppedWithHeading[90] == Set(outboundLines))
-        let returnLines = stoppedWithHeading[270] ?? []
-        #expect(returnLines.count == intersections.count)
-        for intersection in intersections {
-            let expectedLine = MovementGeodesy.destination(from: intersection, bearing: 90, distance: 4)
-            #expect(returnLines.contains { MovementGeodesy.distance(from: $0, to: expectedLine) < 0.001 })
+        let returnLines = intersections.map { MovementGeodesy.destination(from: $0, bearing: 90, distance: 4) }
+        for (heading, lines) in [(90, outboundLines), (270, returnLines)] {
+            let stopped = stoppedWithHeading[heading] ?? []
+            func isApproaching(_ coordinate: Coordinate, line: Coordinate) -> Bool {
+                let offset = MovementGeodesy.forwardDistance(from: line, to: coordinate, heading: Double(heading))
+                return (-3.000_001...0).contains(offset)
+            }
+            #expect(lines.allSatisfy { line in stopped.contains { isApproaching($0, line: line) } })
+            #expect(stopped.allSatisfy { fix in lines.contains { isApproaching(fix, line: $0) } })
         }
     }
 
@@ -94,8 +169,8 @@ struct TrafficSimulatorTests {
                     let forward = MovementGeodesy.forwardDistance(from: line, to: sample.reported, heading: 90)
                     #expect(forward <= 1e-6)
                     if sample.speedMps == 0 && !sample.lagging {
-                        #expect(abs(forward) <= 1e-6)
-                        #expect(MovementGeodesy.distance(from: line, to: sample.reported) <= 3.000_01)
+                        #expect(abs(forward + clearance) <= 1e-6)
+                        #expect(MovementGeodesy.distance(from: sample.onPath, to: sample.reported) <= 3.000_01)
                         freshStoppedFixes += 1
                     }
                 }
@@ -140,15 +215,16 @@ struct TrafficSimulatorTests {
             }
             let heading = Int(sample.headingDegrees.rounded())
             let offset = heading == 270 ? 8.0 : 0
-            func isAtLine(_ index: Int) -> Bool {
+            func isNearLine(_ index: Int, within range: ClosedRange<Double>) -> Bool {
                 let line = MovementGeodesy.destination(from: route.path[index], bearing: 90, distance: offset)
-                return MovementGeodesy.distance(from: line, to: sample.onPath) < 0.001
+                let signedDistance = MovementGeodesy.forwardDistance(from: line, to: sample.onPath, heading: Double(heading))
+                return range.contains(signedDistance)
             }
-            if isAtLine(2) {
+            if isNearLine(2, within: -3.000_001...0.000_001) {
                 sawStopSign = true
                 #expect(context.isStoppedAtStopSign(sample))
                 #expect(!isRed)
-            } else if isAtLine(1) || isAtLine(3) {
+            } else if isNearLine(1, within: -20...1.5) || isNearLine(3, within: -20...1.5) {
                 redHeadings.insert(heading)
                 #expect(isRed)
             } else {
@@ -191,7 +267,9 @@ struct TrafficSimulatorTests {
     }
 
     private func timedStops(simulator: inout MovementSimulator, route: PlannedRoute, step: Double) -> [Double] {
-        let lines = Set(route.trafficControls.map { route.path[$0.pathIndex] })
+        let lines = route.trafficControls.map {
+            (distance: MovementGeodesy.distance(from: route.path[0], to: route.path[$0.pathIndex]), kind: $0.kind)
+        }
         let deceleration = switch route.mode {
         case .drive: 3.0
         case .bike: 1.0
@@ -201,7 +279,7 @@ struct TrafficSimulatorTests {
         var waits: [Double] = []
         var held = 0.0
         var respectsBraking = true
-        var stopsAtLines = true
+        var stopsNearLines = true
         while previous.elapsed < 15_000 {
             let sample = simulator.advance(by: step)
             respectsBraking = respectsBraking && previous.speedMps - sample.speedMps <= deceleration * step + 1e-5
@@ -210,7 +288,13 @@ struct TrafficSimulatorTests {
                 break
             }
             if sample.speedMps == 0 {
-                stopsAtLines = stopsAtLines && lines.contains(sample.onPath)
+                stopsNearLines = stopsNearLines && lines.contains { line in
+                    let offset = sample.distanceCoveredMeters - line.distance
+                    if route.mode != .drive { return abs(offset) < 1e-6 }
+                    return line.kind == .stopSign
+                        ? (-3.000_001...0.000_001).contains(offset)
+                        : (-20.000_001...1.000_001).contains(offset)
+                }
                 held += step
             } else if held > 0 {
                 waits.append(held)
@@ -220,7 +304,7 @@ struct TrafficSimulatorTests {
         }
         #expect(previous.finished)
         #expect(respectsBraking)
-        #expect(stopsAtLines)
+        #expect(stopsNearLines)
         return waits
     }
 }

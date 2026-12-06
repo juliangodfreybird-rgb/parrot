@@ -213,7 +213,8 @@ struct MovementPlannerTests {
                 }
                 if hud.isStoppedAtRedLight(sample) {
                     #expect(sample.headingDegrees > 180)
-                    #expect(MovementGeodesy.distance(from: sample.onPath, to: expected) < 0.001)
+                    let offset = MovementGeodesy.forwardDistance(from: expected, to: sample.onPath, heading: 270)
+                    #expect((-20...1.5).contains(offset))
                     stoppedOnReturn = true
                     break
                 }

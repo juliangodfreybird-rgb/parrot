@@ -7,7 +7,12 @@ enum AmbientKind: String, Equatable {
 
 /// What a click on the map does while editing Wander.
 enum WanderTool: Equatable {
-    case setCenter, addFavorite
+    case setCenter, addFavorite, drawPath
+}
+
+enum WanderStyleChoice: String, CaseIterable {
+    case town = "Town"
+    case park = "Park"
 }
 
 /// What a click on the map does while editing House.
@@ -23,6 +28,20 @@ final class AmbientModel {
         static let wander = "ambient.wander.v1"
         static let house = "ambient.house.v1"
     }
+
+    // The stored fields match older WanderArea payloads, with room for an unfinished setup.
+    private struct WanderSetup: Codable {
+        var center: Coordinate?
+        var radiusMeters: Double
+        var favorites: [FavoriteSpot]?
+        var mode: TravelMode?
+        var style: WanderStyle?
+        var savedParkPaths: [[Coordinate]]?
+        var parkPathIsOpen: Bool?
+    }
+
+    static let maxParkPaths = 20
+    static let maxParkPathPoints = 200
 
     static let presets: [(name: String, meters: Double)] = [
         ("Park", 250), ("Neighbourhood", 1_000), ("Town", 5_000),
@@ -41,8 +60,22 @@ final class AmbientModel {
             saveWander()
         }
     }
+    var wanderStyle: WanderStyleChoice = .town {
+        didSet {
+            guard oldValue != wanderStyle else { return }
+            resetWanderTool()
+            saveWander()
+        }
+    }
+    private(set) var parkPaths: [[Coordinate]] = []
+    private var parkPathIsOpen = false
     private(set) var favorites: [FavoriteSpot] = [] { didSet { saveWander() } }
-    var wanderTool: WanderTool = .setCenter
+    var wanderTool: WanderTool = .setCenter {
+        didSet { wanderEditMessage = nil }
+    }
+    private(set) var wanderEditMessage: String?
+    private(set) var selectedFavoriteID: FavoriteSpot.ID?
+    private(set) var favoriteSelectionRequest = 0
 
     // MARK: House
 
@@ -54,12 +87,21 @@ final class AmbientModel {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        if let data = (defaults.object(forKey: Key.wander) as? Data),
-           let area = try? JSONDecoder().decode(WanderArea.self, from: data), area.center.isValid {
-            wanderCenter = area.center
-            wanderRadius = Self.clampedRadius(area.radiusMeters)
-            wanderMode = area.mode == .bike ? .bike : .walk
-            favorites = area.favorites.filter(\.coordinate.isValid).map(Self.sanitized)
+        if let data = defaults.object(forKey: Key.wander) as? Data,
+           let setup = try? JSONDecoder().decode(WanderSetup.self, from: data) {
+            wanderCenter = setup.center.flatMap { $0.isValid ? $0 : nil }
+            wanderRadius = Self.clampedRadius(setup.radiusMeters)
+            wanderMode = setup.mode == .bike ? .bike : .walk
+            favorites = (setup.favorites ?? []).filter(\.coordinate.isValid).map(Self.sanitized)
+            switch setup.style ?? .town {
+            case .town:
+                parkPaths = Self.sanitizedParkPaths(setup.savedParkPaths ?? [])
+            case let .park(paths):
+                wanderStyle = .park
+                parkPaths = Self.sanitizedParkPaths(paths)
+            }
+            parkPathIsOpen = !parkPaths.isEmpty && (setup.parkPathIsOpen ?? (parkPaths.last?.count == 1))
+            resetWanderTool()
         }
         if let data = (defaults.object(forKey: Key.house) as? Data),
            let area = try? JSONDecoder().decode(HouseArea.self, from: data) {
@@ -86,24 +128,56 @@ final class AmbientModel {
 
     func setRadius(_ meters: Double) { wanderRadius = Self.clampedRadius(meters) }
 
-    /// Handles a map click or search result while editing Wander. Shows instantly.
-    func wanderClick(_ pin: MapPin) {
-        guard pin.coordinate.isValid else { return }
+    /// Handles a map click or search result while editing Wander.
+    @discardableResult
+    func wanderClick(_ pin: MapPin) -> Bool {
+        guard pin.coordinate.isValid else { return false }
         switch wanderTool {
         case .setCenter:
             wanderCenter = pin.coordinate
+            resetWanderTool()
         case .addFavorite:
-            addFavorite(at: pin.coordinate, name: pin.name == "Dropped pin" ? nil : pin.name)
-            wanderTool = .setCenter
+            guard addFavorite(at: pin.coordinate, name: pin.name == "Dropped pin" ? nil : pin.name) else {
+                return false
+            }
+            resetWanderTool()
+        case .drawPath:
+            return addParkPoint(pin.coordinate)
         }
+        return true
     }
 
-    func addFavorite(at coordinate: Coordinate, name: String? = nil) {
-        guard coordinate.isValid else { return }
-        favorites.append(FavoriteSpot(coordinate: coordinate, name: name, weight: 3))
+    func resetWanderTool() {
+        wanderTool = wanderStyle == .park ? .drawPath : .setCenter
     }
 
-    func removeFavorite(_ id: FavoriteSpot.ID) { favorites.removeAll { $0.id == id } }
+    private func addFavorite(at coordinate: Coordinate, name: String? = nil) -> Bool {
+        guard coordinate.isValid else { return false }
+        guard let wanderCenter else {
+            wanderEditMessage = "Set the middle of the area first."
+            return false
+        }
+        guard AmbientGeometry.meters(from: wanderCenter, to: coordinate) <= wanderRadius else {
+            wanderEditMessage = "Favourites must be inside the circle."
+            return false
+        }
+        let spot = FavoriteSpot(coordinate: coordinate, name: name)
+        favorites.append(spot)
+        selectFavorite(spot.id)
+        return true
+    }
+
+    func selectFavorite(_ id: FavoriteSpot.ID) {
+        guard favorites.contains(where: { $0.id == id }) else { return }
+        selectedFavoriteID = id
+        favoriteSelectionRequest += 1
+        wanderEditMessage = nil
+    }
+
+    func removeFavorite(_ id: FavoriteSpot.ID) {
+        favorites.removeAll { $0.id == id }
+        if selectedFavoriteID == id { selectedFavoriteID = nil }
+    }
 
     func renameFavorite(_ id: FavoriteSpot.ID, to name: String) {
         guard let index = favorites.firstIndex(where: { $0.id == id }) else { return }
@@ -119,7 +193,83 @@ final class AmbientModel {
     func clearWander() {
         wanderCenter = nil
         favorites = []
-        wanderTool = .setCenter
+        selectedFavoriteID = nil
+        clearParkPaths()
+        resetWanderTool()
+    }
+
+    var canFinishParkPath: Bool {
+        parkPathIsOpen && (parkPaths.last?.count ?? 0) >= 2
+    }
+
+    func finishParkPath() {
+        guard canFinishParkPath else { return }
+        parkPathIsOpen = false
+        saveWander()
+        resetWanderTool()
+    }
+
+    func undoParkPoint() {
+        guard let index = parkPaths.indices.last else { return }
+        parkPaths[index].removeLast()
+        parkPathIsOpen = !parkPaths[index].isEmpty
+        if !parkPathIsOpen { parkPaths.removeLast() }
+        wanderEditMessage = nil
+        saveWander()
+    }
+
+    func clearParkPaths() {
+        parkPaths = []
+        parkPathIsOpen = false
+        wanderEditMessage = nil
+        saveWander()
+    }
+
+    private func addParkPoint(_ coordinate: Coordinate) -> Bool {
+        if parkPathIsOpen, let index = parkPaths.indices.last {
+            guard parkPaths[index].count < Self.maxParkPathPoints else {
+                wanderEditMessage = "This path has \(Self.maxParkPathPoints) points. Finish it to start another."
+                return false
+            }
+            guard parkPaths[index].last != coordinate else { return false }
+            parkPaths[index].append(coordinate)
+        } else {
+            guard parkPaths.count < Self.maxParkPaths else {
+                wanderEditMessage = "You can draw up to \(Self.maxParkPaths) paths."
+                return false
+            }
+            parkPaths.append([coordinate])
+            parkPathIsOpen = true
+        }
+        wanderEditMessage = nil
+        if wanderCenter == nil {
+            wanderCenter = coordinate
+        } else {
+            saveWander()
+        }
+        return true
+    }
+
+    private static func sanitizedParkPaths(_ paths: [[Coordinate]]) -> [[Coordinate]] {
+        let validPaths = paths.lazy.map { path in
+            var points: [Coordinate] = []
+            for coordinate in path where coordinate.isValid && points.last != coordinate {
+                points.append(coordinate)
+                if points.count == maxParkPathPoints { break }
+            }
+            return points
+        }.filter { !$0.isEmpty }
+        return Array(validPaths.prefix(maxParkPaths))
+    }
+
+    private var playableParkPaths: [[Coordinate]] {
+        parkPaths.filter { $0.count >= 2 }
+    }
+
+    var wanderStartHint: String? {
+        if wanderStyle == .park && playableParkPaths.isEmpty { return "Draw at least one path" }
+        if wanderCenter == nil { return "Click the map to set the middle of the area first." }
+        return nil
     }
 
     func isOutsideWander(_ spot: FavoriteSpot) -> Bool {
@@ -129,12 +279,13 @@ final class AmbientModel {
 
     var wanderArea: WanderArea? {
         guard let wanderCenter else { return nil }
+        let style: WanderStyle = wanderStyle == .park ? .park(paths: playableParkPaths) : .town
         return WanderArea(center: wanderCenter, radiusMeters: wanderRadius,
                           favorites: favorites.map { spot in
                               var spot = spot
                               if spot.name?.trimmingCharacters(in: .whitespaces).isEmpty == true { spot.name = nil }
                               return spot
-                          }, mode: wanderMode)
+                          }, mode: wanderMode, style: style)
     }
 
     // MARK: House editing
@@ -196,7 +347,7 @@ final class AmbientModel {
 
     func plan(for kind: AmbientKind) -> AmbientPlan? {
         switch kind {
-        case .wander: wanderArea.map(AmbientPlan.wander)
+        case .wander: wanderStartHint == nil ? wanderArea.map(AmbientPlan.wander) : nil
         case .house: houseArea.map(AmbientPlan.house)
         }
     }
@@ -218,11 +369,13 @@ final class AmbientModel {
 
     private func saveWander() {
         guard !isLoading else { return }
-        guard let area = wanderArea, let data = try? JSONEncoder().encode(area) else {
-            defaults.set(nil, forKey: Key.wander)
-            return
-        }
-        defaults.set(data, forKey: Key.wander)
+        let isPark = wanderStyle == .park
+        let setup = WanderSetup(center: wanderCenter, radiusMeters: wanderRadius,
+                                favorites: favorites, mode: wanderMode,
+                                style: isPark ? .park(paths: parkPaths) : .town,
+                                savedParkPaths: isPark || parkPaths.isEmpty ? nil : parkPaths,
+                                parkPathIsOpen: parkPathIsOpen)
+        if let data = try? JSONEncoder().encode(setup) { defaults.set(data, forKey: Key.wander) }
     }
 
     private func saveHouse() {

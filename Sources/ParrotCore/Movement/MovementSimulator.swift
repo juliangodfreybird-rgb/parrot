@@ -6,6 +6,11 @@ public struct MovementSimulator: Sendable {
     private static let stopWobbleTaper = 16.0
     private static let bendWobbleBlend = 12.0
 
+    private struct Creep {
+        let endDistance: Double
+        let speed: Double
+    }
+
     private struct Motion {
         var position = 0.0
         var speed = 0.0
@@ -16,6 +21,7 @@ public struct MovementSimulator: Sendable {
         var nextControl = 0
         var waitRemaining = 0.0
         var lastStopDistance: Double?
+        var creep: Creep?
     }
 
     private struct DrivingStop {
@@ -40,10 +46,12 @@ public struct MovementSimulator: Sendable {
     private let driftDeviation: Double
     private let driverStyle: Double
     private let trafficSeed: UInt64
+    private let expectedDuration: TimeInterval
     private var motion = Motion()
     private var noise = Noise()
     private var random: SplitMix64
     private var signal: MovementSignal
+    private var majorLag: MovementSimulatorLag
     private var elapsed = 0.0
     private var elapsedRoundingError = 0.0
     private var completedSteps = 0
@@ -54,6 +62,8 @@ public struct MovementSimulator: Sendable {
         mode = route.mode
         random = SplitMix64(state: seed)
         trafficSeed = seed ^ 0xBF58476D1CE4E5B9
+        expectedDuration = route.expectedDuration
+        majorLag = MovementSimulatorLag(expectedDuration: route.expectedDuration, seed: seed)
         var driverRandom = SplitMix64(state: seed ^ 0x9E3779B97F4A7C15)
         driverStyle = driverRandom.uniform()
         switch route.mode {
@@ -146,6 +156,7 @@ public struct MovementSimulator: Sendable {
         }
         signal = MovementSignal(setting: settings.signal, estimate: legs.first?.segment?.signalEstimate, seed: seed)
         motion.finished = legs.isEmpty && settings.repeatMode == .once
+        scheduleMajorLag(at: 0)
     }
 
     public mutating func update(settings: MovementSettings) {
@@ -221,9 +232,13 @@ public struct MovementSimulator: Sendable {
             if time <= 1e-12 { break }
 
             let edge = track.edge(at: motion.position)
-            let remaining = edge.endDistance - motion.position
-            let preferred = preferredSpeed(on: edge.leg, variation: variation)
-            let endSpeed = brakingSpeed(on: track, at: edge, motion: motion, variation: variation)
+            let control = track.controls.indices.contains(motion.nextControl) ? track.controls[motion.nextControl] : nil
+            let decision = control?.decision(mode: mode, seed: trafficSeed, pass: motion.pass)
+            let controlDistance = control.map { $0.distance + (decision?.stopOffset ?? 0) } ?? .infinity
+            let eventPosition = min(edge.endDistance, controlDistance, motion.creep?.endDistance ?? .infinity)
+            let remaining = eventPosition - motion.position
+            let preferred = min(preferredSpeed(on: edge.leg, variation: variation), motion.creep?.speed ?? .infinity)
+            let endSpeed = brakingSpeed(on: track, at: edge, to: eventPosition, motion: motion, variation: variation)
             let speed = motion.speed
             var rate = min(acceleration, max(-deceleration, (preferred - speed) / 0.75))
             var eventDistance = remaining
@@ -257,16 +272,16 @@ public struct MovementSimulator: Sendable {
                 continue
             }
 
-            motion.position = edge.endDistance
-            if motion.nextControl < track.controls.count {
-                let control = track.controls[motion.nextControl]
-                if control.distance == motion.position {
-                    motion.nextControl += 1
-                    let decision = control.decision(mode: mode, seed: trafficSeed, pass: motion.pass)
-                    if decision.wait > 0 {
-                        motion.speed = 0
-                        motion.waitRemaining = decision.wait
-                        motion.lastStopDistance = motion.distance
+            motion.position = eventPosition
+            if motion.creep?.endDistance == eventPosition { motion.creep = nil }
+            if eventPosition == controlDistance, let control, let decision {
+                motion.nextControl += 1
+                if decision.wait > 0 {
+                    motion.speed = 0
+                    motion.waitRemaining = decision.wait
+                    motion.lastStopDistance = motion.distance
+                    if let speed = decision.creepSpeed {
+                        motion.creep = Creep(endDistance: control.distance, speed: speed)
                     }
                 }
             }
@@ -303,19 +318,19 @@ public struct MovementSimulator: Sendable {
         return min(leg.cruiseSpeed, nominalSpeed * (1 + variation)) * speedMultiplier
     }
 
-    private func brakingSpeed(on track: MovementTrack, at edge: MovementTrack.Edge,
+    private func brakingSpeed(on track: MovementTrack, at edge: MovementTrack.Edge, to endDistance: Double,
                               motion: Motion, variation: Double) -> Double {
         let stoppingDistance = motion.speed * motion.speed / (2 * deceleration)
         // Include nearby downstream controls even if the first light is green. Keep
         // enough distance in reserve for acceleration before the next physics step.
         let lookAhead = motion.position + max(25, stoppingDistance + 2 * motion.speed + 5)
-        var limit = edge.endSpeed
+        var limit = sqrt(edge.endSpeed * edge.endSpeed + 2 * deceleration * (edge.endDistance - endDistance))
 
         func considerControls(from index: Int, offset: Double, pass: UInt64) {
             for control in track.controls[index...] {
-                let distance = control.distance + offset
-                if distance > lookAhead { break }
                 let decision = control.decision(mode: mode, seed: trafficSeed, pass: pass)
+                let distance = control.distance + offset + decision.stopOffset
+                if distance > lookAhead { break }
                 let speed: Double
                 if decision.wait > 0 {
                     speed = 0
@@ -326,7 +341,7 @@ public struct MovementSimulator: Sendable {
                 } else {
                     continue
                 }
-                limit = min(limit, sqrt(speed * speed + 2 * deceleration * max(0, distance - edge.endDistance)))
+                limit = min(limit, sqrt(speed * speed + 2 * deceleration * max(0, distance - endDistance)))
             }
         }
 
@@ -369,11 +384,15 @@ public struct MovementSimulator: Sendable {
         if motion.waitRemaining > 0 {
             return stop(at: track.controls[motion.nextControl - 1], remaining: 0)
         }
+        if motion.creep != nil {
+            return stop(at: track.controls[motion.nextControl - 1], remaining: .infinity)
+        }
         func upcoming(from index: Int, offset: Double, pass: UInt64) -> DrivingStop? {
             for control in track.controls[index...] {
-                let remaining = control.distance + offset - motion.position
+                let decision = control.decision(mode: mode, seed: trafficSeed, pass: pass)
+                let remaining = control.distance + offset + decision.stopOffset - motion.position
                 if remaining >= Self.stopWobbleTaper { break }
-                if control.decision(mode: mode, seed: trafficSeed, pass: pass).wait > 0 {
+                if decision.wait > 0 {
                     return stop(at: control, remaining: remaining)
                 }
             }
@@ -434,31 +453,65 @@ public struct MovementSimulator: Sendable {
         return MovementGeodesy.offset(from: onPath, east: offsetEast, north: offsetNorth)
     }
 
+    private mutating func scheduleMajorLag(at tick: Int) {
+        guard expectedDuration >= 600, expectedDuration.isFinite else { return }
+        let track = motion.reversed ? (reverse ?? forward) : forward
+        // Reserve the final minute even on a pass where the driver stays at
+        // their fastest cruise speed. Turns, acceleration and stops add time.
+        let earliestArrival = track.edges.reduce(0.0) {
+            $0 + $1.leg.length / preferredSpeed(on: $1.leg, variation: 0.09)
+        }
+        // A repeating pass can begin between the one-second signal ticks.
+        majorLag.startPass(motion.pass, at: tick, earliestArrival: earliestArrival - (tick == 0 ? 0 : 1))
+    }
+
     private mutating func updateSignal(at tick: Int) {
         let edge = edge(for: motion)
         signal.advance(to: tick, setting: settings.signal, estimate: edge?.leg.segment?.signalEstimate)
         let onPath = coordinate(for: motion, edge: edge)
-        let fix = reportedCoordinate(at: onPath, heading: heading(for: motion, at: onPath, edge: edge), noise: noise,
-                                     motion: motion, edge: edge, stop: drivingStop(for: motion))
-        signal.captureFix(at: tick, coordinate: fix)
+        let heading = heading(for: motion, at: onPath, edge: edge)
+        let stop = drivingStop(for: motion)
+        let fix = reportedCoordinate(at: onPath, heading: heading, noise: noise,
+                                     motion: motion, edge: edge, stop: stop)
+        let normalHold = signal.heldFix(at: Double(tick))
+        let newPass = majorLag.pass.map { $0 != motion.pass } ?? false
+        majorLag.recoverIfNeeded(at: tick, onPath: onPath, signalHolding: normalHold != nil,
+                                 passEnded: newPass || motion.finished)
+        let recovery = majorLag.recoveredFix(at: Double(tick))
+        signal.captureFix(at: tick, coordinate: recovery ?? fix)
+        if newPass { scheduleMajorLag(at: tick) }
+
+        if !motion.finished {
+            let lastReport = normalHold.map {
+                displayedHeldFix(majorLag.signalFix($0), onPath: onPath, heading: heading, edge: edge, stop: stop)
+            } ?? fix
+            majorLag.freezeIfNeeded(at: tick, coordinate: lastReport)
+        }
     }
 
     private func sample(motion: Motion, noise: Noise) -> MovementSample {
         let edge = edge(for: motion)
         let onPath = coordinate(for: motion, edge: edge)
         let heading = heading(for: motion, at: onPath, edge: edge)
-        let progress = motion.finished ? 1 : edge.map { _ in min(1, motion.position / forward.passLength) } ?? 0
+        // The HUD identifies a traffic stop by its nominal route position.
+        // Keep the fix and distance at the actual stopping point.
+        let track = motion.reversed ? (reverse ?? forward) : forward
+        let progressPosition = motion.waitRemaining > 0 ? track.controls[motion.nextControl - 1].distance : motion.position
+        let progress = motion.finished ? 1 : edge.map { _ in min(1, progressPosition / forward.passLength) } ?? 0
 
         let stop = drivingStop(for: motion)
-        let held = signal.heldFix(at: elapsed)
-        let displayed = held.map {
-            displayedHeldFix($0, onPath: onPath, heading: heading, edge: edge, stop: stop)
+        let recovery = majorLag.recoveredFix(at: elapsed)
+        let spikeHold = majorLag.heldFix(at: elapsed)
+        let signalHold = signal.heldFix(at: elapsed)
+        let displayed = recovery ?? spikeHold ?? signalHold.map {
+            displayedHeldFix(majorLag.signalFix($0), onPath: onPath, heading: heading, edge: edge, stop: stop)
         } ?? reportedCoordinate(at: onPath, heading: heading, noise: noise, motion: motion, edge: edge, stop: stop)
         return MovementSample(
             onPath: onPath, reported: displayed,
             speedMps: motion.speed, headingDegrees: heading, progress: progress,
             distanceCoveredMeters: motion.distance, elapsed: elapsed, finished: motion.finished,
-            speedLimitMps: edge?.leg.segment?.speedLimitMps, signalLevel: signal.level, lagging: held != nil
+            speedLimitMps: edge?.leg.segment?.speedLimitMps, signalLevel: signal.level,
+            lagging: recovery == nil && (spikeHold != nil || signalHold != nil)
         )
     }
 
@@ -478,7 +531,9 @@ public struct MovementSimulator: Sendable {
             displayed = MovementGeodesy.destination(from: edge.leg.start, bearing: edge.leg.departureHeading,
                                                     distance: min(edge.leg.length, max(0, along)))
         }
-        if let stop, stop.forwardDistance(to: displayed) > 1e-6 { return onPath }
+        if let stop, stop.forwardDistance(to: displayed) > max(0, stop.forwardDistance(to: onPath)) + 1e-6 {
+            return onPath
+        }
         return displayed
     }
 

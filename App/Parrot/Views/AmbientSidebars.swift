@@ -13,14 +13,18 @@ struct WanderSidebar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 15) {
-                    editor.disabled(!route.canEdit)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    editor
+                        .disabled(!route.canEdit)
+                        .padding(14)
                 }
-                .padding(14)
+                .onChange(of: ambient.favoriteSelectionRequest) {
+                    if let id = ambient.selectedFavoriteID { proxy.scrollTo(id, anchor: .center) }
+                }
             }
             Divider()
-            AmbientPlaybackControls(model: model, kind: .wander, canStart: ambient.wanderArea != nil)
+            AmbientPlaybackControls(model: model, kind: .wander, startHint: ambient.wanderStartHint)
                 .padding(14)
         }
     }
@@ -28,10 +32,27 @@ struct WanderSidebar: View {
     private var editor: some View {
         @Bindable var ambient = ambient
         return VStack(alignment: .leading, spacing: 12) {
-            Text(ambient.wanderCenter == nil ? "Click the map to set the middle of the area"
-                 : "Click the map to move the middle of the area")
-                .font(.headline)
+            Picker("Wander style", selection: $ambient.wanderStyle) {
+                ForEach(WanderStyleChoice.allCases, id: \.self) { style in
+                    Text(style.rawValue).tag(style)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            Text(ambient.wanderStyle == .town
+                 ? "Explores the streets like someone out for a walk — uses real roads when allowed."
+                 : "Follows paths you draw — tap points to draw a path, Finish path to start another.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if ambient.wanderTool == .setCenter {
+                Text(ambient.wanderCenter == nil ? "Click the map to set the middle of the area"
+                     : "Click the map to move the middle of the area")
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             Picker("How they get around", selection: $ambient.wanderMode) {
                 ForEach([TravelMode.walk, .bike], id: \.self) { mode in
@@ -46,6 +67,7 @@ struct WanderSidebar: View {
                 .padding(-12)
 
             radiusSection
+            if ambient.wanderStyle == .park { parkPathsSection }
             favoritesSection
 
             if ambient.wanderCenter != nil {
@@ -81,6 +103,39 @@ struct WanderSidebar: View {
         }
     }
 
+    private var parkPathsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Park paths").font(.subheadline.weight(.semibold))
+                Spacer()
+                if ambient.wanderTool == .drawPath {
+                    Button(ambient.wanderCenter == nil ? "Set centre" : "Move centre") {
+                        ambient.wanderTool = .setCenter
+                    }
+                } else {
+                    Button("Draw path") { ambient.resetWanderTool() }
+                }
+            }
+            HStack(spacing: 6) {
+                Button("Finish path") { ambient.finishParkPath() }
+                    .disabled(!ambient.canFinishParkPath)
+                Button("Undo point") { ambient.undoParkPoint() }
+                    .disabled(ambient.parkPaths.isEmpty)
+                Button("Clear paths", role: .destructive) { ambient.clearParkPaths() }
+                    .disabled(ambient.parkPaths.isEmpty)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            if ambient.wanderTool == .drawPath, let message = ambient.wanderEditMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     private var favoritesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Favourite spots").font(.subheadline.weight(.semibold))
@@ -91,7 +146,7 @@ struct WanderSidebar: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(ambient.favorites) { spot in
-                FavoriteRow(ambient: ambient, spot: spot)
+                FavoriteRow(ambient: ambient, spot: spot).id(spot.id)
             }
             if ambient.wanderTool == .addFavorite {
                 HStack {
@@ -99,7 +154,7 @@ struct WanderSidebar: View {
                         .font(.callout)
                         .foregroundStyle(.orange)
                     Spacer()
-                    Button("Cancel") { ambient.wanderTool = .setCenter }
+                    Button("Cancel") { ambient.resetWanderTool() }
                         .buttonStyle(.borderless)
                 }
             } else {
@@ -109,6 +164,13 @@ struct WanderSidebar: View {
                     Label("Add favourite", systemImage: "star")
                 }
                 .controlSize(.regular)
+                .disabled(ambient.wanderCenter == nil)
+            }
+            if ambient.wanderTool == .addFavorite, let message = ambient.wanderEditMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -160,6 +222,13 @@ private struct FavoriteRow: View {
         }
         .padding(8)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            if ambient.selectedFavoriteID == spot.id {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 
@@ -181,9 +250,14 @@ struct HouseSidebar: View {
                     .padding(14)
             }
             Divider()
-            AmbientPlaybackControls(model: model, kind: .house, canStart: ambient.houseOutlineIsValid)
+            AmbientPlaybackControls(model: model, kind: .house, startHint: startHint)
                 .padding(14)
         }
+    }
+
+    private var startHint: String? {
+        if ambient.houseOutlineIsValid { return nil }
+        return ambient.houseOutlineIsTooBig ? Self.tooBigMessage : "Outline the house with at least 3 corners first."
     }
 
     private var editor: some View {
@@ -311,7 +385,7 @@ struct HouseSidebar: View {
 struct AmbientPlaybackControls: View {
     let model: AppModel
     let kind: AmbientKind
-    let canStart: Bool
+    let startHint: String?
 
     private var route: RouteModel { model.route }
 
@@ -352,7 +426,7 @@ struct AmbientPlaybackControls: View {
 
     private var startControls: some View {
         @Bindable var route = route
-        let ready = canStart && route.canBeginAmbient
+        let ready = startHint == nil && route.canBeginAmbient
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Button {
@@ -381,14 +455,8 @@ struct AmbientPlaybackControls: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(!ready || model.phoneRouteUnavailable != nil)
-            .accessibilityHint(model.phoneRouteUnavailable ?? "Start this on your iPhone.")
-            if !canStart {
-                Text(kind == .wander ? "Click the map to set the middle of the area first."
-                     : model.ambient.houseOutlineIsTooBig ? HouseSidebar.tooBigMessage
-                     : "Outline the house with at least 3 corners first.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let message = model.phoneRouteUnavailable {
+            .accessibilityHint(startHint ?? model.phoneRouteUnavailable ?? "Start this on your iPhone.")
+            if let message = startHint ?? model.phoneRouteUnavailable {
                 Text(message).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

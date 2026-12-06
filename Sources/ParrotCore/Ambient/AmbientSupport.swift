@@ -1,14 +1,5 @@
 import Foundation
 
-/// One planner request an ambient source wants made (Wander only).
-struct AmbientPlanRequest: Sendable, Equatable {
-    let id: Int
-    let mode: TravelMode
-    let waypoints: [Coordinate]
-
-    var straightRoute: PlannedRoute { AmbientRoutes.straight(mode: mode, points: waypoints) }
-}
-
 /// An open-ended movement generator that RoutePlayer drives with the same tick,
 /// delivery and fence machinery it uses for routes. Owned by the player actor.
 protocol AmbientSource: AnyObject {
@@ -16,24 +7,16 @@ protocol AmbientSource: AnyObject {
     func advance(by dt: TimeInterval) -> MovementSample
     func update(settings: MovementSettings)
     var activity: AmbientActivity? { get }
-    /// A planner request the player should run now (at most one outstanding).
-    func takeRequest() -> AmbientPlanRequest?
-    func deliver(_ result: Result<PlannedRoute, ParrotError>, request: Int)
-}
-
-extension AmbientSource {
-    func takeRequest() -> AmbientPlanRequest? { nil }
-    func deliver(_ result: Result<PlannedRoute, ParrotError>, request: Int) {}
 }
 
 enum AmbientFactory {
     static func make(
-        plan: AmbientPlan, settings: MovementSettings, seed: UInt64, start: Date, hasPlanner: Bool,
+        plan: AmbientPlan, settings: MovementSettings, seed: UInt64, start: Date,
         signal: SignalLevel? = nil
     ) throws(ParrotError) -> any AmbientSource {
         switch plan {
         case let .wander(area):
-            try WanderSource(area: area, settings: settings, seed: seed, start: start, hasPlanner: hasPlanner,
+            try WanderSource(area: area, settings: settings, seed: seed, start: start,
                               signal: signal)
         case let .house(area):
             try HouseSource(area: area, settings: settings, seed: seed, start: start, signal: signal)
@@ -181,7 +164,7 @@ extension SplitMix64 {
 }
 
 enum AmbientRoutes {
-    /// A two-point straight route (shuffles, fallbacks, no-planner Wander).
+    /// A two-point straight route (House shuffles and stationary signal sampling).
     static func straight(mode: TravelMode, from a: Coordinate, to b: Coordinate) -> PlannedRoute {
         straight(mode: mode, points: [a, b])
     }
@@ -198,23 +181,4 @@ enum AmbientRoutes {
         )
     }
 
-    /// Adds a short connector from where the person actually stands to the route start.
-    static func prepending(_ position: Coordinate, to route: PlannedRoute) -> PlannedRoute {
-        guard let first = route.path.first,
-              MovementGeodesy.distance(from: position, to: first) > 0.5 else { return route }
-        var result = route
-        result.path = [position] + route.path
-        result.segments = route.segments.map {
-            var segment = $0
-            segment.startIndex = $0.startIndex == 0 ? 0 : $0.startIndex + 1
-            segment.endIndex = $0.endIndex + 1
-            return segment
-        }
-        if result.segments.isEmpty {
-            result.segments = [RouteSegment(startIndex: 0, endIndex: result.path.count - 1, typicalSpeedMps: nil)]
-        }
-        result.trafficControls = route.trafficControls.map { TrafficControl(pathIndex: $0.pathIndex + 1, kind: $0.kind) }
-        result.distanceMeters += MovementGeodesy.distance(from: position, to: first)
-        return result
-    }
 }

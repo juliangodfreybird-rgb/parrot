@@ -5,6 +5,8 @@ struct MovementTraffic: Sendable {
         var wait = 0.0
         var speedFraction: Double?
         var speedMps: Double?
+        var stopOffset = 0.0
+        var creepSpeed: Double?
     }
 
     static let stopLineSetback = 4.0
@@ -51,6 +53,9 @@ struct MovementTraffic: Sendable {
     let control: Control
     let endEdgeIndex: Int
     let distance: Double
+    let isMajorRoad: Bool
+    let roomBeforeLine: Double
+    let roomPastLine: Double
 
     func decision(mode: TravelMode, seed: UInt64, pass: UInt64) -> Decision {
         // Evaluate a control consistently as it comes into braking range, independently
@@ -65,12 +70,28 @@ struct MovementTraffic: Sendable {
                 let wait = random.uniform() < 0.12
                     ? 60 + 30 * random.uniform()
                     : 15 + 45 * pow(random.uniform(), 1.5)
-                return Decision(wait: wait)
+                guard mode == .drive else { return Decision(wait: wait) }
+
+                let chance = random.uniform()
+                let queueChance = (isMajorRoad ? 0.38 : 0.17) + (wait > 40 ? 0.12 : 0)
+                if chance < queueChance {
+                    let cars = random.interval(1...3)
+                    let setback = Double(cars) * (5.5 + 0.6 * random.uniform()) + 0.5 + 1.2 * random.uniform()
+                    if setback <= roomBeforeLine {
+                        let startDelay = (0..<cars).reduce(0.0) { delay, _ in delay + 1.5 + random.uniform() }
+                        return Decision(wait: wait + startDelay, stopOffset: -setback)
+                    }
+                } else if chance > 0.95, roomPastLine >= 0.5 {
+                    return Decision(wait: wait, stopOffset: 0.5 + (min(1, roomPastLine) - 0.5) * random.uniform())
+                }
+                return Decision(wait: wait, stopOffset: -min(roomBeforeLine, 0.5 + 3.5 * random.uniform()))
             }
             return random.uniform() < 0.35 ? Decision(speedFraction: 0.8 + 0.1 * random.uniform()) : Decision()
         case (.drive, .stopSign):
             if control.isAllWay || random.uniform() < 0.85 {
-                return Decision(wait: 2 + 2 * random.uniform())
+                let wait = 2 + 2 * random.uniform()
+                let setback = min(roomBeforeLine, 0.5 + 2.5 * random.uniform())
+                return Decision(wait: wait, stopOffset: -setback, creepSpeed: 0.8 + 0.5 * random.uniform())
             }
             return Decision(speedMps: 2 + 2 * random.uniform())
         case (.bike, .stopSign):

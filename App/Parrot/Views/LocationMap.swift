@@ -5,8 +5,11 @@ import ParrotCore
 /// What the Wander and House tabs draw on the map.
 struct AmbientMapContent {
     var wander: WanderArea?
+    var parkPaths: [[Coordinate]] = []
     var houseOutline: [Coordinate] = []
     var bedroom: Coordinate?
+    var selectedFavoriteID: FavoriteSpot.ID?
+    var onSelectFavorite: ((FavoriteSpot.ID) -> Void)?
     var canDragCenter = false
     var onDragCenter: (Coordinate) -> Void = { _ in }
 }
@@ -105,12 +108,14 @@ struct LocationMap: View {
                 MapPitchToggle()
                 MapZoomStepper()
             }
-            .onTapGesture(coordinateSpace: .local) { point in
-                guard let location = proxy.convert(point, from: .local) else { return }
+            // Recognize a click alongside MapKit's zoom and pan gestures.
+            .simultaneousGesture(SpatialTapGesture(coordinateSpace: .local).onEnded { click in
+                if selectFavorite(at: click.location, proxy: proxy) { return }
+                guard let location = proxy.convert(click.location, from: .local) else { return }
                 let coordinate = Coordinate(latitude: location.latitude, longitude: location.longitude)
                 guard coordinate.isValid else { return }
                 onDropPin(MapPin(coordinate: coordinate, name: "Dropped pin"))
-            }
+            })
             .overlay(alignment: .topLeading) {
                 Picker("Map style", selection: $appearance) {
                     ForEach(Appearance.allCases, id: \.self) { style in
@@ -139,6 +144,20 @@ struct LocationMap: View {
     }
 
     private enum MapSpace { case coordinates }
+    private static let favoriteMarkerSize: CGFloat = 26
+
+    private func selectFavorite(at point: CGPoint, proxy: MapProxy) -> Bool {
+        guard let ambient, let select = ambient.onSelectFavorite, let area = ambient.wander else { return false }
+        // A simultaneous tap can also arrive from an annotation's button.
+        // Route it to the same selection so it never becomes a new map point.
+        for spot in area.favorites.reversed() {
+            guard let center = proxy.convert(spot.coordinate.mapCoordinate, to: .local),
+                  hypot(point.x - center.x, point.y - center.y) <= Self.favoriteMarkerSize / 2 else { continue }
+            select(spot.id)
+            return true
+        }
+        return false
+    }
 
     @MapContentBuilder
     private func ambientContent(_ ambient: AmbientMapContent, proxy: MapProxy) -> some MapContent {
@@ -147,19 +166,26 @@ struct LocationMap: View {
             MapCircle(center: area.center.mapCoordinate, radius: area.radiusMeters)
                 .foregroundStyle(color.opacity(0.16))
                 .stroke(color, lineWidth: 2.5)
+            ForEach(ambient.parkPaths.indices, id: \.self) { index in
+                let path = ambient.parkPaths[index]
+                if path.count >= 2 {
+                    MapPolyline(coordinates: path.map(\.mapCoordinate))
+                        .stroke(Color.purple, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+                } else if let point = path.first {
+                    Annotation("Path start", coordinate: point.mapCoordinate, anchor: .center) {
+                        Circle().fill(.purple)
+                            .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+                            .frame(width: 12, height: 12)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
             Annotation("Middle of the area", coordinate: area.center.mapCoordinate, anchor: .center) {
                 centerHandle(color: color, ambient: ambient, proxy: proxy)
             }
             ForEach(area.favorites) { spot in
                 Annotation(spot.name ?? "Favourite spot", coordinate: spot.coordinate.mapCoordinate, anchor: .center) {
-                    Image(systemName: "star.fill")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 26, height: 26)
-                        .background(.yellow.gradient, in: Circle())
-                        .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
-                        .shadow(radius: 2, y: 1)
-                        .accessibilityLabel("Favourite spot \(spot.name ?? "")")
+                    favoriteMarker(spot, ambient: ambient)
                 }
             }
         }
@@ -189,6 +215,29 @@ struct LocationMap: View {
                     .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
                     .shadow(radius: 2, y: 1)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func favoriteMarker(_ spot: FavoriteSpot, ambient: AmbientMapContent) -> some View {
+        let selected = ambient.selectedFavoriteID == spot.id
+        let label = spot.name ?? "Favourite spot"
+        let marker = Image(systemName: "star.fill")
+            .font(.system(size: 12, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: Self.favoriteMarkerSize, height: Self.favoriteMarkerSize)
+            .background(selected ? Color.accentColor.gradient : Color.yellow.gradient, in: Circle())
+            .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+            .shadow(radius: 2, y: 1)
+            .contentShape(Circle())
+        if let select = ambient.onSelectFavorite {
+            Button { select(spot.id) } label: { marker }
+                .buttonStyle(.plain)
+                .accessibilityLabel(label)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help("Edit favourite spot")
+        } else {
+            marker.accessibilityLabel(label)
         }
     }
 

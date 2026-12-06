@@ -19,7 +19,11 @@ struct StopSignSimulatorTests {
                 if sample.distanceCoveredMeters > line + 0.5 { break }
                 if abs(sample.distanceCoveredMeters - line) <= 0.5 {
                     speedNearLine = min(speedNearLine, sample.speedMps)
-                    if sample.speedMps == 0 { held += step }
+                }
+                if sample.speedMps == 0 {
+                    let offset = line - sample.distanceCoveredMeters
+                    #expect((-1e-6...(mode == .drive ? 3.000_001 : 1e-6)).contains(offset))
+                    held += step
                 }
             }
             if held > 0 {
@@ -33,6 +37,22 @@ struct StopSignSimulatorTests {
         }
         #expect(stopped + rolling == 200)
         #expect((mode == .drive ? 155...185 : 32...68).contains(stopped))
+    }
+
+    @Test func aDriverCreepsUpFromTheStopBeforeAcceleratingThroughTheLine() throws {
+        var route = singleStop(mode: .drive)
+        route.segments.append(StopSignRule.allWay.marker(at: 1))
+        var simulator = MovementSimulator(route: route, settings: .init(gpsWobble: false), seed: 52)
+        let samples = (0..<600).map { _ in simulator.advance(by: 0.05) }
+        let stop = try #require(samples.first { $0.speedMps == 0 && !$0.finished })
+        let line = route.distanceMeters / 2
+        #expect((0...3.000_001).contains(line - stop.distanceCoveredMeters))
+        let creep = samples.filter {
+            $0.distanceCoveredMeters > stop.distanceCoveredMeters && $0.distanceCoveredMeters < line - 1e-6
+        }
+        #expect(creep.count > 5)
+        #expect(creep.allSatisfy { (0...1.300_001).contains($0.speedMps) })
+        #expect(samples.contains { $0.distanceCoveredMeters > line && $0.speedMps > 2 })
     }
 
     @Test func walkingIgnoresStopSigns() {
