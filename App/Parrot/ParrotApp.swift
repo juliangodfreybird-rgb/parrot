@@ -7,8 +7,9 @@ struct ParrotApp: App {
     private let model: AppModel
 
     init() {
-        let (location, tunnel) = ServiceFactory.make()
-        model = AppModel(locationService: location, tunnel: tunnel)
+        let services = ServiceFactory.make()
+        model = AppModel(locationService: services.location, tunnel: services.tunnel,
+                         routePlanner: services.routePlanner, routePlayer: services.routePlayer)
     }
 
     var body: some Scene {
@@ -36,7 +37,7 @@ final class ParrotAppDelegate: NSObject, NSApplicationDelegate {
         guard !waitingForCleanup else { return .terminateLater }
         waitingForCleanup = true
         let deadline = ContinuousClock.now + .seconds(8)
-        let progress = model.spoofState.held.map { _ in showRestoringLocation() }
+        let progress = model.heldLocation.map { _ in showRestoringLocation() }
         Task {
             let restored = await model.shutdown(deadline: deadline)
             progress?.orderOut(nil)

@@ -128,6 +128,17 @@ public protocol LocationService: AnyObject, Sendable {
     /// Calling again moves the held location without a gap.
     func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID
 
+    /// Sends a route fix without retrying a lost channel. A continuation requires the prior session.
+    /// Reports the submitted request identity so a loss can be matched before the reply arrives.
+    func setRouteLocation(
+        _ coordinate: Coordinate, udid: String, continuing previousSession: LocationSessionID?,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> LocationSessionID
+
+    /// Discards pending sets and waits for an executing set to settle, with a bounded deadline.
+    /// A successful fence also settles the callers of the fenced route writes.
+    func fenceLocationWrites(udid: String) async throws(ParrotError)
+
     /// Stops simulating so the phone returns to its real location.
     func clearLocation(udid: String) async throws(ParrotError)
 

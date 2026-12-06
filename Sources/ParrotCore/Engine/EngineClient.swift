@@ -38,6 +38,7 @@ public actor EngineClient {
         let resolve: (Data) throws -> Void
         let fail: (any Error) -> Void
         let progress: (@Sendable (Double?) -> Void)?
+        let routeUDID: String?
     }
 
     public nonisolated let events: AsyncStream<EngineEvent>
@@ -96,18 +97,34 @@ public actor EngineClient {
         lat: Double? = nil,
         lon: Double? = nil,
         deadline: ContinuousClock.Instant,
-        progress: (@Sendable (Double?) -> Void)? = nil
+        progress: (@Sendable (Double?) -> Void)? = nil,
+        continuing previousSession: LocationSessionID? = nil,
+        onSubmit: (@Sendable (LocationSessionID) -> Void)? = nil
     ) async throws -> (Payload, LocationSessionID) {
         let (seconds, attoseconds) = ContinuousClock.now.duration(to: deadline).components
         let epochMilliseconds = Date().timeIntervalSince1970 * 1_000
         let timeoutMilliseconds = Double(seconds) * 1_000 + Double(attoseconds) / 1e15
         let deadlineMs = Int64(exactly: (epochMilliseconds + timeoutMilliseconds).rounded(.up)) ?? .max
-        let helper = try await startIfNeeded(command: command, deadline: deadline)
+        let helper: Helper
+        if let previousSession {
+            guard let current = self.helper, current.id == previousSession.generation, shutdownTask == nil else {
+                throw EngineClientError.stopped
+            }
+            helper = current
+        } else {
+            helper = try await startIfNeeded(command: command, deadline: deadline)
+        }
+        // A cancelled set must either already be in the FIFO writer or never enter it.
+        try Task.checkCancellation()
+        guard self.helper?.id == helper.id else { throw EngineClientError.stopped }
         guard pending.count < 32 else { throw EngineClientError.busy }
 
         nextID += 1
         let id = nextID
-        let request = EngineRequest(id: id, cmd: command, udid: udid, lat: lat, lon: lon, deadlineMs: deadlineMs)
+        let request = EngineRequest(
+            id: id, cmd: command, udid: udid, lat: lat, lon: lon, deadlineMs: deadlineMs,
+            previousLocationID: previousSession?.requestID
+        )
         var line = try JSONEncoder().encode(request)
         line.append(0x0A)
         guard line.count <= 16 * 1024 else {
@@ -132,7 +149,8 @@ public actor EngineClient {
                         continuation.resume(returning: (payload, session))
                     },
                     fail: { continuation.resume(throwing: $0) },
-                    progress: progress
+                    progress: progress,
+                    routeUDID: command == .setRouteLocation ? udid : nil
                 )
 
                 if !helper.writer.enqueue(frame, deadline: deadline, completion: { [weak self] outcome in
@@ -146,10 +164,32 @@ public actor EngineClient {
                     }
                 }) {
                     fail(id, helperID: helper.id, error: EngineClientError.busy)
+                } else {
+                    onSubmit?(session)
                 }
             }
         } onCancel: {
-            Task { await self.fail(id, helperID: helper.id, error: CancellationError()) }
+            // A submitted route write can still be acknowledged before the fence.
+            if command != .setRouteLocation {
+                Task { await self.fail(id, helperID: helper.id, error: CancellationError()) }
+            }
+        }
+    }
+
+    func fenceLocationWrites(udid: String) async throws {
+        let (_, fence): (EmptyResult, LocationSessionID) = try await requestWithSession(
+            .fenceLocationWrites, udid: udid, deadline: .now + .seconds(3)
+        )
+        let discarded = pending.keys.filter { id in
+            guard id < fence.requestID, let request = pending[id], request.helperID == fence.generation else {
+                return false
+            }
+            return request.routeUDID?.caseInsensitiveCompare(udid) == .orderedSame
+        }
+        // Any successful set reply precedes the fence reply. Queued writes may
+        // still be behind a device command, but the helper has invalidated them.
+        for id in discarded {
+            fail(id, helperID: fence.generation, error: CancellationError())
         }
     }
 

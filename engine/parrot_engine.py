@@ -53,6 +53,8 @@ from pymobiledevice3.usbmux import select_devices_by_connection_type
 LOG = logging.getLogger("parrot")
 TUNNELD = ("127.0.0.1", 49151)
 MAX_PENDING = 32
+LOCATION_SETS = ("set_location", "set_route_location")
+WRITE_BARRIERS = ("clear_location", "fence_location_writes")
 MAX_REQUEST_BYTES = 16 * 1024
 DROPPED_CHANNEL = (
     exc.ChannelClosedError, exc.ConnectionTerminatedError, exc.NotConnectedError,
@@ -89,7 +91,7 @@ def friendly_error(error, command):
         return EngineError("tunnel_not_running", "Start the developer tunnel and reconnect your unlocked iPhone.")
     if command == "mount" or isinstance(error, (
         exc.NotMountedError, exc.DeveloperDiskImageNotFoundError, exc.DeveloperDiskImageServiceError,
-    )) or (command in ("set_location", "clear_location") and isinstance(error, exc.InvalidServiceError)):
+    )) or (command in (*LOCATION_SETS, "clear_location") and isinstance(error, exc.InvalidServiceError)):
         return EngineError("ddi_mount_failed", "The iPhone's developer tools are unavailable. Check your internet connection, unlock your iPhone, and prepare developer tools again.")
     return EngineError("device_error", "Could not communicate with your iPhone. Unlock it, check the USB cable, and try again.")
 
@@ -479,6 +481,7 @@ class DeviceCommands:
         self.condition = asyncio.Condition()
         self.running = False
         self.waiting_clears = 0
+        self.write_epoch = 0
 
     @asynccontextmanager
     async def hold(self, *, clear=False):
@@ -565,7 +568,7 @@ class Engine:
         if self.session is session and not session.lost:
             session.lost = True
             LOG.info("Location channel closed: %s", detail)
-            # The set reply owns the outcome while a retry is possible.
+            # Only a standalone set can retry a dropped channel.
             if not self.setting_location:
                 self.emit({
                     "event": "session_lost", "id": session.request_id,
@@ -601,14 +604,21 @@ class Engine:
             with suppress(*DROPPED_CHANNEL):
                 await session.stack.aclose()
 
-    async def set_location(self, udid, lat, lon, request_id, deadline_ms):
+    async def set_location(self, udid, lat, lon, request_id, deadline_ms, *, route=False, previous_id=None):
         if self.held_udid is not None:
             if self.held_udid.casefold() != udid.casefold():
                 raise EngineError("device_error", "Clear the location on the iPhone already simulating before selecting another iPhone.")
             udid = self.held_udid
 
-        # Retry once after a dropped channel, using the same phone.
-        for attempt in range(2):
+        if previous_id is not None:
+            session = self.session
+            if (session is None or session.lost or session.channel.closed
+                    or session.request_id != previous_id or session.udid.casefold() != udid.casefold()):
+                raise EngineError("device_disconnected", DISCONNECTED)
+
+        # A standalone teleport can retry. An active route must fail on channel loss.
+        attempts = 1 if route else 2
+        for attempt in range(attempts):
             if self.session is not None and self.session.lost:
                 await self.close_session()
             if self.session is None:
@@ -638,7 +648,7 @@ class Engine:
                 return
             except DROPPED_CHANNEL:
                 self.session_lost(session, "Location command lost its channel")
-                if attempt:
+                if attempt == attempts - 1:
                     raise
 
     async def clear_location(self, udid, deadline_ms):
@@ -681,7 +691,7 @@ class Engine:
             return {"pong": True}
         if command == "devices":
             return await list_iphones()
-        if command not in ("status", "mount", "reveal_developer_mode", "set_location", "clear_location"):
+        if command not in ("status", "mount", "reveal_developer_mode", *LOCATION_SETS, *WRITE_BARRIERS):
             raise EngineError("unknown_command", "This command is not supported.")
         udid = request.get("udid")
         if not isinstance(udid, str) or not udid.strip():
@@ -705,17 +715,36 @@ class Engine:
                 reporting = False
                 self.mounting.remove(key)
 
+        # Dispatch starts in wire order. Capture/invalidate the epoch before any
+        # lock wait, and recheck it after both locks before starting a set.
+        commands = self.commands_for(udid)
+        if command in WRITE_BARRIERS:
+            commands.write_epoch += 1
+        write_epoch = commands.write_epoch
+        if command == "fence_location_writes":
+            # A readiness check can hold the device lock with no set executing.
+            async with self.location_commands.hold(clear=True):
+                return {}
+
         clearing = command == "clear_location"
-        async with self.commands_for(udid).hold(clear=clearing):
-            if command in ("set_location", "clear_location"):
+        async with commands.hold(clear=clearing):
+            if command in (*LOCATION_SETS, "clear_location"):
                 async with self.location_commands.hold(clear=clearing):
                     if clearing:
                         await self.clear_location(udid, deadline_ms)
                     else:
+                        if write_epoch != commands.write_epoch:
+                            raise EngineError("cancelled", "A newer location command cancelled this write.")
                         lat, lon = coordinate(request, "lat", 90), coordinate(request, "lon", 180)
-                        self.setting_location = True
+                        route = command == "set_route_location"
+                        previous_id = request.get("previous_location_id") if route else None
+                        if previous_id is not None and type(previous_id) is not int:
+                            raise EngineError("invalid_request", "Provide a valid location session identifier.")
+                        self.setting_location = not route
                         try:
-                            await self.set_location(udid, lat, lon, request["id"], deadline_ms)
+                            await self.set_location(
+                                udid, lat, lon, request["id"], deadline_ms, route=route, previous_id=previous_id,
+                            )
                         finally:
                             self.setting_location = False
                     return {}
@@ -807,7 +836,7 @@ async def serve(input_fd, output_fd):
                 loop.remove_reader(input_fd)
                 stopped.set()
                 break
-            limit = MAX_PENDING + (request.get("cmd") == "clear_location")
+            limit = MAX_PENDING + (request.get("cmd") in WRITE_BARRIERS)
             if len(active) >= limit:
                 emit(error_response(request["id"], EngineError("timed_out", "Parrot is busy. Try again in a moment.")))
                 continue

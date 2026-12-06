@@ -1,0 +1,245 @@
+import Foundation
+import Testing
+@testable import ParrotCore
+
+struct MovementPlayerTests {
+    @Test func previewScalesTicksAndPreservesStateDuringPause() async throws {
+        let service = MovementLocationFake()
+        let player = RoutePlayer(locationService: service, seed: 12)
+        let route = movementTestRoute(mode: .walk, meters: 35)
+        let target = PlaybackTarget.preview(timeScale: 100)
+        var samples = player.samples.makeAsyncIterator()
+        var states = player.stateUpdates.makeAsyncIterator()
+        #expect(await states.next() == .idle)
+
+        await player.start(route: route, settings: .init(gpsWobble: false), target: target)
+        #expect(await states.next() == .playing(target))
+        let start = try #require(await samples.next())
+        #expect(start.elapsed == 0)
+        let first = try #require(await samples.next())
+        #expect(first.elapsed == 10)
+        #expect(first.distanceCoveredMeters > 0)
+
+        await player.pause()
+        #expect(await states.next() == .paused(target))
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(await player.state == .paused(target))
+        await player.resume()
+        #expect(await states.next() == .playing(target))
+        let resumed = try #require(await samples.next())
+        #expect(resumed.elapsed == 20)
+        #expect(resumed.distanceCoveredMeters > first.distanceCoveredMeters)
+
+        #expect(try await eventually { await player.state == .finished(target) })
+        let final = try #require(await samples.next())
+        #expect(final.finished)
+        #expect(final.onPath == route.path.last)
+        #expect(await states.next() == .finished(target))
+        #expect(await service.calls.isEmpty)
+        await player.stop()
+        #expect(await states.next() == .idle)
+    }
+
+    @Test func phoneHoldsACompletedRouteWithWobbleUntilStopped() async throws {
+        let service = MovementLocationFake()
+        let player = RoutePlayer(locationService: service, seed: 42)
+        let route = movementTestRoute(mode: .drive, meters: 0.3)
+        let target = PlaybackTarget.phone(udid: "test-phone")
+        await player.start(route: route, settings: .init(), target: target)
+
+        #expect(try await eventually { await service.calls.count >= 2 })
+        #expect(await player.state == .finished(target))
+        let calls = await service.calls
+        try #require(calls.count >= 2)
+        #expect(calls.allSatisfy { $0.udid == "test-phone" })
+        #expect(calls[0].coordinate != calls[1].coordinate)
+        #expect(calls[0].time.duration(to: calls[1].time) >= .milliseconds(1_700))
+        let end = try #require(route.path.last)
+        #expect(calls.allSatisfy { MovementGeodesy.distance(from: $0.coordinate, to: end) <= 15.000_001 })
+
+        await player.stop()
+        let countAtStop = await service.calls.count
+        try await Task.sleep(for: .milliseconds(1_100))
+        #expect(await service.calls.count == countAtStop)
+        #expect(await service.clearCount == 0)
+        #expect(await player.state == .idle)
+    }
+
+    @Test func slowPhoneRequestSkipsTicksAndSurvivesPlaybackReplacement() async throws {
+        let initialError = ParrotError(code: "old_failure", message: "The old send failed.")
+        let service = MovementLocationFake(holdFirst: true, firstFailure: initialError)
+        let player = RoutePlayer(locationService: service, seed: 19)
+        let route = movementTestRoute(mode: .walk, meters: 500)
+        await player.start(route: route, settings: .init(), target: .phone(udid: "old"))
+        let started = try await eventually { await service.calls.count == 1 }
+        #expect(started)
+        try await Task.sleep(for: .milliseconds(1_150))
+        #expect(await service.calls.count == 1)
+
+        let replacement = PlaybackTarget.phone(udid: "new")
+        let replacing = Task { await player.start(route: route, settings: .init(), target: replacement) }
+        #expect(try await eventually { await service.fencedPhones == ["old"] })
+        #expect(await service.calls.count == 1)
+        await service.releaseFirst()
+        await replacing.value
+
+        #expect(try await eventually { await service.calls.count >= 2 })
+        let calls = await service.calls
+        #expect(calls.prefix(2).map(\.udid) == ["old", "new"])
+        #expect(await service.maxInFlight == 1)
+        #expect(await player.state == .playing(replacement))
+        await player.stop()
+    }
+
+    @Test func aPhoneErrorFailsPlaybackAndPreventsFurtherSends() async throws {
+        let failure = ParrotError(code: "device_locked", message: "Unlock the phone.")
+        let service = MovementLocationFake(firstFailure: failure)
+        let player = RoutePlayer(locationService: service, seed: 7)
+        await player.start(
+            route: movementTestRoute(mode: .walk, meters: 100), settings: .init(), target: .phone(udid: "test")
+        )
+
+        #expect(try await eventually { await player.state == .failed(failure) })
+        try await Task.sleep(for: .milliseconds(1_100))
+        #expect(await service.calls.count == 1)
+        #expect(await player.state == .failed(failure))
+        #expect(await service.clearCount == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func sessionLossBetweenTicksOrWhilePausedFailsPlayback(_ paused: Bool) async throws {
+        let service = MovementLocationFake()
+        let player = RoutePlayer(locationService: service)
+        let target = PlaybackTarget.phone(udid: "phone")
+        await player.start(route: movementTestRoute(mode: .walk, meters: 500), settings: .init(), target: target)
+        #expect(try await eventually { await service.completed == 1 })
+        if paused { await player.pause() }
+        let session = await service.firstSession
+        await player.handleEngineEvent(.sessionLost(udid: "other", session: session, reason: "USB detached"))
+        #expect(await player.state == (paused ? .paused(target) : .playing(target)))
+        await player.handleEngineEvent(.sessionLost(udid: "PHONE", session: session, reason: "USB detached"))
+        #expect(await player.state == .failed(disconnected))
+        await player.resume()
+        try await Task.sleep(for: .milliseconds(1_100))
+        #expect(await player.state == .failed(disconnected))
+        #expect(await service.calls.count == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func lossBeforeFirstAcknowledgementFailsWithoutWaitingForReply(_ stopped: Bool) async throws {
+        let service = MovementLocationFake(holdFirst: true)
+        let player = RoutePlayer(locationService: service)
+        let target = PlaybackTarget.phone(udid: "phone")
+        await player.start(route: movementTestRoute(mode: .walk, meters: 500), settings: .init(), target: target)
+        #expect(try await eventually { await service.calls.count == 1 })
+        let session = await service.firstSession
+        await player.handleEngineEvent(.engineStopped(generation: UUID()))
+        #expect(await player.state == .playing(target))
+        let event: EngineEvent = stopped ? .engineStopped(generation: session.generation)
+            : .sessionLost(udid: "phone", session: session, reason: "Channel closed")
+        await player.handleEngineEvent(event)
+        #expect(try await eventually { await player.state == .failed(disconnected) })
+        #expect(await service.completed == 0)
+        await service.releaseFirst()
+        await player.resume()
+        try await Task.sleep(for: .milliseconds(1_100))
+        #expect(await player.state == .failed(disconnected))
+        #expect(await service.calls.count == 1)
+    }
+
+    private let disconnected = ParrotError(code: "device_disconnected", message:
+        "Your iPhone disconnected, so the route stopped. Reconnect and press Start to continue.")
+
+    private func eventually(_ condition: () async -> Bool) async throws -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while clock.now < deadline {
+            if await condition() { return true }
+            try await clock.sleep(for: .milliseconds(20))
+        }
+        return await condition()
+    }
+}
+
+private actor MovementLocationFake: LocationService {
+    struct Call: Sendable {
+        let coordinate: Coordinate
+        let udid: String
+        let time: ContinuousClock.Instant
+    }
+
+    let holdFirst: Bool
+    let firstFailure: ParrotError?
+    private var firstRequest: CheckedContinuation<Void, Never>?
+    private var inFlight = 0
+    private let generation = UUID()
+    var firstSession: LocationSessionID { LocationSessionID(generation: generation, requestID: 1) }
+    private(set) var completed = 0
+    private(set) var maxInFlight = 0
+    private(set) var calls: [Call] = []
+    private(set) var clearCount = 0
+    private(set) var fencedPhones: [String] = []
+    private var fenceWaiter: CheckedContinuation<Void, Never>?
+    nonisolated let events = AsyncStream<EngineEvent> { $0.finish() }
+
+    init(holdFirst: Bool = false, firstFailure: ParrotError? = nil) {
+        self.holdFirst = holdFirst
+        self.firstFailure = firstFailure
+    }
+
+    func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
+        try await setRouteLocation(coordinate, udid: udid, continuing: nil) { _ in }
+    }
+
+    func setRouteLocation(
+        _ coordinate: Coordinate, udid: String, continuing previousSession: LocationSessionID?,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> LocationSessionID {
+        calls.append(Call(coordinate: coordinate, udid: udid, time: ContinuousClock().now))
+        let requestID = calls.count
+        let session = LocationSessionID(generation: generation, requestID: requestID)
+        onSubmit(session)
+        inFlight += 1
+        maxInFlight = max(maxInFlight, inFlight)
+        defer {
+            inFlight -= 1
+            fenceWaiter?.resume()
+            fenceWaiter = nil
+        }
+
+        if requestID == 1 {
+            if holdFirst {
+                await withCheckedContinuation { firstRequest = $0 }
+            }
+            if let firstFailure { throw firstFailure }
+        }
+        completed += 1
+        return session
+    }
+
+    func fenceLocationWrites(udid: String) async throws(ParrotError) {
+        fencedPhones.append(udid)
+        if firstRequest != nil {
+            await withCheckedContinuation { fenceWaiter = $0 }
+        }
+    }
+
+    func releaseFirst() {
+        firstRequest?.resume()
+        firstRequest = nil
+    }
+
+    func devices() async throws(ParrotError) -> [PhoneSummary] { [] }
+
+    func readiness(udid: String) async throws(ParrotError) -> DeviceReadiness {
+        throw ParrotError(code: "unexpected", message: "Playback only needs setLocation.")
+    }
+
+    func prepareDeveloperTools(
+        udid: String, progress: @escaping @Sendable (Double?) -> Void
+    ) async throws(ParrotError) {}
+
+    func revealDeveloperModeOption(udid: String) async throws(ParrotError) {}
+    func clearLocation(udid: String) async throws(ParrotError) { clearCount += 1 }
+    func shutdown(restoring udid: String?, deadline: ContinuousClock.Instant) async -> Bool { true }
+}

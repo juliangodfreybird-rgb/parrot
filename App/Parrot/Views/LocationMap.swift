@@ -5,6 +5,10 @@ import ParrotCore
 struct LocationMap: View {
     let pin: MapPin?
     let held: MapPin?
+    let waypoints: [RouteWaypoint]
+    let route: PlannedRoute?
+    let travelMode: TravelMode
+    let previewPosition: Coordinate?
     let destination: MapDestination?
     let onDropPin: (MapPin) -> Void
 
@@ -14,6 +18,18 @@ struct LocationMap: View {
     var body: some View {
         MapReader { proxy in
             Map(position: $camera) {
+                if let route, route.path.count >= 2 {
+                    MapPolyline(coordinates: route.path.map(\.mapCoordinate))
+                        .stroke(route.mode.color, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+                }
+                ForEach(Array(waypoints.enumerated()), id: \.element.id) { index, waypoint in
+                    Annotation("Point \(index + 1), \(waypoint.pin.name)",
+                               coordinate: waypoint.pin.coordinate.mapCoordinate) {
+                        WaypointBadge(number: index + 1, color: travelMode.color)
+                            .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+                            .shadow(radius: 2, y: 1)
+                    }
+                }
                 if let pin {
                     Marker(pin.name, systemImage: "mappin", coordinate: pin.coordinate.mapCoordinate)
                         .tint(Color(.accent))
@@ -30,6 +46,15 @@ struct LocationMap: View {
                             .shadow(radius: 2, y: 1)
                             .padding(.top, 4)
                             .accessibilityLabel("Current iPhone location at \(held.name)")
+                    }
+                }
+                if let previewPosition {
+                    Annotation("Preview position", coordinate: previewPosition.mapCoordinate) {
+                        Circle()
+                            .fill(.white)
+                            .overlay { Circle().strokeBorder(.blue, lineWidth: 3) }
+                            .frame(width: 18, height: 18)
+                            .shadow(color: .blue.opacity(0.65), radius: 4)
                     }
                 }
             }

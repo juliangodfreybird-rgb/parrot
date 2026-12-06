@@ -1,4 +1,3 @@
-import MapKit
 import SwiftUI
 import ParrotCore
 
@@ -7,14 +6,12 @@ struct TeleportSidebar: View {
     let searchFocusRequest: Int
     let onChoose: (MapPin) -> Void
 
-    @State private var search = PlaceSearch()
-    @State private var query = ""
-    @FocusState private var searchFocused: Bool
     @State private var favoriteEditor: FavoriteEditor?
 
     var body: some View {
         VStack(spacing: 0) {
-            searchPanel
+            PlaceSearchField(prompt: "Search places or enter coordinates",
+                             focusRequest: searchFocusRequest, onChoose: onChoose)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -28,69 +25,10 @@ struct TeleportSidebar: View {
             Divider()
             actions
         }
-        .onChange(of: searchFocusRequest, initial: true) { _, request in
-            if request > 0 { searchFocused = true }
-        }
-        .onDisappear { search.cancel() }
         .sheet(item: $favoriteEditor) { editor in
             FavoriteNameSheet(editor: editor, onSave: saveFavorite)
                 .allowsQuitWhilePresented()
         }
-    }
-
-    private var searchPanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                TextField("Search places or enter coordinates", text: $query)
-                    .textFieldStyle(.plain)
-                    .focused($searchFocused)
-                    .onSubmit(resolveQuery)
-                if search.isSearching {
-                    ProgressView().controlSize(.small).accessibilityLabel("Searching for place")
-                } else if !query.isEmpty {
-                    Button {
-                        query = ""
-                        searchFocused = true
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Clear search")
-                }
-            }
-            .padding(8)
-            .background(.background, in: RoundedRectangle(cornerRadius: 7))
-            .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(.quaternary) }
-            .onChange(of: query) { _, text in search.update(text) }
-
-            if let message = search.message {
-                Text(message).font(.caption).foregroundStyle(.secondary)
-            }
-            if searchFocused {
-                ForEach(Array(search.suggestions.enumerated()), id: \.offset) { _, suggestion in
-                    Button {
-                        Task {
-                            if let pin = await search.resolve(suggestion) { finishSearch(with: pin) }
-                        }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(suggestion.title).lineLimit(1)
-                            if !suggestion.subtitle.isEmpty {
-                                Text(suggestion.subtitle).font(.caption).foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(5)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(12)
     }
 
     private func placesSection(_ title: String, icon: String, places: [Place],
@@ -107,7 +45,7 @@ struct TeleportSidebar: View {
             ForEach(places) { place in
                 HStack(spacing: 4) {
                     Button {
-                        choose(MapPin(coordinate: place.coordinate, name: place.name))
+                        onChoose(MapPin(coordinate: place.coordinate, name: place.name))
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(place.name).lineLimit(1)
@@ -179,7 +117,7 @@ struct TeleportSidebar: View {
             .accessibilityHint(model.teleportUnavailable ?? "Set your iPhone’s location to this pin.")
             .help(model.teleportUnavailable ?? "Set your iPhone’s location to this pin.")
 
-            if model.spoofState.held != nil {
+            if model.heldLocation != nil {
                 Button(role: .destructive) {
                     Task { await model.restoreRealLocation() }
                 } label: {
@@ -195,22 +133,6 @@ struct TeleportSidebar: View {
             }
         }
         .padding(14)
-    }
-
-    private func resolveQuery() {
-        Task {
-            if let pin = await search.resolve(query) { finishSearch(with: pin) }
-        }
-    }
-
-    private func finishSearch(with pin: MapPin) {
-        query = ""
-        choose(pin)
-    }
-
-    private func choose(_ pin: MapPin) {
-        searchFocused = false
-        onChoose(pin)
     }
 
     private func saveFavorite(_ editor: FavoriteEditor, name: String) -> Bool {

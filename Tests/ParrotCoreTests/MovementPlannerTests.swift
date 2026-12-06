@@ -1,0 +1,311 @@
+import Foundation
+import Testing
+@testable import ParrotCore
+
+struct MovementPlannerTests {
+    private let start = Coordinate(latitude: 0, longitude: 0)
+    private let through = Coordinate(latitude: 0, longitude: 0.0003)
+    private let join = Coordinate(latitude: 0.0003, longitude: 0.0003)
+    private let end = Coordinate(latitude: 0.0003, longitude: 0.0006)
+
+    @Test func polyline6DecodesSignedDeltas() {
+        #expect(Polyline6.decode("_izlhA~rlgdF_{geC~ywl@_kwzCn`{nI") == [
+            Coordinate(latitude: 38.5, longitude: -120.2),
+            Coordinate(latitude: 40.7, longitude: -120.95),
+            Coordinate(latitude: 43.252, longitude: -126.453)
+        ])
+    }
+
+    @Test(arguments: ["", "?", "_", "??_", "??~", "~~~~~~~?", "é?", "~~~~~^?"])
+    func polyline6RejectsInvalidShapes(_ encoded: String) {
+        #expect(Polyline6.decode(encoded) == nil)
+    }
+
+    @Test func postsValhallaRequestAndKeepsManeuverIndicesAfterDensifying() async throws {
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"status":0,"summary":{"length":0.100,"time":25},"legs":[
+              {"shape":"???wQwQ?","maneuvers":[
+                {"begin_shape_index":0,"end_shape_index":1,"length":0.03,"time":10},
+                {"begin_shape_index":1,"end_shape_index":2,"length":0.03,"time":5},
+                {"begin_shape_index":2,"end_shape_index":2,"length":0,"time":0}
+              ]},
+              {"shape":"wQwQ?wQ","maneuvers":[
+                {"begin_shape_index":0,"end_shape_index":1,"length":0.04,"time":0}
+              ]}
+            ]}}
+            """))
+        let input = [start, Coordinate(latitude: 91, longitude: 0), through, end]
+        let route = try await stub.planner.plan(mode: .bike, waypoints: input)
+
+        #expect(stub.requests.count == 1)
+        let request = try #require(stub.requests.first)
+        #expect(request.url?.path == "/route")
+        #expect(request.httpMethod == "POST")
+        #expect(request.timeoutInterval == 10)
+        #expect(request.value(forHTTPHeaderField: "User-Agent") == "Parrot/0.2 (open-source location simulator)")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        let body = try requestBody(request)
+        #expect(body["costing"] as? String == "bicycle")
+        #expect(body["units"] as? String == "kilometers")
+        #expect(body["shape_format"] as? String == "polyline6")
+        #expect((body["costing_options"] as? [String: [String: String]])?["bicycle"]?["bicycle_type"] == "Hybrid")
+        let locations = try #require(body["locations"] as? [[String: Any]])
+        #expect(locations.compactMap { $0["type"] as? String } == ["break", "through", "break"])
+        #expect(locations.compactMap { $0["lat"] as? Double } == [start.latitude, through.latitude, end.latitude])
+        #expect(locations.compactMap { $0["lon"] as? Double } == [start.longitude, through.longitude, end.longitude])
+
+        #expect(route.source == .roads)
+        #expect(route.waypoints == [start, through, end])
+        #expect(route.path.first == start)
+        #expect(route.path.last == end)
+        #expect(route.path.filter { $0 == join }.count == 1)
+        checkPathMetrics(route)
+        #expect(route.segments == [
+            RouteSegment(startIndex: 0, endIndex: 4, typicalSpeedMps: 3),
+            RouteSegment(startIndex: 4, endIndex: 8, typicalSpeedMps: 6),
+            RouteSegment(startIndex: 8, endIndex: 8, typicalSpeedMps: nil),
+            RouteSegment(startIndex: 8, endIndex: 12, typicalSpeedMps: nil)
+        ])
+        #expect(route.path[4] == through)
+        #expect(route.path[8] == join)
+        checkSpacing(route.path)
+    }
+
+    @Test(arguments: [TravelMode.walk, .drive])
+    func fallsBackWithoutRetryingOnNetworkAndRoutingFailures(_ mode: TravelMode) async throws {
+        for response in [PlannerStub.Response.networkError, .http(503, ""), .http(200, #"{"trip":{"legs":[]}}"#),
+                         .http(200, #"{"trip":{"legs":[{"shape":"??_"}]}}"#)] {
+            let stub = PlannerStub(response)
+            let route = try await stub.planner.plan(mode: mode, waypoints: [start, through, end])
+            #expect(stub.requests.count == 1)
+            let request = try #require(stub.requests.first)
+            let body = try requestBody(request)
+            #expect(body["costing"] as? String == (mode == .walk ? "pedestrian" : "auto"))
+
+            #expect(route.source == .straightLine)
+            #expect(route.path.first == start)
+            #expect(route.path.contains(through))
+            #expect(route.path.last == end)
+            #expect(route.segments == [RouteSegment(
+                startIndex: 0, endIndex: route.path.count - 1, typicalSpeedMps: nil
+            )])
+            let pathLength = zip(route.path, route.path.dropFirst()).reduce(0.0) {
+                $0 + MovementGeodesy.distance(from: $1.0, to: $1.1)
+            }
+            #expect(abs(route.distanceMeters - pathLength) < 0.001)
+            #expect(abs(route.expectedDuration - pathLength / mode.defaultSpeedMps) < 0.001)
+            checkSpacing(route.path)
+        }
+    }
+
+    @Test func rejectsInsufficientValidWaypointsWithoutRequesting() async {
+        let stub = PlannerStub(.networkError)
+        do {
+            _ = try await stub.planner.plan(mode: .walk, waypoints: [
+                start, Coordinate(latitude: .nan, longitude: 0)
+            ])
+            Issue.record("Expected invalid_route")
+        } catch {
+            #expect(error.code == "invalid_route")
+        }
+        #expect(stub.requests.isEmpty)
+    }
+
+    @Test func densifiesAcrossTheDatelineAlongTheShortArc() async throws {
+        let stub = PlannerStub(.networkError)
+        let west = Coordinate(latitude: 60, longitude: 179.9995)
+        let east = Coordinate(latitude: 60, longitude: -179.9995)
+        let route = try await stub.planner.plan(mode: .walk, waypoints: [west, east])
+        #expect((55...57).contains(route.distanceMeters))
+        #expect(route.path.allSatisfy { abs($0.longitude) >= 179.9995 && $0.isValid })
+        checkSpacing(route.path)
+    }
+
+    @Test func widelySeparatedLegsUseTheLocalFallback() async throws {
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"???wQ"},{"shape":"wQwQ?wQ"}]}}
+            """))
+        let route = try await stub.planner.plan(mode: .walk, waypoints: [start, through, end])
+        #expect(stub.requests.count == 1)
+        #expect(route.source == .straightLine)
+        #expect(!route.path.contains(join))
+        checkPathMetrics(route)
+    }
+
+    @Test func smallLegJoinsAndSnappedEndpointsAreIncludedInDistanceAndTime() async throws {
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"summary":{"length":99,"time":999},"legs":[
+              {"shape":"???wQ","maneuvers":[{"begin_shape_index":0,"end_shape_index":1,"length":0.03,"time":10}]},
+              {"shape":"gEwQ?wQ","maneuvers":[{"begin_shape_index":0,"end_shape_index":1,"length":0.04,"time":10}]}
+            ]}}
+            """))
+        let route = try await stub.planner.plan(mode: .walk, waypoints: [start, through, end])
+        #expect(route.source == .roads)
+        #expect(route.path.contains(Coordinate(latitude: 0.0001, longitude: 0.0003)))
+        #expect(route.path.last == end)
+        #expect(route.segments.map(\.typicalSpeedMps) == [3, nil, 4, nil])
+        checkPathMetrics(route)
+    }
+
+    @Test func widensSpacingAcrossLongLegsToCapTotalGeometry() async throws {
+        let middle = Coordinate(latitude: 0, longitude: 7)
+        let finish = Coordinate(latitude: 1, longitude: 14)
+        let route = try await StraightLineRoutePlanner().plan(mode: .drive, waypoints: [start, middle, finish])
+        #expect(route.path.count <= 50_000)
+        #expect(route.path.count > 40_000)
+        #expect(route.path.first == start)
+        #expect(route.path.contains(middle))
+        #expect(route.path.last == finish)
+        checkPathMetrics(route)
+    }
+
+    @Test func rejectsAnOversizedRouteBeforeAnyRequest() async {
+        let stub = PlannerStub(.networkError)
+        let far = Coordinate(latitude: 0, longitude: 20)
+        for planner in [stub.planner as any RoutePlanner, StraightLineRoutePlanner()] {
+            do {
+                _ = try await planner.plan(mode: .drive, waypoints: [start, far])
+                Issue.record("Expected invalid_route")
+            } catch {
+                #expect(error.code == "invalid_route")
+                #expect(error.message.contains("shorter routes"))
+            }
+        }
+        #expect(stub.requests.isEmpty)
+    }
+
+    @Test func cancelledPlansDoNotBuildFallbacksOrMakeRequests() async {
+        let stub = PlannerStub(.networkError)
+        for planner in [stub.planner as any RoutePlanner, StraightLineRoutePlanner()] {
+            let task = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await planner.plan(mode: .drive, waypoints: [start, end])
+            }
+            switch await task.result {
+            case .success:
+                Issue.record("Expected cancellation")
+            case let .failure(error):
+                #expect((error as? ParrotError)?.code == "cancelled")
+            }
+        }
+        #expect(stub.requests.isEmpty)
+    }
+
+    private func checkPathMetrics(_ route: PlannedRoute) {
+        let lengths = zip(route.path, route.path.dropFirst()).map {
+            MovementGeodesy.distance(from: $0.0, to: $0.1)
+        }
+        let duration = route.segments.reduce(0.0) { duration, segment in
+            let distance = lengths[segment.startIndex..<segment.endIndex].reduce(0, +)
+            return duration + distance / (segment.typicalSpeedMps ?? route.mode.defaultSpeedMps)
+        }
+        #expect(abs(route.distanceMeters - lengths.reduce(0, +)) < 0.001)
+        #expect(abs(route.expectedDuration - duration) < 0.001)
+    }
+
+    private func requestBody(_ request: URLRequest) throws -> [String: Any] {
+        var data = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 1_024)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count == 0 { break }
+                if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeRawData) }
+                data.append(contentsOf: buffer.prefix(count))
+            }
+        }
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func checkSpacing(_ path: [Coordinate]) {
+        #expect(zip(path, path.dropFirst()).allSatisfy {
+            MovementGeodesy.distance(from: $0, to: $1) <= 10.000_001
+        })
+    }
+}
+
+private final class PlannerStub {
+    enum Response {
+        case http(Int, String)
+        case networkError
+    }
+
+    private let host = UUID().uuidString.lowercased() + ".invalid"
+    private let session: URLSession
+
+    init(_ response: Response) {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        session = URLSession(configuration: configuration)
+        StubURLProtocol.registry.register(response, for: host)
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+        StubURLProtocol.registry.remove(host)
+    }
+
+    var planner: ValhallaRoutePlanner {
+        ValhallaRoutePlanner(baseURL: URL(string: "https://\(host)")!, session: session)
+    }
+
+    var requests: [URLRequest] { StubURLProtocol.registry.requests(for: host) }
+}
+
+private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
+    static let registry = Registry()
+
+    final class Registry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var responses: [String: PlannerStub.Response] = [:]
+        private var recorded: [String: [URLRequest]] = [:]
+
+        func register(_ response: PlannerStub.Response, for host: String) {
+            lock.withLock { responses[host] = response }
+        }
+
+        func remove(_ host: String) {
+            lock.withLock {
+                responses[host] = nil
+                recorded[host] = nil
+            }
+        }
+
+        func requests(for host: String) -> [URLRequest] {
+            lock.withLock { recorded[host] ?? [] }
+        }
+
+        func response(for request: URLRequest, host: String) -> PlannerStub.Response? {
+            lock.withLock {
+                recorded[host, default: []].append(request)
+                return responses[host]
+            }
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host,
+              let response = Self.registry.response(for: request, host: host) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        switch response {
+        case .networkError:
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+        case let .http(statusCode, json):
+            let response = HTTPURLResponse(
+                url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: nil
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(json.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
+}

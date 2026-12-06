@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import ParrotCore
 
@@ -20,8 +21,7 @@ enum ParrotMode: String, CaseIterable, Identifiable {
 
     var preview: String {
         switch self {
-        case .teleport: ""
-        case .route: "Plan a trip with several stops."
+        case .teleport, .route: ""
         case .joystick: "Move around the map with on-screen controls."
         case .house: "Keep a place you can return to in one click."
         }
@@ -46,10 +46,14 @@ struct MainWindow: View {
             VStack(spacing: 0) {
                 modeTabs
                 Divider()
-                if mode == .teleport {
+                switch mode {
+                case .teleport:
                     TeleportSidebar(model: model, searchFocusRequest: searchFocusRequest,
                                     onChoose: choosePlace)
-                } else {
+                case .route:
+                    RouteSidebar(model: model, searchFocusRequest: searchFocusRequest,
+                                 onChoose: addRoutePlace)
+                case .joystick, .house:
                     Spacer()
                 }
             }
@@ -60,9 +64,14 @@ struct MainWindow: View {
                 if !showingSetup, let error = model.lastError {
                     ErrorBanner(message: error.message) { model.lastError = nil }
                 }
-                if mode == .teleport {
-                    LocationMap(pin: model.selectedPin, held: model.spoofState.confirmedLocation?.pin,
-                                destination: mapDestination, onDropPin: { model.selectedPin = $0 })
+                if mode == .teleport || mode == .route {
+                    LocationMap(pin: mode == .teleport ? model.selectedPin : nil,
+                                held: model.confirmedLocation?.pin,
+                                waypoints: mode == .route ? model.route.waypoints : [],
+                                route: model.route.playingRoute ?? (mode == .route ? model.route.plannedRoute : nil),
+                                travelMode: model.route.mode,
+                                previewPosition: model.route.previewPosition,
+                                destination: mapDestination, onDropPin: dropPin)
                 } else {
                     ContentUnavailableView {
                         Label(mode.rawValue, systemImage: mode.symbol)
@@ -103,8 +112,12 @@ struct MainWindow: View {
                 .allowsQuitWhilePresented()
             }
         }
+        .background {
+            RouteSpaceShortcut(model: model)
+                .accessibilityHidden(true)
+        }
         .focusedSceneValue(\.parrotSearch, {
-            mode = .teleport
+            if mode != .route { mode = .teleport }
             searchFocusRequest += 1
         })
     }
@@ -191,6 +204,17 @@ struct MainWindow: View {
         }
     }
 
+    private func dropPin(_ pin: MapPin) {
+        if mode == .route { model.route.add(pin) }
+        else { model.selectedPin = pin }
+    }
+
+    private func addRoutePlace(_ pin: MapPin) {
+        guard model.route.canEdit else { return }
+        model.route.add(pin)
+        mapDestination = MapDestination(pin: pin)
+    }
+
     private func choosePlace(_ pin: MapPin) {
         model.selectedPin = pin
         mapDestination = MapDestination(pin: pin)
@@ -270,8 +294,14 @@ extension AppModel {
     }
 
     var activityDescription: String {
-        switch spoofState {
-        case .idle: "Using real location"
+        if let routeActivityDescription { return routeActivityDescription }
+        return switch spoofState {
+        case .idle:
+            if let heldLocation {
+                "\(heldLocation.phone.name) may still be using a simulated route location"
+            } else {
+                "Using real location"
+            }
         case let .moving(location): "Moving to \(location.pin.name)…"
         case let .holding(location, _): "At \(location.pin.name)"
         case let .possiblySimulating(location): "\(location.phone.name) may still be using a simulated location"
@@ -283,5 +313,43 @@ extension AppModel {
 extension Coordinate {
     var displayText: String {
         "\(latitude.formatted(.number.precision(.fractionLength(4)))), \(longitude.formatted(.number.precision(.fractionLength(4))))"
+    }
+}
+
+private struct RouteSpaceShortcut: NSViewRepresentable {
+    let model: AppModel
+
+    func makeNSView(context: Context) -> ShortcutView {
+        ShortcutView(model: model)
+    }
+
+    func updateNSView(_ view: ShortcutView, context: Context) {}
+
+    final class ShortcutView: NSView {
+        private let model: AppModel
+        private var monitor: Any?
+
+        init(model: AppModel) {
+            self.model = model
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window, event.window === window, window.attachedSheet == nil,
+                      event.charactersIgnoringModifiers == " ",
+                      event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                      !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField),
+                      model.route.canPauseOrResume, !model.spoofState.isBusy else { return event }
+                if !event.isARepeat { Task { await self.model.toggleRoutePause() } }
+                return nil
+            }
+        }
     }
 }

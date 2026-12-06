@@ -84,6 +84,34 @@ import Testing
         }
     }
 
+    @Test(arguments: [false, true])
+    func fenceSettlesCancelledRouteRequestsAndPreservesCompletedAcknowledgements(_ applied: Bool) async throws {
+        try await withHelper { client, _ in
+            let mode = applied ? "fence-applied" : "fence-discarded"
+            let (submissions, submitted) = AsyncStream<LocationSessionID>.makeStream()
+            let routeWrite = Task {
+                let result: (Echo, LocationSessionID) = try await client.requestWithSession(
+                    .setRouteLocation, udid: mode, deadline: .now + .seconds(10),
+                    onSubmit: { submitted.yield($0) }
+                )
+                return result
+            }
+            var iterator = submissions.makeAsyncIterator()
+            let session = try #require(await iterator.next())
+            routeWrite.cancel()
+            try await client.fenceLocationWrites(udid: mode)
+            switch await routeWrite.result {
+            case let .success((reply, acknowledged)):
+                #expect(applied)
+                #expect(reply.udid == mode)
+                #expect(acknowledged == session)
+            case let .failure(error):
+                #expect(!applied)
+                #expect(error is CancellationError)
+            }
+        }
+    }
+
     @Test func shutdownWaitsForCleanupAndDoesNotRestart() async throws {
         try await withHelper { client, directory in
             let _: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
@@ -199,6 +227,7 @@ import Testing
         paired_requests = []
         exit_requests = []
         silent_request = None
+        route_write = None
 
         def send(message, end="\n"):
             print(json.dumps(message), end=end, flush=True)
@@ -237,6 +266,13 @@ import Testing
                     echo({"id": -1, "udid": "unsolicited reply"})
                     for item in reversed(paired_requests):
                         echo(item)
+            elif request["cmd"] == "set_route_location" and mode in {"fence-applied", "fence-discarded"}:
+                route_write = request
+            elif request["cmd"] == "fence_location_writes" and mode in {"fence-applied", "fence-discarded"}:
+                assert route_write is not None
+                if mode == "fence-applied":
+                    echo(route_write)
+                send({"id": request["id"], "ok": True, "data": {}})
             elif mode == "silent":
                 silent_request = request
             elif mode in {"die", "waiting"}:

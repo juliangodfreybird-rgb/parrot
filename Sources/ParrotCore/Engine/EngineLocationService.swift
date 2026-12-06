@@ -39,6 +39,21 @@ public final class EngineLocationService: LocationService {
     }
 
     public func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
+        try await sendLocation(.setLocation, coordinate, udid: udid)
+    }
+
+    public func setRouteLocation(
+        _ coordinate: Coordinate, udid: String, continuing previousSession: LocationSessionID?,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> LocationSessionID {
+        try await sendLocation(.setRouteLocation, coordinate, udid: udid, continuing: previousSession, onSubmit: onSubmit)
+    }
+
+    private func sendLocation(
+        _ command: EngineCommand, _ coordinate: Coordinate, udid: String,
+        continuing previousSession: LocationSessionID? = nil,
+        onSubmit: (@Sendable (LocationSessionID) -> Void)? = nil
+    ) async throws(ParrotError) -> LocationSessionID {
         guard coordinate.isValid else {
             throw ParrotError(
                 code: "invalid_coordinates",
@@ -47,10 +62,18 @@ public final class EngineLocationService: LocationService {
         }
         do {
             let (_, session): (EmptyResult, LocationSessionID) = try await client.requestWithSession(
-                .setLocation, udid: udid, lat: coordinate.latitude, lon: coordinate.longitude,
-                deadline: .now + .seconds(30)
+                command, udid: udid, lat: coordinate.latitude, lon: coordinate.longitude,
+                deadline: .now + .seconds(30), continuing: previousSession, onSubmit: onSubmit
             )
             return session
+        } catch {
+            throw Self.parrotError(error)
+        }
+    }
+
+    public func fenceLocationWrites(udid: String) async throws(ParrotError) {
+        do {
+            try await client.fenceLocationWrites(udid: udid)
         } catch {
             throw Self.parrotError(error)
         }

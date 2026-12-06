@@ -4,7 +4,9 @@ public enum EngineCommand: String, Codable, Sendable {
     case ping, devices, status, mount, shutdown
     case revealDeveloperMode = "reveal_developer_mode"
     case setLocation = "set_location"
+    case setRouteLocation = "set_route_location"
     case clearLocation = "clear_location"
+    case fenceLocationWrites = "fence_location_writes"
 }
 
 public struct EngineRequest: Codable, Sendable {
@@ -14,10 +16,11 @@ public struct EngineRequest: Codable, Sendable {
     public let lat: Double?
     public let lon: Double?
     public let deadlineMs: Int64
+    let previousLocationID: Int?
 
     public init(
         id: Int, cmd: EngineCommand, udid: String? = nil, lat: Double? = nil,
-        lon: Double? = nil, deadlineMs: Int64
+        lon: Double? = nil, deadlineMs: Int64, previousLocationID: Int? = nil
     ) {
         self.id = id
         self.cmd = cmd
@@ -25,11 +28,13 @@ public struct EngineRequest: Codable, Sendable {
         self.lat = lat
         self.lon = lon
         self.deadlineMs = deadlineMs
+        self.previousLocationID = previousLocationID
     }
 
     enum CodingKeys: String, CodingKey {
         case id, cmd, udid, lat, lon
         case deadlineMs = "deadline_ms"
+        case previousLocationID = "previous_location_id"
     }
 }
 

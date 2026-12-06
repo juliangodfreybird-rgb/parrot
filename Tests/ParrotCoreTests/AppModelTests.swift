@@ -94,10 +94,83 @@ import Testing
         #expect(model.readiness?.isReady == true)
     }
 
+    @Test func routeMarkerTracksAcknowledgementsEvenWhenTheLastOneArrivesDuringStop() async throws {
+        let (model, service, _) = try await makeModel()
+        try await startRoute(model)
+        try await waitForRouteWrites(1, service: service)
+        #expect(model.confirmedLocation == nil)
+        #expect(model.restoreUnavailable == nil)
+
+        let initial = try #require(await service.routeWrites.first)
+        await service.acknowledgeRouteWrite()
+        try await waitUntil { model.confirmedLocation?.pin.coordinate == initial.coordinate }
+        try await waitForRouteWrites(2, service: service)
+        let second = try #require(await service.routeWrites.last)
+        #expect(model.confirmedLocation?.pin.coordinate == initial.coordinate)
+        #expect(second.coordinate != initial.coordinate)
+
+        let stopping = Task { await model.stopRoute() }
+        try await waitForFence(service)
+        #expect(model.route.commandInProgress)
+        await service.acknowledgeRouteWrite()
+        await stopping.value
+        #expect(model.route.playbackState == .idle)
+        #expect(model.confirmedLocation?.pin.coordinate == second.coordinate)
+
+        await model.restoreRealLocation()
+        #expect(await service.clearTargets == [first.udid])
+        #expect(model.confirmedLocation == nil)
+    }
+
+    @Test func engineLossReachesTheRouteAndKeepsRestoreAvailable() async throws {
+        let (model, service, _) = try await makeModel()
+        try await startRoute(model)
+        try await waitForRouteWrites(1, service: service)
+        let session = try #require(await service.routeWrites.first?.session)
+        await model.toggleRoutePause()
+        await service.emit(.engineStopped(generation: session.generation))
+        try await waitUntil {
+            if case .failed = model.route.playbackState { return true }
+            return false
+        }
+        #expect(!model.route.canPauseOrResume)
+        #expect(model.confirmedLocation == nil)
+        #expect(model.restoreUnavailable == nil)
+        await service.acknowledgeRouteWrite(success: false)
+        await model.restoreRealLocation()
+        #expect(await service.clearTargets == [first.udid])
+    }
+
+    private func startRoute(_ model: AppModel) async throws {
+        model.route.chooseRealRoads(false)
+        model.route.add(pin)
+        model.route.add(MapPin(coordinate: Coordinate(latitude: 1.01, longitude: 2), name: "End"))
+        try await waitUntil { model.route.canStart }
+        await model.startPhoneRoute()
+    }
+
+    private func waitForRouteWrites(_ count: Int, service: TestLocationService) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await service.routeWrites.count < count && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await service.routeWrites.count == count)
+    }
+
+    private func waitForFence(_ service: TestLocationService) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await !service.fenceIsWaiting && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await service.fenceIsWaiting)
+    }
+
     private func makeModel() async throws -> (AppModel, TestLocationService, TestTunnelProvider) {
         let service = TestLocationService(phones: [first])
         let tunnel = TestTunnelProvider()
-        let model = AppModel(locationService: service, tunnel: tunnel, places: PlacesStore(file: placesFile))
+        let model = AppModel(locationService: service, tunnel: tunnel, places: PlacesStore(file: placesFile),
+                             routePlayer: RoutePlayer(locationService: service, seed: 1),
+                             routeDefaults: MemoryDefaults())
         model.startListening()
         try await waitUntil { model.connectionReady }
         await model.checkAgain()
@@ -116,7 +189,17 @@ import Testing
 }
 
 private actor TestLocationService: LocationService {
+    struct RouteWrite: Sendable {
+        let coordinate: Coordinate
+        let session: LocationSessionID
+    }
+
     nonisolated let events: AsyncStream<EngineEvent>
+    private let routeGeneration = UUID()
+    private(set) var routeWrites: [RouteWrite] = []
+    private var routeReply: CheckedContinuation<Bool, Never>?
+    private var fenceReply: CheckedContinuation<Void, Never>?
+    var fenceIsWaiting: Bool { fenceReply != nil }
     private let feed: AsyncStream<EngineEvent>.Continuation
     private var phones: [PhoneSummary]
     private var tunnelAvailable = true
@@ -163,6 +246,31 @@ private actor TestLocationService: LocationService {
     }
 
     func failNextClear() { clearFails = true }
+    func setRouteLocation(
+        _ coordinate: Coordinate, udid: String, continuing previousSession: LocationSessionID?,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> LocationSessionID {
+        let session = LocationSessionID(generation: routeGeneration, requestID: routeWrites.count + 1)
+        routeWrites.append(RouteWrite(coordinate: coordinate, session: session))
+        onSubmit(session)
+        let acknowledged = await withCheckedContinuation { routeReply = $0 }
+        fenceReply?.resume()
+        fenceReply = nil
+        guard acknowledged else {
+            throw ParrotError(code: "device_disconnected", message: "Phone disconnected.")
+        }
+        return session
+    }
+
+    func acknowledgeRouteWrite(success: Bool = true) {
+        routeReply?.resume(returning: success)
+        routeReply = nil
+    }
+
+    func fenceLocationWrites(udid: String) async throws(ParrotError) {
+        if routeReply != nil { await withCheckedContinuation { fenceReply = $0 } }
+    }
+
     func clearLocation(udid: String) throws(ParrotError) {
         clearTargets.append(udid)
         if clearFails {

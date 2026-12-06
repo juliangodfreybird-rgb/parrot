@@ -8,7 +8,7 @@ struct ParrotMenu: View {
         Text(model.phoneDescription)
         Text(model.connectionDescription)
         Text(model.activityDescription)
-        if let location = model.spoofState.confirmedLocation {
+        if let location = model.confirmedLocation {
             Text("Current place: \(location.pin.name)")
         }
         Divider()
@@ -17,6 +17,12 @@ struct ParrotMenu: View {
                 Task { await model.startConnection() }
             }
             .disabled(model.startingConnection)
+        }
+        if model.route.playingRoute != nil {
+            Button("Stop route") {
+                Task { await model.stopRoute() }
+            }
+            .disabled(model.route.commandInProgress)
         }
         Button("Restore real location") {
             Task { await model.restoreRealLocation() }

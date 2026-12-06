@@ -1,0 +1,374 @@
+import SwiftUI
+import ParrotCore
+
+struct RouteSidebar: View {
+    let model: AppModel
+    let searchFocusRequest: Int
+    let onChoose: (MapPin) -> Void
+
+    private var route: RouteModel { model.route }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 15) {
+                    routeEditor
+                    routePrivacy
+                    routeSummary
+                    routeSettings
+                }
+                .padding(14)
+            }
+            Divider()
+            playbackControls
+                .padding(14)
+        }
+    }
+
+    private var routeEditor: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            @Bindable var route = route
+            Picker("Travel mode", selection: $route.mode) {
+                ForEach(TravelMode.allCases) { mode in
+                    Label(mode.title, systemImage: mode.symbol).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            Text("Click the map to add points")
+                .font(.headline)
+
+            PlaceSearchField(prompt: "Search for a place to add", focusRequest: searchFocusRequest,
+                             onChoose: onChoose)
+                .padding(-12)
+
+            if route.waypoints.isEmpty {
+                Text("Add a starting point and a destination. You can add stops along the way.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(Array(route.waypoints.enumerated()), id: \.element.id) { index, waypoint in
+                        waypointRow(waypoint, index: index)
+                    }
+                }
+                Button("Clear points", role: .destructive) { route.clear() }
+                    .buttonStyle(.borderless)
+                    .font(.callout)
+            }
+        }
+        .disabled(!route.canEdit)
+    }
+
+    private func waypointRow(_ waypoint: RouteWaypoint, index: Int) -> some View {
+        HStack(spacing: 8) {
+            WaypointBadge(number: index + 1, color: route.mode.color)
+                .accessibilityLabel("Point \(index + 1)")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(waypoint.pin.name).lineLimit(1)
+                Text(waypoint.pin.coordinate.displayText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "line.3.horizontal")
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 24)
+                .contentShape(Rectangle())
+                .draggable(waypoint.id.uuidString)
+                .help("Drag to move point \(index + 1)")
+                .accessibilityHidden(true)
+            Button {
+                route.remove(waypoint.id)
+            } label: {
+                Image(systemName: "xmark.circle")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Remove point \(index + 1)")
+            .help("Remove point \(index + 1)")
+        }
+        .padding(6)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7))
+        .dropDestination(for: String.self) { values, _ in
+            guard let value = values.first, let id = UUID(uuidString: value),
+                  let source = route.waypoints.firstIndex(where: { $0.id == id }), route.canEdit else {
+                return false
+            }
+            route.move(id, by: index - source)
+            return true
+        }
+        .contextMenu {
+            Button("Move up") { route.move(waypoint.id, by: -1) }
+                .disabled(index == 0)
+            Button("Move down") { route.move(waypoint.id, by: 1) }
+                .disabled(index == route.waypoints.count - 1)
+        }
+    }
+
+    @ViewBuilder
+    private var routePrivacy: some View {
+        if route.followRealRoads != nil {
+            Toggle("Follow real roads (uses OpenStreetMap)", isOn: Binding(
+                get: { route.followRealRoads == true }, set: route.chooseRealRoads
+            ))
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("To follow real roads and paths, Parrot sends your route points (just the map coordinates, nothing else) to the free OpenStreetMap route planner. Turn this off to keep your points on this Mac — routes will then use straight lines.")
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Use real roads") { route.chooseRealRoads(true) }
+                    Button("Straight lines only") { route.chooseRealRoads(false) }
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var routeSummary: some View {
+        if let planned = route.plannedRoute {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Label(RouteDisplay.distance(planned.distanceMeters), systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                    Spacer(minLength: 4)
+                    Label(RouteDisplay.estimate(planned.expectedDuration), systemImage: "clock")
+                        .accessibilityLabel("Estimated time \(RouteDisplay.estimate(planned.expectedDuration))")
+                }
+                .font(.callout.weight(.medium))
+                if planned.source == .straightLine {
+                    Text(route.followRealRoads == false ? "Straight lines (real roads off)"
+                         : "Couldn't reach the route planner — using straight lines")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+        } else if route.isPlanning {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Planning your route…").foregroundStyle(.secondary)
+            }
+        } else if let error = route.planningError {
+            Text(error.message).font(.callout).foregroundStyle(.secondary)
+        } else if route.waypoints.count == 1 {
+            Text("Add a destination to see your route.")
+                .font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    private var routeSettings: some View {
+        @Bindable var route = route
+        return VStack(alignment: .leading, spacing: 8) {
+            Picker("Repeat", selection: $route.settings.repeatMode) {
+                Text("Once").tag(RepeatMode.once)
+                Text("Loop").tag(RepeatMode.loop)
+                Text("There and back").tag(RepeatMode.backAndForth)
+            }
+            Toggle("Realistic GPS wobble", isOn: $route.settings.gpsWobble)
+        }
+        .disabled(!route.canEdit)
+    }
+
+    private var playbackControls: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if route.playingRoute != nil {
+                playbackProgress
+                HStack {
+                    Button {
+                        Task { await model.toggleRoutePause() }
+                    } label: {
+                        Label(isPaused ? "Resume" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(!route.canPauseOrResume)
+                    Button {
+                        Task { await model.stopRoute() }
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(route.commandInProgress)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            } else {
+                if case let .failed(error) = route.playbackState {
+                    Text(error.message).font(.callout).foregroundStyle(.secondary)
+                }
+                startControls
+            }
+
+            if model.heldLocation != nil {
+                Button(role: .destructive) {
+                    Task { await model.restoreRealLocation() }
+                } label: {
+                    Label("Restore real location", systemImage: "arrow.uturn.backward")
+                        .frame(maxWidth: .infinity, minHeight: 20)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(model.restoreUnavailable != nil)
+            }
+        }
+    }
+
+    private var startControls: some View {
+        @Bindable var route = route
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button {
+                    Task { await model.previewRoute() }
+                } label: {
+                    Label("Preview", systemImage: "play")
+                        .frame(maxWidth: .infinity, minHeight: 20)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!route.canStart || model.spoofState.isBusy)
+                .help("See the route move on the map.")
+                Picker("Preview speed", selection: $route.previewSpeed) {
+                    ForEach(PreviewSpeed.allCases, id: \.self) { speed in
+                        Text("\(speed.rawValue)×").tag(speed)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            Button {
+                Task { await model.startPhoneRoute() }
+            } label: {
+                Label("Start on iPhone", systemImage: "iphone")
+                    .frame(maxWidth: .infinity, minHeight: 24)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!route.canStart || model.phoneRouteUnavailable != nil)
+            .accessibilityHint(model.phoneRouteUnavailable ?? "Play this route on your iPhone.")
+            if route.canStart, let message = model.phoneRouteUnavailable {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .controlSize(.large)
+    }
+
+    private var playbackProgress: some View {
+        let sample = route.sample
+        let progress = min(1, max(0, sample?.progress ?? 0))
+        let elapsed = sample?.elapsed ?? 0
+        let remaining = (route.playingRoute?.expectedDuration ?? 0) * (1 - progress)
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(model.routeActivityDescription ?? "Starting route…")
+                .font(.headline)
+            ProgressView(value: progress)
+                .accessibilityLabel("Route progress")
+            HStack(spacing: 4) {
+                Text("\(RouteDisplay.clock(elapsed)) elapsed")
+                Spacer(minLength: 0)
+                Text("\(RouteDisplay.clock(remaining)) left\(route.settings.repeatMode == .once ? "" : " this leg")")
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var isPaused: Bool {
+        if case .paused = route.playbackState { return true }
+        return false
+    }
+}
+
+struct WaypointBadge: View {
+    let number: Int
+    let color: Color
+
+    var body: some View {
+        Text(number, format: .number)
+            .font(.caption.weight(.bold).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(4)
+            .frame(minWidth: 22, minHeight: 22)
+            .background(color, in: Circle())
+    }
+}
+
+extension TravelMode {
+    var title: String {
+        switch self {
+        case .walk: "Walk"
+        case .bike: "Bike"
+        case .drive: "Drive"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .walk: "figure.walk"
+        case .bike: "bicycle"
+        case .drive: "car.fill"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .walk: .teal
+        case .bike: .indigo
+        case .drive: .orange
+        }
+    }
+
+    var routeName: String {
+        switch self {
+        case .walk: "Walking route"
+        case .bike: "Biking route"
+        case .drive: "Driving route"
+        }
+    }
+}
+
+private enum RouteDisplay {
+    private static var usesMetric: Bool { Locale.current.measurementSystem == .metric }
+
+    static func distance(_ meters: Double) -> String {
+        Measurement(value: meters, unit: UnitLength.meters)
+            .converted(to: usesMetric ? .kilometers : .miles)
+            .formatted(.measurement(width: .abbreviated, usage: .asProvided,
+                                    numberFormatStyle: .number.precision(.fractionLength(0...2))))
+    }
+
+    static func speed(_ metersPerSecond: Double) -> String {
+        Measurement(value: metersPerSecond, unit: UnitSpeed.metersPerSecond)
+            .converted(to: usesMetric ? .kilometersPerHour : .milesPerHour)
+            .formatted(.measurement(width: .abbreviated, usage: .asProvided,
+                                    numberFormatStyle: .number.precision(.fractionLength(0...1))))
+    }
+
+    static func estimate(_ seconds: TimeInterval) -> String {
+        Duration.seconds(seconds)
+            .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated,
+                              maximumUnitCount: 2))
+    }
+
+    static func clock(_ seconds: TimeInterval) -> String {
+        Duration.seconds(seconds.rounded()).formatted(.time(pattern: seconds >= 3_600 ? .hourMinuteSecond : .minuteSecond))
+    }
+}
+
+extension AppModel {
+    var routeActivityDescription: String? {
+        guard let planned = route.playingRoute, let target = route.target else { return nil }
+        let name = planned.mode.routeName
+        let title = if case .preview = target { "\(name) preview" } else { name }
+        return switch route.playbackState {
+        case .playing: "\(title) — \(RouteDisplay.speed(route.sample?.speedMps ?? 0))"
+        case .paused: "\(title) paused"
+        case .finished: "\(title) finished"
+        case .idle: "Starting route…"
+        case .failed: nil
+        }
+    }
+}
