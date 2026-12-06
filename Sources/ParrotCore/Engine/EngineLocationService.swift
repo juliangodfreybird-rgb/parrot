@@ -34,8 +34,8 @@ protocol RevocableRouteWriting: LocationService {
 public final class EngineLocationService: RouteWriteReconciling, RevocableRouteBinding, RevocableRouteWriting {
     private let client: EngineClient
 
-    public init(engineDirectory: URL? = nil) {
-        client = EngineClient(engineDirectory: engineDirectory)
+    public init(engineDirectory: URL? = nil, packagedEngine: URL? = nil) {
+        client = EngineClient(engineDirectory: engineDirectory, packagedEngine: packagedEngine)
     }
 
     init(client: EngineClient) {
@@ -45,8 +45,13 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
     public var events: AsyncStream<EngineEvent> { client.events }
 
     public func devices() async throws(ParrotError) -> [PhoneSummary] {
+        guard await client.canDiscoverDevices else { return [] }
         let response: Devices = try await request(.devices)
         return response.devices.map { PhoneSummary(udid: $0.udid, name: $0.name, iosVersion: $0.iosVersion) }
+    }
+
+    public func resetForConnectionServiceChange() async {
+        await client.resetForConnectionServiceChange()
     }
 
     public func readiness(udid: String) async throws(ParrotError) -> DeviceReadiness {

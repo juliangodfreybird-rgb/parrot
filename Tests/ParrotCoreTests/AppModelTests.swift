@@ -168,15 +168,15 @@ import Testing
         #expect(model.spoofState == .restoring(HeldLocation(pin: pin, phone: first)))
     }
 
-    @Test func missingDeviceTunnelRechecksHealthAndReconnectStartsTheTunnel() async throws {
+    @Test func missingDeviceTunnelReconnectChecksAgainWithoutInstalling() async throws {
         let (model, service, tunnel) = try await makeModel()
         await service.setTunnelAvailable(false)
         await model.checkAgain()
         #expect(model.connectionNeedsReconnect)
         #expect(await tunnel.healthChecks == 1)
         await service.setTunnelAvailable(true)
-        await model.startConnection()
-        #expect(await tunnel.starts == 1)
+        await model.reconnectPhone()
+        #expect(await tunnel.starts == 0)
         #expect(!model.connectionNeedsReconnect)
         #expect(model.readiness?.isReady == true)
     }
@@ -1183,6 +1183,5 @@ private actor TestTunnelProvider: TunnelProvider {
 
     func start() { starts += 1 }
     func recheckHealth() { healthChecks += 1 }
-    func stop() {}
-    nonisolated func openApprovalSettings() {}
+    func uninstall() {}
 }

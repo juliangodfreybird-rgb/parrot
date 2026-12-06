@@ -1,31 +1,74 @@
 # Parrot
 
-Parrot is a free, open-source macOS proof of concept for setting a connected iPhone’s simulated GPS location. Phase 0 is a Swift command-line tool with a reusable Swift library and a Python helper. It works over USB and takes one pair of latitude and longitude coordinates at a time.
+Parrot is a free, open-source macOS app for simulating GPS on a USB-connected
+iPhone. It also includes a developer command-line tool. The app requires macOS
+14 or later and uses an ad-hoc signature.
 
-## Set up
+## Set up Parrot
 
-1. Install the macOS Command Line Tools with Swift 6.4 and have Python 3.14 available. Parrot uses Swift Package Manager and requires macOS 14 or later.
-2. From the Parrot folder, create the Python environment if it is missing, then build the tool.
+1. Open Parrot and choose **Set up iPhone connection** in Setup or under
+   **Parrot → Settings → iPhone connection**.
+2. Approve the macOS administrator prompt. Parrot downloads and verifies Python
+   and its connection tools, then installs a background service that starts
+   automatically. You need internet access for this step.
+3. Plug in and unlock your iPhone. Tap **Trust** when prompted. If needed, select
+   the phone in Finder to start pairing.
+4. Follow Setup to turn on **Developer Mode** in your iPhone's
+   **Settings → Privacy & Security** and prepare the developer tools. Preparing
+   the tools can take a few minutes and may need internet access.
 
-   ```sh
-   cd ~/Developer/Parrot
-   python3.14 -m venv engine/.venv
-   engine/.venv/bin/python -m pip install pymobiledevice3==11.69.1
-   swift build
-   ```
+The connection service starts automatically after a Mac restart. It opens iPhone
+tunnels while Parrot is running and closes them within about a minute of the last
+lease renewal. If you installed an earlier version of the service or it stops
+responding, open **Settings → iPhone connection → Repair** and approve the
+administrator prompt. To remove it,
+restore your real location first, then choose **Uninstall connection service**
+in the same pane and approve the administrator prompt. The app remains available
+for future setup. See the [service and security details](App/TunnelHelper/README.md).
 
-3. Plug in and unlock your iPhone. Select it in Finder to start pairing if needed, then tap **Trust** on the iPhone and enter its passcode.
-4. On iOS 16 or later, turn on **Developer Mode** under **Settings → Privacy & Security**. Follow the prompts to restart the iPhone and confirm the setting.
-5. For iOS 17 or later, open a second Terminal window, run the command below, and leave it running. Only the tunnel process needs `sudo`.
+## Security
 
-   ```sh
-   cd ~/Developer/Parrot
-   sudo "$PWD/engine/.venv/bin/python" -m pymobiledevice3 remote tunneld --host 127.0.0.1 --port 49151
-   ```
+Parrot is a user-owned app with an ad-hoc signature. Malware running as your Mac
+account could modify the app and then gain root access if you approve its
+administrator prompt. This is the same risk as with an unsigned installer. Keep
+Parrot in `/Applications` and approve the prompt only right after you click
+**Set up iPhone connection**, **Repair**, or **Uninstall connection service**
+yourself. Parrot builds the installer file hashes into its executable and checks
+the staged copies before running them with administrator privileges.
 
-## Run Parrot
+The connection service runs third-party Python and packages as root. Parrot pins
+their versions and checks their downloads against SHA-256 hashes. The pins fix
+which code is installed and do not protect against bugs in that code.
 
-In your first Terminal window, run these commands from the Parrot folder.
+## Build and run from source
+
+Use Xcode with Swift 6.4 and XcodeGen.
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+xcodegen generate
+xcodebuild -project Parrot.xcodeproj -scheme Parrot -configuration Debug \
+  -derivedDataPath build/DerivedData build
+open build/DerivedData/Build/Products/Debug/Parrot.app
+```
+
+The app bundle includes the Python engine and can use the connection service's
+installed Python. Developers using the CLI or a stock tunneld can make a
+separate, unprivileged engine environment with Python 3.14.
+
+```sh
+python3.14 -m venv engine/.venv
+engine/.venv/bin/python -m pip install pymobiledevice3==11.69.1
+swift build
+```
+
+While the Parrot service is absent, the app and CLI can use a manually started
+stock tunneld at `127.0.0.1:49151` when launched with `PARROT_DEV_TUNNELD=1`.
+For the app, set the variable when launching `Parrot.app/Contents/MacOS/Parrot`
+from Terminal. For the CLI, prefix the command with `PARROT_DEV_TUNNELD=1`.
+Stop a manually started tunnel before testing the installed service with a phone. Set
+`PARROT_ENGINE_DIR` to use a different developer engine directory containing
+`parrot_engine.py` and `.venv/bin/python`.
 
 ```sh
 swift run parrot-poc devices
@@ -34,22 +77,32 @@ swift run parrot-poc mount
 swift run parrot-poc set 37.7749 -122.4194
 ```
 
-- `devices` lists iPhones attached by USB. Phase 0 uses the first iPhone for the other CLI commands, so attach only the one you want to use.
-- `status` reports trust, iOS version, Developer Mode, the developer disk image, and the tunnel. It displays **Unknown** when a setting cannot be read.
-- `mount` prepares the phone’s developer services. The first mount can take a few minutes and may need internet access to download and personalize the image.
-- `set` keeps simulation running while the command is open. Press **Ctrl-C** in that window to restore your real location and exit.
-- `swift run parrot-poc clear` sends a standalone request to restore your real location.
+- `devices` lists iPhones attached by USB. The other CLI commands use the first
+  iPhone.
+- `status` shows trust, iOS version, Developer Mode, developer tools, and tunnel
+  readiness. If the phone is missing, check that it appears in Finder.
+- `mount` prepares developer services. If it fails, keep the phone unlocked and
+  check your internet connection before trying again.
+- `set` holds the simulated location while the command is open. Press **Ctrl-C**
+  to restore your real location and exit. `swift run parrot-poc clear` sends a
+  standalone restore request.
 
-Set `PARROT_ENGINE_DIR` to the engine folder if you move it. That folder must contain both `parrot_engine.py` and `.venv/bin/python`. By default, the CLI uses the engine folder in the source checkout it was built from.
+## Test a real install
 
-## Troubleshooting
-
-- **No iPhone found** — Unlock the iPhone, connect it directly with a USB data cable, and check that it appears in Finder.
-- **Parrot cannot access the Mac’s USB device service** — Run the CLI from a regular Terminal window if the current environment restricts USB access.
-- **Trust or pairing needed** — Select the iPhone in Finder and complete the trust prompt on the phone.
-- **Developer Mode is missing** — Pair with Finder, then check **Settings → Privacy & Security** again.
-- **Tunnel unavailable** — On iOS 17 or later, check that the second Terminal window is running the tunnel command above. If it is running, reconnect the unlocked phone and check `status` again.
-- **Image mount failed** — Keep the phone unlocked and check the internet connection. Run `mount` again before trying `set`.
-- **Swift cannot write its compiler cache** — If building in a restricted workspace, run `CLANG_MODULE_CACHE_PATH="$PWD/.build/clang-module-cache" swift build` to keep that cache in the checkout.
-
-Phase 0 was verified without an attached iPhone. The verification workspace blocked access to the Mac’s USB device service, so the empty-device result was checked with a stubbed USB lookup. USB discovery, pairing, mounting, and simulating or clearing location still need testing on hardware.
+1. Stop any manually started stock tunneld. Open the freshly built
+   `build/DerivedData/Build/Products/Debug/Parrot.app` normally. In Setup, click
+   **Set up iPhone connection** and complete the single administrator prompt.
+   With no phone connected, Settings should report **Connection service is running**.
+2. Plug in a trusted, unlocked iOS 17+ iPhone. Finish Developer Mode and developer
+   tools setup, choose a location, and verify the simulated location on the
+   phone. Restore the real location and check it on the phone. Unplug and
+   reconnect the same phone and confirm it becomes ready again. If available,
+   repeat with an iOS 17.0–17.3 phone to cover the older transport.
+3. Quit and reopen Parrot, then verify that it reconnects without an
+   administrator prompt. Restart the Mac and verify the same behavior. Test
+   **Repair** while no simulated location is held. It should prompt once and
+   return to **Connection service is running**.
+4. In Settings, choose **Uninstall connection service** and approve once.
+   Settings should return to **Set up iPhone connection**. Confirm the service
+   plist, runtime, socket and state directories, and logs are gone. The
+   application-support folder retains the root-only installer lock.

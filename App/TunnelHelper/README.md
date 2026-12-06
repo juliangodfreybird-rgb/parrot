@@ -1,69 +1,94 @@
-# Parrot tunnel helper
+# Parrot connection service
 
-## Service Management
+Parrot's ad-hoc signature works for a local app build. Apple's approve-once
+`SMAppService` daemon registration requires Apple-issued signing and notarization.
+Parrot uses a standard system LaunchDaemon installed with macOS administrator
+authorization. [Apple's signing guidance](https://developer.apple.com/forums/thread/799910)
 
-The installed macOS SDK's `ServiceManagement.framework/Headers/SMAppService.h`
-requires code signing for Service Management and notarization for apps that
-contain LaunchDaemons. Apple Developer Technical Support also calls out problems
-with ad-hoc signing and advises signing the app and helper with the same
-Apple-issued identity. Parrot's ad-hoc signature can pass local `codesign`
-verification. Approve-once daemon registration is unsupported for this
-distribution, so an already running tunneld or the session password fallback is
-the expected path for this build.
-[Apple's signing guidance](https://developer.apple.com/forums/thread/799910)
+## Installation and ownership
 
-`SMAppService.daemon(plistName:)` resolves the plist in the calling app's
-`Contents/Library/LaunchDaemons`. `register()` can throw. The SDK's four statuses
-are `.notRegistered`, `.enabled`, `.requiresApproval`, and `.notFound`.
-An enabled service is eligible to run, and HTTP readiness is checked separately.
-A pending or revoked approval is reflected by `.requiresApproval`.
-`SMAppService.openSystemSettingsLoginItems()` opens the approval panel. An admin
-must approve a registered daemon before launchd bootstraps it. `unregister()`
-removes the registration and terminates a running daemon. Parrot leaves that
-registration in place on quit.
-[Apple's registration documentation](https://developer.apple.com/documentation/servicemanagement/smappservice/register%28%29)
+**Set up iPhone connection** prompts once through macOS. The build hashes the
+installer, daemon, and Python requirements file and embeds the SHA-256 digests in
+the Swift executable. After authorization, the privileged shell stages the
+required files in a private root-owned directory and verifies the staged bytes
+against those digests before running the installer. A clean environment and
+absolute system tool paths keep the root process independent of shell startup
+files and developer tools.
 
-| Plist key | Value and purpose |
-| --- | --- |
-| `Label` | Required launchd identifier, `app.parrot.tunneld`. |
-| `BundleProgram` | Bundle-relative executable path, `Contents/MacOS/parrot-tunnel-helper`. |
-| `ProgramArguments` | Argument vector starting with the helper's argv[0], followed by the absolute development interpreter path inserted during embedding. |
-| `AssociatedBundleIdentifiers` | Contains `app.parrot.Parrot` for Login Items attribution. This key is optional for embedded jobs, which macOS associates with the containing app. |
-| `RunAtLoad` | Starts the daemon when launchd loads the job. |
-| `KeepAlive` | Restarts the daemon after an unsuccessful exit. |
+- `/Library/Application Support/Parrot/` holds the root-owned runtime, daemon,
+  socket directory and private service state. The app uses the installed Python to
+  run its bundled engine as the current user. Development builds can still run the
+  engine using their checkout's venv.
+- Python is python-build-standalone **3.14.10**, release **20261201**, for the host
+  architecture. The installer verifies the archive before extraction and creates
+  a `--copies` venv. CLT Python 3.9.6 meets pymobiledevice3's top-level requirement,
+  but exact pins including FastAPI 0.165.2 and IPython 9.19.1 require Python 3.11
+  or later. The app engine also uses newer Python features.
+  [Pinned Python release](https://github.com/astral-sh/python-build-standalone/releases/tag/20261201)
+- All 92 packages in `requirements.lock` have exact versions and SHA-256 hashes
+  from PyPI wheel metadata. Both supported Mac architectures have compatible
+  wheels for macOS 14 and later. The installer requires hashes and installs
+  wheels only, with dependency resolution disabled. It checks ownership, mode,
+  symlink targets, interpreter version, venv and import paths, and dependency
+  consistency before launchd runs the daemon.
+  [pymobiledevice3 11.69.1 release](https://pypi.org/project/pymobiledevice3/11.69.1/)
+- `/Library/LaunchDaemons/app.parrot.tunneld.plist` is root:wheel, mode 644.
+  launchd starts the service at boot and restarts it with a ten-second throttle.
+  Diagnostics go to `/Library/Logs/Parrot/tunneld.log`, with two rotation backups
+  of about 1 MiB each. The log directory is mode 750 and files are created with a
+  restrictive umask.
+- **Repair** builds and checks a new runtime before replacing the active job.
+  A launchd command failure during replacement triggers a rollback attempt.
+  **Uninstall connection service** tries to unload the job before waiting for
+  the installer lock. Once it holds the lock it stops the job again in case a
+  concurrent install restarted it, then removes the plist, runtime generations,
+  socket and private state directories, and logs. The installer keeps the same
+  root:wheel mode 600 `.install.lock` file in the root-owned application-support
+  directory across uninstall and reinstall.
 
-The local `launchd.plist(5)` manual describes the launch keys.
-[Apple's bundle attribution documentation](https://developer.apple.com/documentation/servicemanagement/updating-helper-executables-from-earlier-versions-of-macos)
+## Local socket and USB access
 
-## HTTP readiness
+The daemon starts monitoring physical USB attachments when an authorized engine
+requests a lease. The engine renews the lease every 15 seconds during idle
+periods. When the last renewal is 60 seconds old, the daemon stops monitoring and
+closes its tunnels. It checks the existing Lockdown pairing and attachment
+identity before opening a tunnel. iOS 17.4 and later use the USB CoreDevice proxy.
+iOS 17.0–17.3 use the older USB network interface and QUIC transport.
 
-The installed pymobiledevice3 `tunneld/server.py` serves `GET /` on
-`127.0.0.1:49151`. Its API client in `tunneld/api.py` uses that route to list
-tunnels. A successful response is HTTP 200 with a JSON object keyed by device
-UDID. The values are arrays of records with `tunnel-address` and `tunnel-port`.
-An empty object is a healthy server with no active device tunnels. Parrot
-requests zero upstream hops to keep the readiness probe local.
+The socket lives at `/Library/Application Support/Parrot/run/<uid>/tunnels.sock`.
+Its directory is owned by root, is mode 700, and grants the installing account
+search access through an ACL. The account can reach the socket without being able
+to list the directory or replace its contents. The daemon also checks the peer
+UID with `getpeereid`, and the Swift and Python clients verify that the server is
+root. Repair by a different account transfers access to that account.
 
-## Development interpreter
+The daemon accepts two one-byte requests. The app's health check requests a cached
+JSON snapshot of connected phones and RSD endpoints. The engine's request also
+renews the lease. Both close after replying. The daemon caps active connections
+at eight and gives each one 750 ms to read the request and send the snapshot.
 
-Both privileged paths use the development interpreter recorded at embed time.
-A root daemon executing a user-writable Python venv creates a local privilege
-escalation risk. This setup is for development only. Checking the interpreter's
-owner and mode leaves the venv, import paths, and their contents writable by the
-developer. Phase 7 must ship an immutable, root-owned interpreter and
-dependencies or validate the full execution and import chain before running it
-as root.
+Any process running as the installing user can renew a lease. While a tunnel is
+open, any local process that finds its RSD endpoint can still reach it over the
+Mac's `utun` interface. The root daemon processes data from trusted USB devices
+with the pinned libraries. The older QUIC path briefly
+suspends Apple's `remoted` during establishment. It resumes it during ordinary
+cleanup, but a forced kill during that window can interrupt Apple's developer
+connections. Rebooting the Mac resets that state.
 
-The helper checks the owner of the interpreter path and the symlink target
-against root and the current console user. It rejects a world-writable target.
-It forwards termination signals to Python and waits for Python to exit.
+The [security section in the main README](../../README.md#security) describes the
+trust placed in the app and pinned dependencies.
 
-## Session password fallback
+## Verification
 
-When Service Management cannot register the daemon, Parrot requests administrator
-authorization through macOS and starts the bundled helper with the same baked
-interpreter path. A detached wrapper checks Parrot's PID and process start
-time. It terminates its own helper job when Parrot exits or signals stop using
-a marker in the private temporary session directory. The HTTP readiness check
-runs before registration or authorization, so a manually started tunneld can
-continue serving Parrot.
+From the checkout, run the fake-root installer and daemon tests with the
+development Python.
+
+```sh
+engine/.venv/bin/python -m unittest discover -s App/TunnelHelper -p test_connection_service.py
+```
+
+The fake-root run creates its layout inside the checkout and exercises install,
+repair and uninstall. The socket and lease tests use local socket pairs and
+fake devices. A real administrator prompt, launchd bootstrap, and physical iPhone
+verification are needed to test the system integration. See the [developer
+test procedure](../../README.md#test-a-real-install).

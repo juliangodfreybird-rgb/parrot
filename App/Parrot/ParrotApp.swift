@@ -21,14 +21,14 @@ struct ParrotApp: App {
     var body: some Scene {
         Window("Parrot", id: "main") {
             MainWindow(model: model)
-                .onAppear { delegate.model = model }
+                .onAppear { delegate.startPolling(model: model) }
         }
         .defaultSize(width: 1050, height: 690)
         .windowResizability(.contentMinSize)
         .commands { ParrotCommands(model: model) }
 
         Settings {
-            ParrotSettings(route: model.route, cellTowers: cellTowers, testTowerToken: testTowerToken)
+            ParrotSettings(model: model, route: model.route, cellTowers: cellTowers, testTowerToken: testTowerToken)
         }
 
         MenuBarExtra("Parrot", systemImage: "location.circle") {
@@ -39,13 +39,21 @@ struct ParrotApp: App {
 
 @MainActor
 final class ParrotAppDelegate: NSObject, NSApplicationDelegate {
-    var model: AppModel?
+    private var model: AppModel?
+    private var polling: Task<Void, Never>?
     private var waitingForCleanup = false
+
+    func startPolling(model: AppModel) {
+        guard polling == nil else { return }
+        self.model = model
+        polling = Task { await model.pollWhileRunning() }
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
         guard !waitingForCleanup else { return .terminateLater }
         waitingForCleanup = true
+        polling?.cancel()
         let deadline = ContinuousClock.now + .seconds(8)
         let progress = model.heldLocation.map { _ in showRestoringLocation() }
         Task {

@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager, redirect_stdout, suppress
+import ctypes
 from dataclasses import dataclass
 import hashlib
 import ipaddress
@@ -50,11 +51,14 @@ from pymobiledevice3.services.mobile_image_mounter import (
     uses_cryptex_image,
     uses_personalized_image,
 )
-from pymobiledevice3.tunneld.api import get_tunneld_tunnels
 from pymobiledevice3.usbmux import select_devices_by_connection_type
 
 LOG = logging.getLogger("parrot")
 TUNNELD = ("127.0.0.1", 49151)
+SERVICE_HOME = Path("/Library/Application Support/Parrot")
+SERVICE_PLIST = Path("/Library/LaunchDaemons/app.parrot.tunneld.plist")
+LISTING_LIMIT = 64 * 1024
+LEASE_RENEWAL_INTERVAL = 15
 MAX_PENDING = 32
 LOCATION_SETS = ("set_location", "set_route_location")
 WRITE_BARRIERS = ("clear_location", "fence_location_writes")
@@ -92,7 +96,7 @@ def friendly_error(error, command):
     if isinstance(error, exc.DeveloperModeIsNotEnabledError):
         return EngineError("developer_mode_off", "Turn on Developer Mode under Settings > Privacy & Security on your iPhone.")
     if isinstance(error, (exc.TunneldConnectionError, exc.RSDRequiredError, exc.RoutableTunnelRequiredError)):
-        return EngineError("tunnel_not_running", "Start the developer tunnel and reconnect your unlocked iPhone.")
+        return EngineError("tunnel_not_running", "Check the iPhone connection service in Parrot Settings and reconnect your unlocked iPhone.")
     if command == "mount" or isinstance(error, (
         exc.NotMountedError, exc.DeveloperDiskImageNotFoundError, exc.DeveloperDiskImageServiceError,
     )) or (command in (*LOCATION_SETS, "clear_location") and isinstance(error, exc.InvalidServiceError)):
@@ -188,12 +192,115 @@ def usb_rsd_interfaces(udid):
             yield name
 
 
-async def find_tunnel(client):
-    tunnels = await get_tunneld_tunnels(TUNNELD)
+def tunnel_server_uid(peer):
+    getpeereid = ctypes.CDLL(None, use_errno=True).getpeereid
+    getpeereid.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32))
+    getpeereid.restype = ctypes.c_int
+    uid, gid = ctypes.c_uint32(), ctypes.c_uint32()
+    if getpeereid(peer.fileno(), ctypes.byref(uid), ctypes.byref(gid)) != 0:
+        raise OSError(ctypes.get_errno(), "Could not verify the connection service")
+    return uid.value
+
+
+def managed_service_installed():
+    return SERVICE_PLIST.exists() or (SERVICE_HOME / "runtime").exists()
+
+
+def service_socket():
+    return SERVICE_HOME / "run" / str(os.getuid()) / "tunnels.sock"
+
+
+async def managed_tunnels(path):
+    try:
+        async with asyncio.timeout(1):
+            reader, writer = await asyncio.open_unix_connection(path)
+            try:
+                if tunnel_server_uid(writer.get_extra_info("socket")) != 0:
+                    raise exc.TunneldConnectionError()
+                writer.write(b"L")
+                await writer.drain()
+                data = await reader.readuntil(b"\n")
+                if len(data) > LISTING_LIMIT:
+                    raise exc.TunneldConnectionError()
+                listing = json.loads(data)
+                if not isinstance(listing, dict):
+                    raise exc.TunneldConnectionError()
+                return listing
+            finally:
+                writer.close()
+    except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
+        raise exc.TunneldConnectionError() from error
+
+
+async def renew_tunnel_lease():
+    while True:
+        if managed_service_installed():
+            try:
+                await managed_tunnels(service_socket())
+            except exc.TunneldConnectionError:
+                pass
+            else:
+                await asyncio.sleep(LEASE_RENEWAL_INTERVAL)
+                continue
+        await asyncio.sleep(2)
+
+
+def stock_tunnels():
+    if os.environ.get("PARROT_DEV_TUNNELD") != "1":
+        raise exc.TunneldConnectionError()
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.get(
+                f"http://{TUNNELD[0]}:{TUNNELD[1]}/", timeout=1, allow_redirects=False, stream=True,
+                headers={"X-Tunneld-Hops-Remaining": "0"},
+            ) as response:
+                if response.status_code != 200:
+                    raise exc.TunneldConnectionError()
+                data = response.raw.read(LISTING_LIMIT + 1, decode_content=True)
+                if len(data) > LISTING_LIMIT:
+                    raise exc.TunneldConnectionError()
+                return json.loads(data)
+    except (requests.RequestException, OSError, ValueError, ReadTimeoutError) as error:
+        raise exc.TunneldConnectionError() from error
+
+
+def tunnel_entry(tunnels, udid):
+    return next((entries for key, entries in tunnels.items() if key.casefold() == udid), None)
+
+
+async def find_tunnel(client, *, wait=0):
+    udid = client.identifier.casefold()
+    if managed_service_installed():
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait
+        while True:
+            entries = tunnel_entry(await managed_tunnels(service_socket()), udid)
+            if entries is not None or loop.time() >= deadline:
+                break
+            await asyncio.sleep(min(0.25, max(0, deadline - loop.time())))
+        if entries is None:
+            return None
+        if not isinstance(entries, dict):
+            raise exc.TunneldConnectionError()
+        host, port = entries.get("tunnel-address"), entries.get("tunnel-port")
+        try:
+            if not isinstance(host, str) or ipaddress.IPv6Address(host).is_multicast:
+                raise ValueError()
+        except ValueError as error:
+            raise exc.TunneldConnectionError() from error
+        if type(port) is not int or not 0 < port < 65536:
+            raise exc.TunneldConnectionError()
+        return await connect_tunnel(udid, host, port, name="Parrot USB")
+
+    if os.environ.get("PARROT_DEV_TUNNELD") != "1":
+        raise exc.TunneldConnectionError()
+    tunnels = await asyncio.to_thread(stock_tunnels)
     if not isinstance(tunnels, dict):
         raise exc.TunneldConnectionError()
-    udid = client.identifier.casefold()
-    entries = next((entries for key, entries in tunnels.items() if key.casefold() == udid), [])
+    entries = tunnel_entry(tunnels, udid)
+    if entries is None:
+        return None
     if not isinstance(entries, list):
         raise exc.TunneldConnectionError()
     usb_addresses = get_os_utils().usb_rsd_addresses() if entries else {}
@@ -216,17 +323,26 @@ async def find_tunnel(client):
         host, port = entry.get("tunnel-address"), entry.get("tunnel-port")
         if not usb or not isinstance(host, str) or type(port) is not int or not 0 < port < 65536:
             continue
-        rsd = RemoteServiceDiscoveryService(
-            (host, port), name=interface, auxiliary_metadata=entry.get("auxiliary-metadata"),
-        )
-        try:
-            await rsd.connect()
-        except (TimeoutError, OSError, *DROPPED_CHANNEL):
-            continue
-        if (rsd.udid or "").casefold() == udid:
+        rsd = await connect_tunnel(udid, host, port, name=interface, auxiliary_metadata=entry.get("auxiliary-metadata"))
+        if rsd is not None:
             return rsd
-        await rsd.close()
     return None
+
+
+async def connect_tunnel(udid, host, port, **options):
+    rsd = RemoteServiceDiscoveryService((host, port), **options)
+    connected = False
+    try:
+        async with asyncio.timeout(2):
+            await rsd.connect()
+        connected = (rsd.udid or "").casefold() == udid
+        return rsd if connected else None
+    except (TimeoutError, OSError, *DROPPED_CHANNEL):
+        return None
+    finally:
+        if not connected:
+            with suppress(OSError, *DROPPED_CHANNEL):
+                await rsd.close()
 
 
 async def ddi_mounted(provider):
@@ -237,7 +353,8 @@ async def ddi_mounted(provider):
 async def developer_provider(stack, client):
     if not uses_personalized_image(client):
         return client
-    rsd = await find_tunnel(client)
+    # A newly acquired lease may need to wait for the first USB tunnel.
+    rsd = await find_tunnel(client, wait=12)
     if rsd is None:
         raise exc.RSDRequiredError(client.identifier, client.product_version)
     stack.push_async_callback(rsd.close)
@@ -249,9 +366,9 @@ async def status(client):
     rsd = None
     mounted = None
     async with AsyncExitStack() as stack:
-        if needs_tunnel:
+        if needs_tunnel and client.paired:
             with suppress(exc.TunneldConnectionError):
-                rsd = await find_tunnel(client)
+                rsd = await find_tunnel(client, wait=3)
             if rsd is not None:
                 stack.push_async_callback(rsd.close)
         if client.paired:
@@ -1011,9 +1128,18 @@ async def serve(input_fd, output_fd):
         loop.remove_writer(output_fd)
 
 
+async def run(input_fd, output_fd):
+    async with asyncio.TaskGroup() as tasks:
+        lease = tasks.create_task(renew_tunnel_lease())
+        try:
+            await serve(input_fd, output_fd)
+        finally:
+            lease.cancel()
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     input_fd = sys.stdin.fileno()
     output_fd = sys.stdout.fileno()
     with redirect_stdout(sys.stderr):
-        asyncio.run(serve(input_fd, output_fd))
+        asyncio.run(run(input_fd, output_fd))

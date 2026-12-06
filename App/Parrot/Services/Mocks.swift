@@ -12,27 +12,15 @@ actor MockTunnelProvider: TunnelProvider {
     }
 
     func start() async throws(ParrotError) {
-        guard status == .notInstalled else { return }
         publish(.starting)
         try? await Task.sleep(for: .milliseconds(800))
-        publish(.awaitingApproval)
-    }
-
-    nonisolated func openApprovalSettings() {
-        Task { await simulateApproval() }
-    }
-
-    private func simulateApproval() async {
-        guard status == .awaitingApproval else { return }
-        publish(.starting)
-        try? await Task.sleep(for: .milliseconds(750))
         connectedAt = .now
         publish(.running)
     }
 
     func recheckHealth() {}
 
-    func stop() {
+    func uninstall() {
         connectedAt = nil
         publish(.notInstalled)
     }

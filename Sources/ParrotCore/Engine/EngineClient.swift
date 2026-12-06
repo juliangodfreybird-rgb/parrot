@@ -57,6 +57,7 @@ public actor EngineClient {
     public nonisolated let events: AsyncStream<EngineEvent>
     private let eventContinuation: AsyncStream<EngineEvent>.Continuation
     private let engineDirectory: URL
+    private let packagedEngine: URL?
     private let log: @Sendable (String) -> Void
     private let waitForFenceDeadline: @Sendable (ContinuousClock.Instant) async throws -> Void
     private var helper: Helper?
@@ -71,15 +72,17 @@ public actor EngineClient {
 
     public init(
         engineDirectory: URL? = nil,
+        packagedEngine: URL? = nil,
         log: @escaping @Sendable (String) -> Void = { _ in }
     ) {
-        self.init(engineDirectory: engineDirectory, log: log) { deadline in
+        self.init(engineDirectory: engineDirectory, packagedEngine: packagedEngine, log: log) { deadline in
             try await Task.sleep(until: deadline, clock: .continuous)
         }
     }
 
     init(
-        engineDirectory: URL?, log: @escaping @Sendable (String) -> Void = { _ in },
+        engineDirectory: URL?, packagedEngine: URL? = nil,
+        log: @escaping @Sendable (String) -> Void = { _ in },
         waitForFenceDeadline: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void
     ) {
         let packageEngine = URL(fileURLWithPath: #filePath)
@@ -91,9 +94,20 @@ public actor EngineClient {
         let override = ProcessInfo.processInfo.environment["PARROT_ENGINE_DIR"]
             .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
         self.engineDirectory = engineDirectory ?? override ?? packageEngine
+        self.packagedEngine = override == nil && engineDirectory == nil ? packagedEngine : nil
         self.log = log
         self.waitForFenceDeadline = waitForFenceDeadline
         (events, eventContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(256))
+    }
+
+    var canDiscoverDevices: Bool {
+        packagedEngine == nil || FileManager.default.isExecutableFile(atPath: TunnelInstallation.python.path)
+            || FileManager.default.isExecutableFile(atPath: engineDirectory.appendingPathComponent(".venv/bin/python").path)
+    }
+
+    func resetForConnectionServiceChange() async {
+        if let helper { retire(helper, error: .stopped, deadline: .now + .seconds(2)) }
+        await retirement?.task.value
     }
 
     deinit {
@@ -394,9 +408,15 @@ public actor EngineClient {
         let helperID = UUID()
         let writer: EngineWriter
         let child: EngineChild
+        let useInstalledPython = packagedEngine != nil
+            && FileManager.default.isExecutableFile(atPath: TunnelInstallation.python.path)
+        let script = useInstalledPython ? packagedEngine! : engineDirectory.appendingPathComponent("parrot_engine.py")
+        let python = useInstalledPython ? TunnelInstallation.python.resolvingSymlinksInPath()
+            : engineDirectory.appendingPathComponent(".venv/bin/python")
         do {
             writer = try EngineWriter(input: stdin.fileHandleForWriting)
-            child = try EngineChild(directory: engineDirectory, input: stdin, output: stdout, diagnostics: stderr)
+            child = try EngineChild(python: python, script: script, isolated: useInstalledPython,
+                                    input: stdin, output: stdout, diagnostics: stderr)
         } catch {
             diagnose(error.localizedDescription)
             throw EngineClientError.couldNotStart(engineDirectory.path)

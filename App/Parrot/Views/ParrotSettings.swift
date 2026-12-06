@@ -2,6 +2,7 @@ import ParrotCore
 import SwiftUI
 
 struct ParrotSettings: View {
+    let model: AppModel
     @Bindable var route: RouteModel
     let cellTowers: any CellTowerData
     let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
@@ -21,6 +22,9 @@ struct ParrotSettings: View {
 
     var body: some View {
         Form {
+            Section("iPhone connection") {
+                ConnectionServiceControls(model: model, inSettings: true)
+            }
             Section("Route") {
                 Picker("Units", selection: $route.units) {
                     ForEach(RouteUnits.allCases) { units in
@@ -60,6 +64,7 @@ struct ParrotSettings: View {
         }
         .formStyle(.grouped)
         .frame(width: 540, height: 510)
+        .task { await model.refreshConnectionStatus() }
         .task {
             changingTowers = true
             tokenSaved = await cellTowers.hasToken()

@@ -81,7 +81,21 @@ final class AppModel {
     var selectedPin: MapPin?
     var lastError: ParrotError?
 
-    private(set) var startingConnection = false
+    enum ConnectionAction {
+        case install, repair, uninstall
+
+        var progress: String {
+            switch self {
+            case .install: "Setting up the iPhone connection…"
+            case .repair: "Repairing the iPhone connection…"
+            case .uninstall: "Removing the connection service…"
+            }
+        }
+    }
+
+    private(set) var connectionAction: ConnectionAction?
+    private(set) var connectionError: ParrotError?
+    var startingConnection: Bool { connectionAction != nil }
     private(set) var checkingPhones = false
     private(set) var revealingDeveloperMode = false
     private(set) var preparingTools = false
@@ -111,14 +125,15 @@ final class AppModel {
     }
 
     var selectedPhone: PhoneSummary? { phones.first { $0.id == selectedPhoneID } }
-    var connectionReady: Bool {
-        tunnelStatus == .running || tunnelStatus == .runningWithPasswordFallback
-    }
+    var connectionReady: Bool { tunnelStatus.isReady && !startingConnection }
 
     var connectionNeedsReconnect: Bool {
-        guard readiness?.tunnelAvailable == false else { return false }
-        if case .failed = tunnelStatus { return true }
-        return connectionReady
+        connectionReady && readiness?.paired == true && readiness?.tunnelAvailable == false
+    }
+
+    var canChangeConnection: Bool {
+        !startingConnection && !quitting && heldLocation == nil && !spoofState.isBusy
+            && !startingPhoneRoute && !route.commandInProgress && !preparingTools && !revealingDeveloperMode
     }
 
     var heldLocation: HeldLocation? { spoofState.held ?? routeHeld?.location ?? routeRestoreLocation }
@@ -135,7 +150,7 @@ final class AppModel {
     }
 
     private var phoneActionUnavailable: String? {
-        if quitting || spoofState.isBusy || startingPhoneRoute || route.commandInProgress {
+        if quitting || startingConnection || spoofState.isBusy || startingPhoneRoute || route.commandInProgress {
             return "Wait for Parrot to finish changing your location."
         }
         if let held = heldLocation, let selectedPhoneID, held.phone.id != selectedPhoneID {
@@ -195,14 +210,14 @@ final class AppModel {
             self?.tunnelStatus = await tunnel.status
             for await status in tunnel.statusUpdates {
                 self?.tunnelStatus = status
-                if case let .failed(error) = status { self?.lastError = error }
             }
         }
     }
 
-    func pollWhileOpen() async {
+    func pollWhileRunning() async {
         startListening()
         while !Task.isCancelled && !quitting {
+            await refreshConnectionStatus()
             await checkAgain()
             try? await Task.sleep(for: .seconds(2))
         }
@@ -217,12 +232,12 @@ final class AppModel {
     }
 
     func checkAgain() async {
-        guard !checkingPhones, !quitting else { return }
+        guard !checkingPhones, !startingConnection, !quitting else { return }
         checkingPhones = true
         defer { checkingPhones = false }
         do {
             let connected = try await locationService.devices()
-            guard !Task.isCancelled, !quitting else { return }
+            guard !Task.isCancelled, !startingConnection, !quitting else { return }
             phones = connected
             if connected.count == 1 {
                 selectPhone(connected.first?.id)
@@ -235,24 +250,24 @@ final class AppModel {
                 lastPhoneCheckError = nil
             }
         } catch {
-            if !Task.isCancelled, !quitting { reportPhoneCheckError(error) }
+            if !Task.isCancelled, !startingConnection, !quitting { reportPhoneCheckError(error) }
         }
     }
 
     private func refreshReadiness(for id: String) async {
-        guard id == selectedPhoneID, !quitting else { return }
+        guard id == selectedPhoneID, !startingConnection, !quitting else { return }
         let request = UUID()
         readinessRequest = request
         do {
             let result = try await locationService.readiness(udid: id)
-            guard !Task.isCancelled, !quitting, readinessRequest == request else { return }
+            guard !Task.isCancelled, !startingConnection, !quitting, readinessRequest == request else { return }
             readiness = result
             lastPhoneCheckError = nil
             if !result.tunnelAvailable && connectionReady {
                 await tunnel.recheckHealth()
             }
         } catch {
-            guard !Task.isCancelled, !quitting, readinessRequest == request else { return }
+            guard !Task.isCancelled, !startingConnection, !quitting, readinessRequest == request else { return }
             readiness = nil
             reportPhoneCheckError(error)
         }
@@ -264,21 +279,40 @@ final class AppModel {
         lastError = error
     }
 
-    func startConnection() async {
+    func refreshConnectionStatus() async {
         guard !startingConnection, !quitting else { return }
-        startingConnection = true
-        defer { startingConnection = false }
-        do {
-            try await tunnel.start()
-            if let id = selectedPhoneID { await refreshReadiness(for: id) }
-        } catch { lastError = error }
+        startListening()
+        await tunnel.recheckHealth()
+        tunnelStatus = await tunnel.status
     }
 
-    func openApprovalSettings() { tunnel.openApprovalSettings() }
+    func reconnectPhone() async {
+        await refreshConnectionStatus()
+        await checkAgain()
+    }
+
+    func changeConnection(_ action: ConnectionAction) async {
+        guard canChangeConnection else { return }
+        startListening()
+        connectionAction = action
+        connectionError = nil
+        readinessRequest = UUID()
+        readiness = nil
+        await locationService.resetForConnectionServiceChange()
+        do {
+            switch action {
+            case .install, .repair: try await tunnel.start()
+            case .uninstall: try await tunnel.uninstall()
+            }
+        } catch { connectionError = error }
+        tunnelStatus = await tunnel.status
+        connectionAction = nil
+        await checkAgain()
+    }
 
     func revealDeveloperMode() async {
         guard let id = selectedPhoneID, readiness?.paired == true,
-              !revealingDeveloperMode, !quitting else { return }
+              !revealingDeveloperMode, !startingConnection, !quitting else { return }
         revealingDeveloperMode = true
         defer { revealingDeveloperMode = false }
         do {
@@ -289,7 +323,7 @@ final class AppModel {
 
     func prepareDeveloperTools() async {
         guard let id = selectedPhoneID, readiness?.paired == true,
-              readiness?.developerModeEnabled != false, !preparingTools, !quitting else { return }
+              readiness?.developerModeEnabled != false, !preparingTools, !startingConnection, !quitting else { return }
         let request = UUID()
         preparationRequest = request
         preparingTools = true
@@ -500,10 +534,7 @@ final class AppModel {
         let uncertain: Bool
         if case .needsClear = routeUncertainty { uncertain = true }
         else { uncertain = false }
-        let stopFallback = await tunnel.status == .runningWithPasswordFallback
-        let engineDeadline = stopFallback ? deadline - .milliseconds(400) : deadline
-        let cleanupSucceeded = await locationService.shutdown(restoring: target?.phone.id, deadline: engineDeadline)
-        if stopFallback { await tunnel.stop() }
+        let cleanupSucceeded = await locationService.shutdown(restoring: target?.phone.id, deadline: deadline)
         if uncertain, cleanupSucceeded, target != nil {
             lastError = Self.restoreUnconfirmed
         } else if lastError == Self.restoreUnconfirmed {

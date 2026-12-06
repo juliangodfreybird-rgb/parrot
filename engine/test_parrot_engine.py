@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 import unittest
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -8,7 +9,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from pymobiledevice3.dtx import DTXConnection
 from pymobiledevice3.dtx.channel import DTXChannel
 
-from parrot_engine import DeviceClass, Engine, EngineError, LocationChannel, LocationSession, exc
+import parrot_engine
+from parrot_engine import DeviceClass, Engine, EngineError, LocationChannel, LocationSession, exc, find_tunnel
 
 
 class RecordingEngine(Engine):
@@ -233,6 +235,95 @@ class RouteSessionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(EngineError) as failure:
             await engine.dispatch(dict(request, id=3, previous_location_id=2), deadline)
         self.assertEqual(failure.exception.code, "device_disconnected")
+
+
+class TunnelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_managed_listing_only_uses_the_selected_usb_phone(self):
+        listing = {
+            "PHONE": {"tunnel-address": "fd00::1", "tunnel-port": 62078},
+            "other": {"tunnel-address": "fd00::2", "tunnel-port": 62079},
+        }
+        with (patch("parrot_engine.SERVICE_PLIST") as installed,
+              patch("parrot_engine.managed_tunnels", AsyncMock(return_value=listing)),
+              patch("parrot_engine.stock_tunnels") as stock,
+              patch("parrot_engine.connect_tunnel", AsyncMock(return_value="selected")) as connect):
+            installed.exists.return_value = True
+            self.assertEqual(await find_tunnel(SimpleNamespace(identifier="Phone")), "selected")
+            connect.assert_awaited_once_with("phone", "fd00::1", 62078, name="Parrot USB")
+            stock.assert_not_called()
+
+    async def test_managed_service_failure_never_uses_stock_http(self):
+        with (patch("parrot_engine.SERVICE_PLIST") as installed,
+              patch.dict(os.environ, {"PARROT_DEV_TUNNELD": "1"}),
+              patch("parrot_engine.managed_tunnels", AsyncMock(side_effect=exc.TunneldConnectionError)),
+              patch("parrot_engine.stock_tunnels") as stock):
+            installed.exists.return_value = True
+            with self.assertRaises(exc.TunneldConnectionError):
+                await find_tunnel(SimpleNamespace(identifier="phone"))
+            stock.assert_not_called()
+
+    async def test_stock_listing_requires_exact_developer_opt_in(self):
+        for value in (None, "", "true"):
+            with (self.subTest(value=value),
+                  patch("parrot_engine.managed_service_installed", return_value=False),
+                  patch.dict(os.environ, {}, clear=True),
+                  patch("parrot_engine.stock_tunnels") as stock):
+                if value is not None:
+                    os.environ["PARROT_DEV_TUNNELD"] = value
+                with self.assertRaises(exc.TunneldConnectionError):
+                    await find_tunnel(SimpleNamespace(identifier="phone"))
+                stock.assert_not_called()
+
+    async def test_stock_listing_keeps_its_usb_filter(self):
+        listing = {"phone": [
+            {"tunnel-address": "fd00::2", "tunnel-port": 62079, "interface": "usbmux-phone-Network"},
+            {"tunnel-address": "fd00::1", "tunnel-port": 62078, "interface": "usbmux-PHONE-USB"},
+        ]}
+        with (patch("parrot_engine.SERVICE_PLIST") as plist,
+              patch("parrot_engine.SERVICE_HOME") as support,
+              patch.dict(os.environ, {"PARROT_DEV_TUNNELD": "1"}),
+              patch("parrot_engine.stock_tunnels", return_value=listing),
+              patch("parrot_engine.get_os_utils") as os_utils,
+              patch("parrot_engine.connect_tunnel", AsyncMock(return_value="selected")) as connect):
+            plist.exists.return_value = False
+            support.__truediv__.return_value.exists.return_value = False
+            os_utils.return_value.usb_rsd_addresses.return_value = {}
+            self.assertEqual(await find_tunnel(SimpleNamespace(identifier="phone")), "selected")
+            connect.assert_awaited_once_with("phone", "fd00::1", 62078,
+                                             name="usbmux-PHONE-USB", auxiliary_metadata=None)
+
+    async def test_lease_request_is_only_sent_to_root(self):
+        reader = SimpleNamespace(readuntil=AsyncMock(return_value=b"{}\n"))
+        writer = Mock(drain=AsyncMock())
+        with (patch("parrot_engine.asyncio.open_unix_connection", AsyncMock(return_value=(reader, writer))),
+              patch("parrot_engine.tunnel_server_uid", side_effect=[os.getuid(), 0])):
+            with self.assertRaises(exc.TunneldConnectionError):
+                await parrot_engine.managed_tunnels("fake.sock")
+            writer.write.assert_not_called()
+            self.assertEqual(await parrot_engine.managed_tunnels("fake.sock"), {})
+            writer.write.assert_called_once_with(b"L")
+            self.assertEqual(writer.close.call_count, 2)
+
+    async def test_idle_engine_renews_and_stops_renewing_on_exit(self):
+        renewed = asyncio.Event()
+
+        async def serve(*_):
+            await asyncio.wait_for(renewed.wait(), timeout=1)
+
+        # Signal from the second mocked socket exchange, after a renewal interval.
+        async def reply(_):
+            if listing.await_count == 2:
+                renewed.set()
+            return {}
+
+        listing = AsyncMock(side_effect=reply)
+        with (patch("parrot_engine.managed_service_installed", return_value=True),
+              patch("parrot_engine.managed_tunnels", listing),
+              patch("parrot_engine.LEASE_RENEWAL_INTERVAL", 0.02),
+              patch("parrot_engine.serve", serve)):
+            await parrot_engine.run(0, 1)
+            await asyncio.sleep(0.04)
+            self.assertEqual(listing.await_count, 2)
 
 
 if __name__ == "__main__":
