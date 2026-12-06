@@ -7,7 +7,6 @@ enum ParrotMode: String, CaseIterable, Identifiable {
     case route = "Route"
     case wander = "Wander"
     case house = "House"
-    case joystick = "Joystick"
 
     var id: Self { self }
 
@@ -17,14 +16,6 @@ enum ParrotMode: String, CaseIterable, Identifiable {
         case .route: "point.topleft.down.to.point.bottomright.curvepath"
         case .wander: "figure.walk.motion"
         case .house: "house.fill"
-        case .joystick: "gamecontroller"
-        }
-    }
-
-    var preview: String {
-        switch self {
-        case .teleport, .route, .wander, .house: ""
-        case .joystick: "Move around the map with on-screen controls."
         }
     }
 }
@@ -62,8 +53,6 @@ struct MainWindow: View {
                 case .house:
                     HouseSidebar(model: model, searchFocusRequest: searchFocusRequest,
                                  onFind: findHouse)
-                case .joystick:
-                    Spacer()
                 }
                 Divider()
                 SettingsLink {
@@ -84,16 +73,7 @@ struct MainWindow: View {
                 if !showingSetup, let error = model.lastError {
                     ErrorBanner(message: error.message) { model.lastError = nil }
                 }
-                if mode != .joystick {
-                    locationMap
-                } else {
-                    ContentUnavailableView {
-                        Label(mode.rawValue, systemImage: mode.symbol)
-                    } description: {
-                        Text("\(mode.preview) Coming soon.")
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                locationMap
                 Divider()
                 MainWindowStatusBar(model: model)
             }

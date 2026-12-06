@@ -49,6 +49,7 @@ func tunnelInstallerMapsPromptAndInstallFailures() {
     #expect(TunnelInstaller.error(exitStatus: 0, output: "-128\n")?.code == "admin_cancelled")
     #expect(TunnelInstaller.error(exitStatus: 0, output: "-60006\n")?.code == "admin_cancelled")
     #expect(TunnelInstaller.error(exitStatus: 0, output: "24\n")?.message.contains("packages") == true)
+    #expect(TunnelInstaller.error(exitStatus: 0, output: "28\n")?.message.contains("restore the previous") == true)
     #expect(TunnelInstaller.error(exitStatus: 1, output: "")?.code == "tunnel_authorization_failed")
 }
 
@@ -80,6 +81,29 @@ func tunnelPayloadDigestsMatchTheBuildInputs() throws {
     for (name, digest) in files {
         let contents = try Data(contentsOf: resources.appending(path: name))
         #expect(digest == sha256(contents))
+    }
+}
+
+@Test
+func installedTunnelPayloadMismatchIsAdvisory() throws {
+    let runtime = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: runtime) }
+    let resources = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appending(path: "App/TunnelHelper")
+    let daemon = "tunnel_daemon.py"
+    let lock = "requirements.lock"
+    #expect(!TunnelInstallation.updateAvailable(at: runtime))
+    for file in [daemon, lock] {
+        try FileManager.default.copyItem(at: resources.appending(path: file), to: runtime.appending(path: file))
+    }
+    #expect(!TunnelInstallation.updateAvailable(at: runtime))
+    for file in [daemon, lock] {
+        try Data("previous payload".utf8).write(to: runtime.appending(path: file))
+        #expect(TunnelInstallation.updateAvailable(at: runtime))
+        #expect(TunnelHealth.detect(installed: true, managed: true, development: false).isReady)
+        try Data(contentsOf: resources.appending(path: file)).write(to: runtime.appending(path: file))
     }
 }
 

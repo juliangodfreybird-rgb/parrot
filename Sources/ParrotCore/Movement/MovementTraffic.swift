@@ -3,13 +3,22 @@ import Foundation
 struct MovementTraffic: Sendable {
     struct Decision {
         var wait = 0.0
+        var queueStartDelay = 0.0
         var speedFraction: Double?
         var speedMps: Double?
         var stopOffset = 0.0
         var creepSpeed: Double?
+        var creepDistance: Double?
+
+        var stationaryTime: Double {
+            // Reserve the full queue delay within the one-minute driving stop.
+            guard queueStartDelay > 0 else { return wait }
+            return min(wait, 60 - queueStartDelay) + queueStartDelay
+        }
     }
 
     static let stopLineSetback = 4.0
+    private static let queueSetbacks: [ClosedRange<Double>] = [0.5...4, 6...10, 13...17, 19...23, 26...30]
 
     // A zero-length segment records that a control indexes its node. Routes
     // saved before this marker continue to index their original stop lines.
@@ -48,6 +57,7 @@ struct MovementTraffic: Sendable {
     struct Control: Sendable {
         let kind: TrafficControl.Kind
         var isAllWay = false
+        var queueBoundary: Double?
     }
 
     let control: Control
@@ -57,7 +67,26 @@ struct MovementTraffic: Sendable {
     let roomBeforeLine: Double
     let roomPastLine: Double
 
-    func decision(mode: TravelMode, seed: UInt64, pass: UInt64) -> Decision {
+    static func withQueueRoom(_ lines: [Double: Control], intersections: [Double]) -> [Double: Control] {
+        guard !lines.isEmpty else { return lines }
+        var result = lines
+        let intersections = intersections.sorted()
+        var nextIntersection = 0
+        var previousBoundary = 0.0
+        for line in lines.keys.sorted() {
+            while nextIntersection < intersections.count && intersections[nextIntersection] <= line {
+                previousBoundary = max(previousBoundary, intersections[nextIntersection])
+                nextIntersection += 1
+            }
+            if result[line]?.kind == .trafficSignal {
+                result[line]?.queueBoundary = previousBoundary
+            }
+            previousBoundary = line
+        }
+        return result
+    }
+
+    func decision(mode: TravelMode, seed: UInt64, pass: UInt64, roadKind: RoadKind? = nil) -> Decision {
         // Evaluate a control consistently as it comes into braking range, independently
         // of GPS noise, tick size, playback speed and other controls' outcomes.
         var random = SplitMix64(state: seed ^ (pass &* 0xD1B54A32D192ED03)
@@ -78,20 +107,23 @@ struct MovementTraffic: Sendable {
                 default: 35 + 25 * progress
                 }
 
+                let bias = isMajorRoad ? -0.10 : (roadKind == .urbanStreet ? 0.10 : 0)
                 let chance = random.uniform()
-                let queueChance = (isMajorRoad ? 0.38 : 0.17) + (wait > 40 ? 0.12 : 0)
-                if chance < queueChance {
-                    let cars = random.interval(1...3)
-                    let setback = Double(cars) * (5.5 + 0.6 * random.uniform()) + 0.5 + 1.2 * random.uniform()
-                    if setback <= roomBeforeLine {
-                        let startDelay = (0..<cars).reduce(0.0) { delay, _ in delay + 1.5 + random.uniform() }
-                        // Leave room for the full queue start delay within the one-minute stop.
-                        return Decision(wait: min(wait, 60 - startDelay) + startDelay, stopOffset: -setback)
-                    }
-                } else if chance > 0.95, roomPastLine >= 0.5 {
-                    return Decision(wait: wait, stopOffset: 0.5 + (min(1, roomPastLine) - 0.5) * random.uniform())
+                let carsAhead = switch chance {
+                case ..<(0.30 + bias): 0
+                case ..<(0.60 + bias): 1
+                case ..<(0.82 + bias): 2
+                case ..<(0.91 + bias / 2): 3
+                default: 4
                 }
-                return Decision(wait: wait, stopOffset: -min(roomBeforeLine, 0.5 + 3.5 * random.uniform()))
+                let range = Self.queueSetbacks[carsAhead]
+                let available = control.queueBoundary.map { max(0, distance - $0) } ?? roomBeforeLine
+                let setback = min(available, range.lowerBound + (range.upperBound - range.lowerBound) * random.uniform())
+                let fittingCars = Self.queueSetbacks.dropFirst().prefix { $0.lowerBound <= setback }.count
+                let startDelay = (0..<fittingCars).reduce(0.0) { delay, _ in delay + 1.5 + random.uniform() }
+                return Decision(wait: wait, queueStartDelay: startDelay, stopOffset: -setback,
+                                creepSpeed: fittingCars > 0 ? 1.8 : nil,
+                                creepDistance: fittingCars > 0 ? 3 : nil)
             }
             return random.uniform() < 0.35 ? Decision(speedFraction: 0.8 + 0.1 * random.uniform()) : Decision()
         case (.drive, .stopSign):

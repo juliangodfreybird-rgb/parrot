@@ -95,6 +95,7 @@ final class AppModel {
 
     private(set) var connectionAction: ConnectionAction?
     private(set) var connectionError: ParrotError?
+    private(set) var connectionUpdateAvailable = false
     var startingConnection: Bool { connectionAction != nil }
     private(set) var checkingPhones = false
     private(set) var revealingDeveloperMode = false
@@ -283,7 +284,11 @@ final class AppModel {
         guard !startingConnection, !quitting else { return }
         startListening()
         await tunnel.recheckHealth()
-        tunnelStatus = await tunnel.status
+        let status = await tunnel.status
+        let updateAvailable = await tunnel.updateAvailable
+        guard !startingConnection, !quitting else { return }
+        tunnelStatus = status
+        connectionUpdateAvailable = updateAvailable
     }
 
     func reconnectPhone() async {
@@ -306,6 +311,7 @@ final class AppModel {
             }
         } catch { connectionError = error }
         tunnelStatus = await tunnel.status
+        connectionUpdateAvailable = await tunnel.updateAvailable
         connectionAction = nil
         await checkAgain()
     }

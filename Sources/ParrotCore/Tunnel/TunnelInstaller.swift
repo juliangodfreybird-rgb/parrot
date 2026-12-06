@@ -63,6 +63,7 @@ enum TunnelInstaller {
         case 25: message = "macOS couldn’t start the connection service. Try Repair in Parrot Settings."
         case 26: message = "macOS couldn’t fully remove the connection service. Try uninstalling it again."
         case 27: message = "The connection service is already being changed. Wait a moment and try again."
+        case 28: message = "macOS couldn’t restore the previous connection service. Try Repair in Parrot Settings."
         default: message = "Parrot couldn’t complete the administrator request. Try again with a Mac administrator account."
         }
         return ParrotError(code: code.map { "tunnel_installer_\($0)" } ?? "tunnel_authorization_failed", message: message)

@@ -19,12 +19,54 @@ struct MovementTrafficTests {
         #expect(shortRate >= 0.60)
         #expect(waits.allSatisfy { (4...60).contains($0) })
 
-        if roomBeforeLine == 0 {
-            let mediumRate = Double(waits.filter { (18..<35).contains($0) }.count) / Double(waits.count)
-            let longRate = Double(waits.filter { $0 >= 35 }.count) / Double(waits.count)
-            #expect((0.63...0.67).contains(shortRate))
-            #expect((0.25...0.29).contains(mediumRate))
-            #expect((0.06...0.10).contains(longRate))
+        let mediumRate = Double(waits.filter { (18..<35).contains($0) }.count) / Double(waits.count)
+        let longRate = Double(waits.filter { $0 >= 35 }.count) / Double(waits.count)
+        #expect((0.63...0.67).contains(shortRate))
+        #expect((0.25...0.29).contains(mediumRate))
+        #expect((0.06...0.10).contains(longRate))
+    }
+
+    @Test(arguments: [
+        (false, nil, [0.30, 0.30, 0.22, 0.18]),
+        (true, nil, [0.20, 0.30, 0.22, 0.28]),
+        (false, RoadKind.urbanStreet, [0.40, 0.30, 0.22, 0.08]),
+    ] as [(Bool, RoadKind?, [Double])])
+    func drivingRedQueueDistribution(major: Bool, roadKind: RoadKind?, expected: [Double]) throws {
+        let signal = MovementTraffic(control: .init(kind: .trafficSignal), endEdgeIndex: 1,
+                                     distance: 100, isMajorRoad: major,
+                                     roomBeforeLine: 30, roomPastLine: 10)
+        let bands: [ClosedRange<Double>] = [0.5...4, 6...10, 13...17, 19...23, 26...30]
+        var counts = [0, 0, 0, 0]
+        var validDelays = true
+        for seed in 0..<20_000 {
+            let decision = signal.decision(mode: .drive, seed: UInt64(seed), pass: 0,
+                                           roadKind: roadKind)
+            guard decision.wait > 0 else { continue }
+            let cars = try #require(bands.firstIndex { $0.contains(-decision.stopOffset) })
+            counts[min(3, cars)] += 1
+            let carsAhead = Double(cars)
+            validDelays = validDelays && (1.5 * carsAhead...2.5 * carsAhead).contains(decision.queueStartDelay)
+        }
+        let total = Double(counts.reduce(0, +))
+        for (count, rate) in zip(counts, expected) {
+            #expect(abs(Double(count) / total - rate) < 0.02)
+        }
+        #expect(validDelays)
+    }
+
+    @Test func drivingRedQueuesClampToTheDistanceAvailable() throws {
+        let full = MovementTraffic(control: .init(kind: .trafficSignal), endEdgeIndex: 1,
+                                   distance: 30, isMajorRoad: false, roomBeforeLine: 30, roomPastLine: 10)
+        let seed = try #require((0..<100).map(UInt64.init).first {
+            full.decision(mode: .drive, seed: $0, pass: 0).stopOffset <= -26
+        })
+        for room in [0.0, 2.0, 8.0, 14.0] {
+            let short = MovementTraffic(control: full.control, endEdgeIndex: full.endEdgeIndex,
+                                        distance: room, isMajorRoad: false, roomBeforeLine: room, roomPastLine: 10)
+            let decision = short.decision(mode: .drive, seed: seed, pass: 0)
+            #expect(decision.stopOffset == -room)
+            let carsAhead = room < 6 ? 0.0 : (room < 13 ? 1.0 : 2.0)
+            #expect((1.5 * carsAhead...2.5 * carsAhead).contains(decision.queueStartDelay))
         }
     }
 }
@@ -78,20 +120,55 @@ struct TrafficSimulatorTests {
             stopped = sample.speedMps == 0
         }
         #expect(stops.count > 45)
-        #expect(stops.allSatisfy { (-20...1.5).contains($0) })
-        #expect(stops.filter { (-4 ... -0.5).contains($0) }.count > stops.count / 2)
-        #expect(stops.contains { (0.5...1).contains($0) })
-        #expect(stops.contains { (-20 ... -6).contains($0) })
+        #expect(stops.allSatisfy { (-30...0).contains($0) })
+        for band in [-4.0 ... -0.5, -10 ... -6, -17 ... -13, -30 ... -19] {
+            #expect(stops.contains(where: band.contains))
+        }
         #expect(Set(stops.map { Int(($0 * 10).rounded()) }).count > 20)
     }
 
-    @Test func majorRoadQueuesHoldAfterTheSameLightTurnsGreen() {
-        let local = controlledRoute(mode: .drive, kind: .trafficSignal, count: 1, spacing: 100)
+    @Test(arguments: [false, true])
+    func shortSignalApproachesClampAtTheRouteStartOrPreviousNode(previousNode: Bool) {
+        let meters: [Double] = previousNode ? [0, 40, 50, 100] : [0, 8, 100]
+        let path = meters.map {
+            MovementGeodesy.destination(from: Coordinate(latitude: 0, longitude: 0), bearing: 90, distance: $0)
+        }
+        let signalIndex = previousNode ? 2 : 1
+        var route = movementTestRoute(mode: .drive, path: path)
+        route.trafficControls = [.init(pathIndex: signalIndex, kind: .trafficSignal)]
+        route.segments.append(MovementTraffic.marker(at: signalIndex))
+        if previousNode {
+            route.trafficControls.append(.init(pathIndex: 1, kind: .stopSign))
+            route.segments.append(MovementTraffic.marker(at: 1))
+        }
+
+        let floor = previousNode ? 40.0 : 0
+        let stopLine = meters[signalIndex] - MovementTraffic.stopLineSetback
+        var clamped = 0
+        for seed in 0..<32 {
+            var simulator = MovementSimulator(route: route, settings: .init(gpsWobble: false), seed: UInt64(seed))
+            for _ in 0..<240 {
+                let sample = simulator.advance(by: 0.25)
+                if sample.finished || sample.distanceCoveredMeters > stopLine + 1e-6 { break }
+                guard sample.speedMps == 0,
+                      abs(sample.progress * route.distanceMeters - stopLine) < 1e-6 else { continue }
+                #expect(sample.distanceCoveredMeters >= floor - 1e-6)
+                if abs(sample.distanceCoveredMeters - floor) < 1e-6 { clamped += 1 }
+                break
+            }
+        }
+        #expect(clamped > 0)
+    }
+
+    @Test func majorRoadQueuesWaitThenCreepBeforeAccelerating() {
+        var local = controlledRoute(mode: .drive, kind: .trafficSignal, count: 1, spacing: 100)
+        local.segments[0].roadKind = .urbanStreet
         var major = local
         major.segments[0].isMajorRoad = true
         let settings = MovementSettings(gpsWobble: false, signal: .manual(.four))
 
-        func stationarity(on route: PlannedRoute, seed: UInt64) -> (position: Double, wait: Double, start: MovementSample)? {
+        func stationarity(on route: PlannedRoute, seed: UInt64)
+            -> (position: Double, wait: Double, start: MovementSample, creep: MovementSample, departure: MovementSample)? {
             var simulator = MovementSimulator(route: route, settings: settings, seed: seed)
             var first: MovementSample?
             var last: MovementSample?
@@ -105,7 +182,9 @@ struct TrafficSimulatorTests {
                     #expect(sample.distanceCoveredMeters >= last.distanceCoveredMeters)
                     #expect(sample.distanceCoveredMeters - last.distanceCoveredMeters < 0.003)
                     #expect((0...0.100_001).contains(sample.speedMps))
-                    return (first.distanceCoveredMeters, sample.elapsed - first.elapsed, sample)
+                    let creep = simulator.advance(by: 1.5)
+                    let departure = simulator.advance(by: 3)
+                    return (first.distanceCoveredMeters, sample.elapsed - first.elapsed, sample, creep, departure)
                 }
             }
             return nil
@@ -115,11 +194,13 @@ struct TrafficSimulatorTests {
         for seed in 0..<128 {
             guard let normal = stationarity(on: local, seed: UInt64(seed)),
                   let queued = stationarity(on: major, seed: UInt64(seed)),
-                  normal.position >= 96, queued.position <= 94 else { continue }
+                  normal.position >= 96, queued.position <= 94, queued.wait < 59.9 else { continue }
             let extra = queued.wait - normal.wait
-            let cars = ((100 - queued.position) / 5.8).rounded()
-            #expect((cars * 1.5 - 0.1...cars * 2.5 + 0.1).contains(extra))
+            #expect((1.4...2.6).contains(extra))
             #expect(queued.start.distanceCoveredMeters < normal.position)
+            #expect(queued.creep.distanceCoveredMeters > queued.start.distanceCoveredMeters)
+            #expect((0...1.8).contains(queued.creep.speedMps))
+            #expect(queued.departure.speedMps > queued.creep.speedMps)
             compared += 1
         }
         #expect(compared >= 3)
@@ -255,7 +336,7 @@ struct TrafficSimulatorTests {
                 sawStopSign = true
                 #expect(context.isStoppedAtStopSign(sample))
                 #expect(!isRed)
-            } else if isNearLine(1, within: -20...1.5) || isNearLine(3, within: -20...1.5) {
+            } else if isNearLine(1, within: -30...1.5) || isNearLine(3, within: -30...1.5) {
                 redHeadings.insert(heading)
                 #expect(isRed)
             } else {
@@ -324,7 +405,7 @@ struct TrafficSimulatorTests {
                     if route.mode != .drive { return abs(offset) < 1e-6 }
                     return line.kind == .stopSign
                         ? (-3.000_001...0.000_001).contains(offset)
-                        : (-20.000_001...1.000_001).contains(offset)
+                        : (-30.000_001...1.5).contains(offset)
                 }
                 held += step
             } else if held > 0 {

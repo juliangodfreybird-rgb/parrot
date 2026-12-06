@@ -85,6 +85,24 @@ job_info() {
     fi
 }
 
+wait_for_stop() {
+    stop_pid=$1
+    stop_attempts=$2
+    retry_print_errors=$3
+    while :; do
+        if job_info >/dev/null; then
+            :
+        elif [ "$?" != 1 ]; then
+            [ "$retry_print_errors" = 1 ] || return 1
+        elif [ -z "$stop_pid" ] || ! kill -0 "$stop_pid" 2>/dev/null; then
+            return 0
+        fi
+        [ "$stop_attempts" -gt 0 ] || return 1
+        stop_attempts=$((stop_attempts - 1))
+        /bin/sleep 0.25
+    done
+}
+
 stop_job() {
     if details=$(job_info); then
         if [ "${1:-}" = repair ]; then previous_job=1; fi
@@ -93,23 +111,14 @@ stop_job() {
         return
     fi
     pid=$(printf '%s\n' "$details" | /usr/bin/awk '$1 == "pid" && $2 == "=" && $3 ~ /^[1-9][0-9]*$/ { print $3; exit }')
-    if ! "$service_command" bootout "$job"; then
+    if [ "${1:-}" = repair ]; then previous_pid=$pid; fi
+    if "$service_command" bootout "$job"; then
+        if [ "${1:-}" = repair ]; then previous_bootout_accepted=1; fi
+    else
         if job_info >/dev/null || [ "$?" != 1 ]; then return 1; fi
     fi
     # launchd can acknowledge bootout before unloading the job and reaping its process.
-    attempts=72
-    while :; do
-        if job_info >/dev/null; then
-            :
-        elif [ "$?" != 1 ]; then
-            return 1
-        elif [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-            return 0
-        fi
-        [ "$attempts" -gt 0 ] || return 1
-        attempts=$((attempts - 1))
-        /bin/sleep 0.25
-    done
+    wait_for_stop "$pid" 72 0
 }
 
 start_job() {
@@ -119,10 +128,24 @@ start_job() {
 }
 
 restore_job() {
-    attempts=20
-    until job_info >/dev/null || start_job; do
-        [ "$attempts" -gt 0 ] || return 1
-        attempts=$((attempts - 1))
+    can_verify_previous=1
+    if [ "$previous_bootout_accepted" = 1 ]; then
+        # A successful print can still describe the old job being unloaded.
+        wait_for_stop "$previous_pid" 20 1 || return 1
+        can_verify_previous=0
+    fi
+    restore_attempts=20
+    while :; do
+        if details=$(job_info); then
+            if [ "$can_verify_previous" = 1 ] &&
+                printf '%s\n' "$details" | /usr/bin/awk '$1 == "state" && $2 == "=" && $3 == "running" { running=1 } END { exit !running }'; then
+                return 0
+            fi
+        elif [ "$?" = 1 ] && [ "$had_plist" = 1 ] && start_job; then
+            can_verify_previous=1
+        fi
+        [ "$restore_attempts" -gt 0 ] || return 1
+        restore_attempts=$((restore_attempts - 1))
         /bin/sleep 0.25
     done
 }
@@ -184,6 +207,8 @@ runtime=
 new_plist=
 replacing=0
 previous_job=0
+previous_pid=
+previous_bootout_accepted=0
 had_plist=0
 finished=0
 old_plist="$stage/previous.plist"
@@ -217,6 +242,7 @@ cleanup() {
             [ -z "$runtime" ] || /bin/rm -rf "$runtime"
         else
             printf '%s\n' "macOS could not restore the previous connection service." >&2
+            status=28
         fi
     fi
     [ -z "$new_plist" ] || /bin/rm -f "$new_plist"

@@ -207,6 +207,11 @@ struct ConnectionServiceControls: View {
             } else {
                 Text("The connection service is installed but isn’t responding. Repair it to restart the service and give this Mac account access.")
             }
+            if inSettings, model.connectionUpdateAvailable {
+                Text("An update for the connection service is available — Repair to install it")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if inSettings || model.tunnelStatus == .installedNotResponding {
                 HStack {
                     Button("Repair") { Task { await model.changeConnection(.repair) } }

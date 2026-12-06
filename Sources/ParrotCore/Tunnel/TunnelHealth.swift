@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -5,11 +6,23 @@ enum TunnelInstallation {
     static let support = URL(fileURLWithPath: "/Library/Application Support/Parrot", isDirectory: true)
     static let plist = "/Library/LaunchDaemons/app.parrot.tunneld.plist"
     static let socket = support.appendingPathComponent("run/\(getuid())/tunnels.sock").path
-    static let python = support.appendingPathComponent("runtime/venv/bin/python3.14")
+    static let runtime = support.appendingPathComponent("runtime", isDirectory: true)
+    static let python = runtime.appendingPathComponent("venv/bin/python3.14")
+
+    static func updateAvailable(at directory: URL = runtime) -> Bool {
+        TunnelPayloadHashes.files.contains { name, embeddedHash in
+            guard name != "install-connection.sh",
+                  let contents = try? Data(contentsOf: directory.appendingPathComponent(name)) else {
+                return false
+            }
+            let installedHash = SHA256.hash(data: contents).map { String(format: "%02x", $0) }.joined()
+            return installedHash != embeddedHash
+        }
+    }
 
     static var isInstalled: Bool {
         FileManager.default.fileExists(atPath: plist)
-            || FileManager.default.fileExists(atPath: support.appendingPathComponent("runtime").path)
+            || FileManager.default.fileExists(atPath: runtime.path)
     }
 }
 

@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,7 @@ class FakeInstallerTests(unittest.TestCase):
 set -eu
 running="$PARROT_INSTALL_ROOT/running-service"
 stopping="$PARROT_INSTALL_ROOT/stopping-service"
+print_failed="$PARROT_INSTALL_ROOT/stop-print-failed"
 lock="$PARROT_INSTALL_ROOT/Library/Application Support/Parrot/.install.lock"
 printf '%s\\n' "$1" >> "$PARROT_INSTALL_ROOT/service-calls"
 if /usr/bin/lockf -kn -t 0 "$lock" /usr/bin/true; then
@@ -50,6 +52,10 @@ case "$1" in
         [ -f "$running" ] || exit 113
         if [ -f "$stopping" ]; then
             [ "${FAIL_STOP_CONFIRMATION:-}" != 1 ] || exit 5
+            if [ "${FAIL_FIRST_STOP_CONFIRMATION:-}" = 1 ] && [ ! -f "$print_failed" ]; then
+                /usr/bin/touch "$print_failed"
+                exit 5
+            fi
             [ -f "$PARROT_INSTALL_ROOT/Library/LaunchDaemons/app.parrot.tunneld.plist" ]
             [ -e "$PARROT_INSTALL_ROOT/Library/Application Support/Parrot/runtime" ]
             [ -d "$PARROT_INSTALL_ROOT/Library/Logs/Parrot" ]
@@ -59,6 +65,11 @@ case "$1" in
                 exit 113
             fi
             printf '%s\\n' "$((remaining - 1))" > "$stopping"
+        fi
+        if [ "${RESTORE_NOT_RUNNING:-}" = 1 ] && [ -f "$print_failed" ] && [ ! -f "$stopping" ]; then
+            printf 'state = waiting\\n'
+        else
+            printf 'state = running\\n'
         fi
         ;;
     bootout)
@@ -71,6 +82,7 @@ case "$1" in
         ;;
     enable) ;;
     bootstrap)
+        [ ! -f "$stopping" ] || exit 5
         program=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$3")
         if [ "${PREVIOUS_PROGRAM:-}" = "$program" ] && [ ! -f "$PARROT_INSTALL_ROOT/restore-attempt" ]; then
             /usr/bin/touch "$PARROT_INSTALL_ROOT/restore-attempt"
@@ -193,6 +205,31 @@ esac
                 self.assertEqual((self.support / "runtime").resolve(), runtime)
                 self.assertEqual(list(self.support.glob("runtime.*")), [runtime])
 
+    def test_failed_stop_confirmation_waits_for_unload_then_restores_previous_job(self):
+        self.installer("install")
+        program = self.running.read_text()
+        manifest = self.plist.read_bytes()
+        runtime = (self.support / "runtime").resolve()
+        self.service_calls.write_text("")
+
+        result = self.installer("install", check=False, STOP_DELAY="2", FAIL_FIRST_STOP_CONFIRMATION="1")
+
+        self.assertEqual(result.returncode, 25, result.stderr)
+        self.assertEqual(self.running.read_text(), program)
+        self.assertEqual(self.plist.read_bytes(), manifest)
+        self.assertEqual(list(self.support.glob("runtime.*")), [runtime])
+        self.assertEqual(self.service_calls.read_text().splitlines(), [
+            "print", "bootout", "print", "print", "print", "print", "print", "enable", "bootstrap", "print",
+        ])
+
+    def test_failed_repair_reports_rollback_failure_when_restored_job_never_runs(self):
+        self.installer("install")
+        result = self.installer(
+            "install", check=False, STOP_DELAY="0", FAIL_FIRST_STOP_CONFIRMATION="1", RESTORE_NOT_RUNNING="1",
+        )
+        self.assertEqual(result.returncode, 28, result.stderr)
+        self.assertIn("could not restore the previous connection service", result.stderr)
+
     def test_installer_rejects_writable_or_symlinked_parent(self):
         library = self.root / "Library"
         library.mkdir()
@@ -268,6 +305,14 @@ class SocketListingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.exchange(state, b"L"), b"{}\n")
         self.assertTrue(state.renewed.is_set())
 
+    async def test_snapshot_withdraws_expired_endpoints_before_monitor_runs(self):
+        state = daemon.TunnelState()
+        state.renew()
+        state.publish("phone", {"tunnel-address": "fd00::7", "tunnel-port": 50001})
+        state.deadline = asyncio.get_running_loop().time() - 1
+        self.assertEqual(await self.exchange(state, b"S"), b"{}\n")
+        self.assertFalse(state.renewed.is_set())
+
     async def test_idle_peer_is_disconnected_on_timeout(self):
         state = daemon.TunnelState()
         with patch.object(daemon, "CONNECTION_TIMEOUT", 0.02):
@@ -311,10 +356,10 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
         device = SimpleNamespace(serial="phone", devid=7)
         proxy = SimpleNamespace(create=AsyncMock())
         connection = AsyncMock()
-        connection.__aenter__.return_value = SimpleNamespace(paired=False)
+        connection.__aenter__.return_value = SimpleNamespace(paired=False, service=None)
         connect = AsyncMock(return_value=connection)
         api = proxy, object(), connect, None
-        async with daemon.AsyncExitStack() as stack:
+        async with daemon.TunnelResources() as stack:
             self.assertIsNone(await daemon.open_usb_tunnel(stack, device, asyncio.Lock(), api))
         connect.assert_awaited_once_with(serial="phone", connection_type="USB", autopair=False)
         proxy.create.assert_not_awaited()
@@ -328,15 +373,20 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
             waiting.set()
             await closed.wait()
 
-        tunnel = SimpleNamespace(address="fd00::7", port=50001, client=SimpleNamespace(wait_closed=wait_closed))
+        tunnel = SimpleNamespace(wait_closed=wait_closed), "fd00::7", 50001
         with patch.object(daemon, "open_usb_tunnel", AsyncMock(return_value=tunnel)):
             device = SimpleNamespace(serial="PHONE", devid=7)
-            task = asyncio.create_task(daemon.maintain_tunnel(device, state.publish, asyncio.Lock(), None))
-            await asyncio.wait_for(waiting.wait(), timeout=1)
-            self.assertEqual(state.endpoints, {"phone": {"tunnel-address": "fd00::7", "tunnel-port": 50001}})
-            closed.set()
-            await asyncio.wait_for(task, timeout=1)
-            self.assertEqual(state.snapshot, b"{}\n")
+            registry = daemon.DeviceRegistry()
+            registry.reconcile(0, {"phone": device}, state.publish, None)
+            task = registry.devices["phone"].task
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=1)
+                self.assertEqual(state.endpoints, {"phone": {"tunnel-address": "fd00::7", "tunnel-port": 50001}})
+                closed.set()
+                await asyncio.wait_for(task, timeout=1)
+                self.assertEqual(state.snapshot, b"{}\n")
+            finally:
+                await registry.stop_generation(0)
 
     async def test_lease_starts_usb_monitor_and_expiry_closes_tunnel(self):
         state = daemon.TunnelState(lease_seconds=0.15)
@@ -350,7 +400,7 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         async def open_tunnel(stack, *_):
             stack.callback(closed.set)
-            return SimpleNamespace(address="fd00::7", port=50001, client=SimpleNamespace(wait_closed=wait_closed))
+            return SimpleNamespace(wait_closed=wait_closed), "fd00::7", 50001
 
         with patch.object(daemon, "open_usb_tunnel", open_tunnel):
             task = asyncio.create_task(daemon.monitor_leases(state, (None, None, None, scan)))
@@ -385,10 +435,7 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
                 async def wait_closed():
                     opened.set()
-                    try:
-                        await forced.wait()
-                    except asyncio.CancelledError:
-                        await forced.wait()
+                    await asyncio.Future()
 
                 async def stalled_close():
                     try:
@@ -410,7 +457,8 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
                 async def open_tunnel(stack, *_):
                     stack.push_async_callback(stalled_close)
-                    return SimpleNamespace(address="fd00::7", port=50001, client=client)
+                    stack.track_abort(daemon.abort_client, client)
+                    return client, "fd00::7", 50001
 
                 with (patch.object(daemon, "open_usb_tunnel", open_tunnel),
                       patch.object(daemon, "TEARDOWN_TIMEOUT", 0.03), self.assertLogs(daemon.LOG, "WARNING")):
@@ -439,48 +487,237 @@ class USBLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.gather(task, return_exceptions=True)
                     await asyncio.wait_for(finished.wait(), timeout=1)
 
-    async def test_renewed_lease_opens_a_fresh_tunnel_while_old_teardown_waits(self):
+    async def test_renewal_scans_but_waits_for_the_previous_transport_to_close(self):
         state = daemon.TunnelState()
-        scan = AsyncMock(return_value=[SimpleNamespace(serial="phone", devid=7)])
-        opened, reopened = asyncio.Event(), asyncio.Event()
+        opened, rescanned, reopened = asyncio.Event(), asyncio.Event(), asyncio.Event()
         closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        active_transports = 0
 
-        async def stalled_close():
-            closing.set()
-            await release.wait()
-            closed.set()
+        async def scan(_):
+            if closing.is_set():
+                rescanned.set()
+                return [SimpleNamespace(serial="PHONE", devid=8)]
+            return [SimpleNamespace(serial="Ph-One", devid=7)]
 
         async def open_tunnel(stack, *_):
-            if not opened.is_set():
-                stack.push_async_callback(stalled_close)
-                signal, port = opened, 50001
-            else:
-                signal, port = reopened, 50002
+            nonlocal active_transports
+            self.assertEqual(active_transports, 0)
+            active_transports += 1
+            signal, port = (reopened, 50002) if opened.is_set() else (opened, 50001)
+
+            async def close():
+                nonlocal active_transports
+                if signal is opened:
+                    closing.set()
+                    await release.wait()
+                    closed.set()
+                active_transports -= 1
 
             async def wait_closed():
                 signal.set()
                 await asyncio.Future()
 
-            return SimpleNamespace(address="fd00::7", port=port, client=SimpleNamespace(wait_closed=wait_closed))
+            stack.push_async_callback(close)
+            return SimpleNamespace(wait_closed=wait_closed), "fd00::7", port
 
-        with patch.object(daemon, "open_usb_tunnel", open_tunnel):
+        with (patch.object(daemon, "open_usb_tunnel", open_tunnel), patch.object(daemon, "SCAN_INTERVAL", 0.01)):
             task = asyncio.create_task(daemon.monitor_leases(state, (None, None, None, scan)))
             try:
                 state.renew()
                 await asyncio.wait_for(opened.wait(), timeout=1)
+                self.assertEqual(state.endpoints["ph-one"]["tunnel-port"], 50001)
                 state.lease_seconds = 0.02
                 state.renew()
                 await asyncio.wait_for(closing.wait(), timeout=1)
                 self.assertEqual(state.snapshot, b"{}\n")
                 state.lease_seconds = 60
                 state.renew()
-                await asyncio.wait_for(reopened.wait(), timeout=1)
-                self.assertFalse(closed.is_set())
-                self.assertEqual(state.endpoints["phone"]["tunnel-port"], 50002)
+                await asyncio.wait_for(rescanned.wait(), timeout=1)
+                self.assertFalse(reopened.is_set())
+                self.assertEqual(active_transports, 1)
+
                 release.set()
-                await asyncio.wait_for(closed.wait(), timeout=1)
+                await asyncio.wait_for(reopened.wait(), timeout=1)
+                self.assertTrue(closed.is_set())
+                self.assertEqual(active_transports, 1)
                 self.assertEqual(state.endpoints["phone"]["tunnel-port"], 50002)
             finally:
                 release.set()
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            self.assertEqual(active_transports, 0)
+
+    async def test_tcp_aborts_proxy_stream_when_establishment_is_interrupted(self):
+        registry = daemon.DeviceRegistry()
+        device = SimpleNamespace(serial="PHONE", devid=7)
+        establishing, forced, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        transport = SimpleNamespace(abort=Mock(side_effect=forced.set))
+        service = SimpleNamespace(writer=SimpleNamespace(transport=transport))
+        phone_connection = AsyncMock()
+        phone_connection.__aenter__.return_value = SimpleNamespace(
+            paired=True, device_class="iPhone", identifier="phone", product_version="17.4",
+            service=SimpleNamespace(mux_device=SimpleNamespace(devid=7)),
+        )
+
+        @asynccontextmanager
+        async def stalled_establishment(client, _):
+            self.assertIs(client._service, service)
+            establishing.set()
+            # Simulate an upstream context stuck unwinding before it can yield a tunnel.
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue
+            raise asyncio.CancelledError
+            yield
+
+        proxy = SimpleNamespace(create=AsyncMock(return_value=SimpleNamespace(
+            _service=service, close=AsyncMock(), _established=stalled_establishment,
+        )))
+        api = proxy, SimpleNamespace(IPHONE="iPhone"), AsyncMock(return_value=phone_connection), None
+        publish = Mock()
+        with patch.object(daemon, "TEARDOWN_TIMEOUT", 0.03), self.assertLogs(daemon.LOG, "WARNING"):
+            registry.reconcile(0, {"phone": device}, publish, api)
+            entry = registry.devices["phone"]
+            try:
+                await asyncio.wait_for(establishing.wait(), timeout=1)
+                await asyncio.wait_for(registry.stop_generation(0), timeout=1)
+                self.assertTrue(forced.is_set())
+                transport.abort.assert_called_once_with()
+                self.assertFalse(entry.worker.done())
+                self.assertTrue(all(endpoint is None for _, endpoint in (call.args for call in publish.call_args_list)))
+            finally:
+                release.set()
+                await asyncio.gather(entry.worker, return_exceptions=True)
+            self.assertEqual(registry.devices, {})
+
+    async def test_quic_aborts_datagram_transport_before_handshake_yields(self):
+        registry = daemon.DeviceRegistry()
+        device = SimpleNamespace(serial="phone", devid=7)
+        handshaking, released, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        transport = SimpleNamespace(abort=Mock(side_effect=released.set))
+        client = SimpleNamespace(_transport=transport, _closed=closed, tun=None)
+
+        @asynccontextmanager
+        async def fake_connect(*_, create_protocol, **__):
+            self.assertIs(create_protocol(object()), client)
+            handshaking.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await released.wait()
+            yield client
+
+        service = SimpleNamespace(hostname="::1", create_quic_listener=AsyncMock(return_value={"port": 1}))
+
+        async def open_tunnel(resources, *_):
+            return await daemon.open_quic_tunnel(resources, resources, service)
+
+        key = Mock()
+        key.private_bytes.return_value = b"fake key"
+        with (patch("qh3.asyncio.client.connect", fake_connect),
+              patch("qh3.quic.configuration.QuicConfiguration"),
+              patch("cryptography.hazmat.primitives.asymmetric.rsa.generate_private_key", return_value=key),
+              patch("pymobiledevice3.ca.make_cert"),
+              patch("pymobiledevice3.remote.tunnel_service.RemotePairingQuicTunnel", Mock(
+                  MAX_QUIC_DATAGRAM=14000, MAX_IDLE_TIMEOUT=30, return_value=client,
+              )),
+              patch.object(daemon, "open_usb_tunnel", open_tunnel),
+              patch.object(daemon, "TEARDOWN_TIMEOUT", 0.03), self.assertLogs(daemon.LOG, "WARNING")):
+            registry.reconcile(0, {"phone": device}, Mock(), None)
+            entry = registry.devices["phone"]
+            try:
+                await asyncio.wait_for(handshaking.wait(), timeout=1)
+                await asyncio.wait_for(registry.stop_generation(0), timeout=1)
+                transport.abort.assert_called_once_with()
+                self.assertTrue(closed.is_set())
+            finally:
+                released.set()
+                await asyncio.gather(entry.worker, return_exceptions=True)
+
+    async def test_lease_stop_during_natural_teardown_still_forces_close(self):
+        registry = daemon.DeviceRegistry()
+        device = SimpleNamespace(serial="phone", devid=7)
+        retiring, forced = asyncio.Event(), asyncio.Event()
+        withdrawals = 0
+
+        def publish(_, endpoint):
+            nonlocal withdrawals
+            if endpoint is None:
+                withdrawals += 1
+                if withdrawals == 2:
+                    retiring.set()
+
+        async def open_tunnel(resources, *_):
+            async def stall():
+                await asyncio.Future()
+
+            resources.track_abort(forced.set)
+            resources.push_async_callback(stall)
+            return SimpleNamespace(wait_closed=AsyncMock()), "fd00::7", 50001
+
+        with (patch.object(daemon, "open_usb_tunnel", open_tunnel),
+              patch.object(daemon, "TEARDOWN_TIMEOUT", 0.1), self.assertLogs(daemon.LOG, "WARNING")):
+            registry.reconcile(0, {"phone": device}, publish, None)
+            entry = registry.devices["phone"]
+            await asyncio.wait_for(retiring.wait(), timeout=1)
+            await asyncio.wait_for(registry.stop_generation(0), timeout=1)
+            self.assertTrue(forced.is_set())
+            await asyncio.gather(entry.worker, return_exceptions=True)
+            self.assertEqual(registry.devices, {})
+
+    async def test_stalled_cleanup_keeps_its_device_slot_and_respects_the_global_cap(self):
+        registry = daemon.DeviceRegistry()
+        devices = {f"phone{i}": SimpleNamespace(serial=f"PHONE{i}", devid=i) for i in range(3)}
+        release = asyncio.Event()
+        opened = []
+        aborts = []
+        established = asyncio.Event()
+
+        async def open_tunnel(resources, device, *_):
+            opened.append(device.serial)
+            established.set()
+            resources.track_abort(aborts.append, device.serial)
+
+            async def stall():
+                while not release.is_set():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        continue
+
+            async def wait_closed():
+                await asyncio.Future()
+
+            resources.push_async_callback(stall)
+            return SimpleNamespace(wait_closed=wait_closed), "fd00::7", 50001
+
+        publish = Mock()
+        with (patch.object(daemon, "open_usb_tunnel", open_tunnel), patch.object(daemon, "MAX_DEVICE_TASKS", 2),
+              patch.object(daemon, "TEARDOWN_TIMEOUT", 0.02), self.assertLogs(daemon.LOG, "WARNING") as logs):
+            registry.reconcile(0, devices, publish, None)
+            entries = list(registry.devices.values())
+            try:
+                await asyncio.wait_for(asyncio.gather(*(entry.established for entry in entries)), timeout=1)
+                await asyncio.wait_for(registry.stop_generation(0), timeout=1)
+                self.assertCountEqual(aborts, ["PHONE0", "PHONE1"])
+                self.assertEqual(sum(not entry.worker.done() for entry in registry.devices.values()), 2)
+
+                for generation in range(1, 5):
+                    registry.reconcile(generation, devices, publish, None)
+                    await asyncio.sleep(0)
+                self.assertCountEqual(opened, ["PHONE0", "PHONE1"])
+                self.assertEqual(sum("task limit reached" in line for line in logs.output), 1)
+            finally:
+                release.set()
+                await asyncio.gather(*(entry.worker for entry in entries), return_exceptions=True)
+
+            self.assertEqual(registry.devices, {})
+            established.clear()
+            registry.reconcile(5, {"phone2": devices["phone2"]}, publish, None)
+            try:
+                await asyncio.wait_for(established.wait(), timeout=1)
+                self.assertEqual(opened[-1], "PHONE2")
+            finally:
+                await registry.stop_generation(5)

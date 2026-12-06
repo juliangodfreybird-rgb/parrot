@@ -1,7 +1,7 @@
 """Maintain leased USB tunnels and publish snapshots on a local socket."""
 
 import asyncio
-from contextlib import AsyncExitStack, closing, suppress
+from contextlib import AsyncExitStack, ExitStack, closing, suppress
 import ctypes
 import fcntl
 import ipaddress
@@ -22,7 +22,9 @@ MAX_CONNECTIONS = 8
 CONNECTION_TIMEOUT = 0.75
 LEASE_SECONDS = 60
 TEARDOWN_TIMEOUT = 10
-_detached_tasks = set()
+ESTABLISHMENT_TIMEOUT = 10
+SCAN_INTERVAL = 2
+MAX_DEVICE_TASKS = 8
 IPV6_BOUND_IF = 125  # Darwin netinet6/in6.h
 _getpeereid = ctypes.CDLL(None, use_errno=True).getpeereid
 _getpeereid.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32))
@@ -47,12 +49,17 @@ class TunnelState:
 
     def renew(self):
         now = asyncio.get_running_loop().time()
-        if now >= self.deadline:
-            self.expire()
+        self.expire_if_due(now)
         self.deadline = now + self.lease_seconds
         self.renewed.set()
 
+    def expire_if_due(self, now):
+        if self.deadline and now >= self.deadline:
+            self.expire()
+
     def expire(self):
+        self.deadline = 0
+        self.renewed.clear()
         self.generation += 1
         self.endpoints.clear()
         self.snapshot = b"{}\n"
@@ -61,6 +68,7 @@ class TunnelState:
         generation = self.generation
 
         def publish(udid, endpoint):
+            self.expire_if_due(asyncio.get_running_loop().time())
             if self.generation == generation:
                 self.publish(udid, endpoint)
 
@@ -88,6 +96,7 @@ async def reply_to_peer(peer, allowed_uid, state):
                 state.renew()
             elif request != b"S":
                 return
+            state.expire_if_due(loop.time())
             await loop.sock_sendall(peer, state.snapshot)
 
 
@@ -146,11 +155,15 @@ def library():
     return CoreDeviceTunnelProxy, DeviceClass, create_using_usbmux, select_devices_by_connection_type
 
 
+def normalized_udid(udid):
+    return udid.replace("-", "").casefold()
+
+
 def usb_interface_names(udid):
     from ioregistry.exceptions import IORegistryException
     from ioregistry.ioentry import get_io_services_by_type
 
-    normalized = udid.replace("-", "").casefold()
+    normalized = normalized_udid(udid)
     for entry in get_io_services_by_type("IOEthernetInterface"):
         try:
             device = entry.get_parent_by_type("IOService", "IOUSBHostDevice").properties
@@ -158,7 +171,7 @@ def usb_interface_names(udid):
         except IORegistryException:
             continue
         serial = device.get("USB Serial Number")
-        if isinstance(name, str) and isinstance(serial, str) and serial.replace("-", "").casefold() == normalized:
+        if isinstance(name, str) and isinstance(serial, str) and normalized_udid(serial) == normalized:
             yield name
 
 
@@ -197,7 +210,7 @@ async def browse_usb_rsd(scope):
     return addresses
 
 
-async def open_legacy_tunnel(stack, udid, establishment_lock):
+async def open_legacy_tunnel(resources, udid, establishment_lock):
     # iOS 17.0–17.3 uses QUIC on the physical USB network interface. Pass only
     # a link-local peer on the interface associated with this phone's USB serial.
     from pymobiledevice3.exceptions import ConnectionTerminatedError, StreamClosedError
@@ -212,7 +225,7 @@ async def open_legacy_tunnel(stack, udid, establishment_lock):
         scopes = set(usb_interface_names(udid))
         candidates = set().union(*await asyncio.gather(*(browse_usb_rsd(scope) for scope in scopes)))
     else:
-        candidates = {address for serial, address in addresses.items() if serial.casefold() == udid}
+        candidates = {address for serial, address in addresses.items() if normalized_udid(serial) == udid}
 
     for address in candidates:
         host, _, scope = address.partition("%")
@@ -223,179 +236,308 @@ async def open_legacy_tunnel(stack, udid, establishment_lock):
             continue
         async with establishment_lock, AsyncExitStack() as attempt:
             rsd = RemoteServiceDiscoveryService(
-                (address, RSD_PORT), handshake_uuid=await asyncio.to_thread(remoted_handshake_uuid),
+                (address, RSD_PORT), open_connection=resources.open_stream,
+                handshake_uuid=await asyncio.to_thread(remoted_handshake_uuid),
             )
             attempt.push_async_callback(rsd.close)
             # The upstream library requires remoted to yield its USB link while
             # opening RSD. Release it before publishing the tunnel.
-            with stop_remoted():
+            with ExitStack() as remoted:
+                remoted.enter_context(stop_remoted())
+                resources.track_abort(remoted.close)
                 try:
                     await asyncio.wait_for(rsd.connect(), timeout=3)
                 except (OSError, TimeoutError, EOFError, ConnectionTerminatedError, StreamClosedError):
                     continue
-                if (rsd.udid or "").casefold() != udid:
+                if normalized_udid(rsd.udid or "") != udid:
                     continue
                 service = await create_core_device_tunnel_service_using_rsd(rsd)
                 attempt.push_async_callback(service.close)
-                tunnel = await attempt.enter_async_context(service.start_quic_tunnel())
-            stack.push_async_callback(attempt.pop_all().aclose)
+                tunnel = await open_quic_tunnel(resources, attempt, service)
+            resources.push_async_callback(attempt.pop_all().aclose)
             return tunnel
     return None
 
 
-async def open_usb_tunnel(stack, device, establishment_lock, api):
+async def open_quic_tunnel(resources, stack, service):
+    # Register the protocol before qh3 waits for the handshake. The pinned
+    # service's start_quic_tunnel context only exposes it after establishment.
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+    from pymobiledevice3.ca import make_cert
+    from pymobiledevice3.remote.tunnel_service import DEFAULT_INTERFACE_NAME, RemotePairingQuicTunnel
+    from qh3.asyncio.client import connect
+    from qh3.quic.configuration import QuicConfiguration
+    from ssl import CERT_NONE
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    listener = await service.create_quic_listener(key)
+    configuration = QuicConfiguration(
+        alpn_protocols=["RemotePairingTunnelProtocol"],
+        is_client=True,
+        verify_mode=CERT_NONE,
+        verify_hostname=False,
+        max_datagram_frame_size=RemotePairingQuicTunnel.MAX_QUIC_DATAGRAM,
+        idle_timeout=RemotePairingQuicTunnel.MAX_IDLE_TIMEOUT,
+    )
+    configuration.load_cert_chain(
+        make_cert(key, key.public_key()).public_bytes(Encoding.PEM),
+        key.private_bytes(Encoding.PEM, PrivateFormat.TraditionalOpenSSL, NoEncryption()).decode(),
+    )
+
+    def create_client(*args, **kwargs):
+        client = RemotePairingQuicTunnel(*args, **kwargs)
+        resources.track_abort(abort_client, client)
+        return client
+
+    client = await stack.enter_async_context(connect(
+        service.hostname, listener["port"], configuration=configuration, create_protocol=create_client,
+    ))
+    stack.push_async_callback(client.stop_tunnel)
+    response = await client.request_tunnel_establish()
+    parameters = response["clientParameters"]
+    await client.start_tunnel(
+        parameters["address"], parameters["mtu"],
+        interface_name=f"{DEFAULT_INTERFACE_NAME}-{service.remote_identifier}",
+    )
+    return client, response["serverAddress"], response["serverRSDPort"]
+
+
+async def open_usb_tunnel(resources, device, establishment_lock, api):
     from packaging.version import Version
+    from pymobiledevice3.remote.tunnel_service import RemotePairingTcpTunnel
 
     proxy, device_class, connect, _ = api
-    udid = device.serial.casefold()
+    udid = normalized_udid(device.serial)
     async with await connect(serial=device.serial, connection_type="USB", autopair=False) as phone:
+        transport = getattr(getattr(phone.service, "writer", None), "transport", None)
+        if transport is not None:
+            resources.track_abort(transport.abort)
         if (not phone.paired or phone.device_class != device_class.IPHONE
-                or phone.identifier.casefold() != udid or phone.service.mux_device.devid != device.devid):
+                or normalized_udid(phone.identifier) != udid or phone.service.mux_device.devid != device.devid):
             return None
         version = Version(phone.product_version)
         if version >= Version("17.4"):
             service = await proxy.create(phone)
-            stack.push_async_callback(service.close)
+            resources.push_async_callback(service.close)
+            client = RemotePairingTcpTunnel(service=service._service)
+            resources.track_abort(abort_client, client)
     if version >= Version("17.4"):
-        return await stack.enter_async_context(service.start_tcp_tunnel())
+        tunnel = await resources.enter_async_context(service._established(client, {}))
+        return tunnel.client, tunnel.address, tunnel.port
     if version >= Version("17"):
-        return await open_legacy_tunnel(stack, udid, establishment_lock)
+        return await open_legacy_tunnel(resources, udid, establishment_lock)
     return None
 
 
-def cancel_detached(task):
-    def finished(task):
-        _detached_tasks.discard(task)
-        if not task.cancelled() and (error := task.exception()) is not None:
-            LOG.debug("USB tunnel cleanup failed (%s)", type(error).__name__)
-
-    _detached_tasks.add(task)
-    task.add_done_callback(finished)
-    task.cancel()
-
-
-def abort_tunnel(client):
-    # The pinned pymobiledevice3 uses a service stream for USB TCP, a qh3
+def abort_client(client):
+    # The pinned library uses a ServiceConnection for USB TCP, a qh3
     # datagram transport for legacy QUIC, and a synchronous Darwin utun.
     stream = getattr(getattr(client, "_service", None), "writer", None)
     transport = stream.transport if stream is not None else getattr(client, "_transport", None)
     if transport is not None:
-        with suppress(Exception):
-            transport.abort()
+        transport.abort()
     for name in ("_timer", "_transmit_task", "_keep_alive_task", "_sock_read_task", "_tun_read_task"):
         handle = getattr(client, name, None)
         if handle is not None:
             handle.cancel()
     quic_closed = getattr(client, "_closed", None)
-    if quic_closed is not None:
+    if isinstance(quic_closed, asyncio.Event):
         quic_closed.set()
-    if client.tun is not None:
-        tun, client.tun = client.tun, None
+    tun = getattr(client, "tun", None)
+    if tun is not None:
         with suppress(OSError, ValueError):
             asyncio.get_running_loop().remove_reader(tun.fileno())
         tun.close()
+        client.tun = None
 
 
-async def close_tunnel(stack, tunnel):
-    cleanup = asyncio.create_task(stack.aclose())
-    closed = False
-    try:
-        done, _ = await asyncio.wait((cleanup,), timeout=TEARDOWN_TIMEOUT)
-        if done:
-            cleanup.result()
-            closed = True
-        else:
-            LOG.warning("USB tunnel teardown timed out")
-    except Exception as error:
-        LOG.debug("USB tunnel teardown failed (%s)", type(error).__name__)
-    finally:
-        if not cleanup.done():
-            cancel_detached(cleanup)
-        if not closed and tunnel is not None:
+class TunnelResources(AsyncExitStack):
+    def __init__(self):
+        super().__init__()
+        self.abort_callbacks = []
+        self.aborted = False
+
+    def track_abort(self, callback, *args):
+        if self.aborted:
+            callback(*args)
+            raise asyncio.CancelledError
+        self.abort_callbacks.append((callback, args))
+
+    async def open_stream(self, *args, **kwargs):
+        reader, writer = await asyncio.open_connection(*args, **kwargs)
+        self.track_abort(writer.transport.abort)
+        return reader, writer
+
+    def abort(self):
+        self.aborted = True
+        succeeded = True
+        for callback, args in reversed(self.abort_callbacks):
             try:
-                abort_tunnel(tunnel.client)
+                callback(*args)
             except Exception as error:
-                LOG.warning("Could not force-close a USB tunnel (%s)", type(error).__name__)
+                succeeded = False
+                LOG.warning("Could not force-close a USB tunnel resource (%s)", type(error).__name__)
+        self.abort_callbacks.clear()
+        return succeeded
 
 
-async def maintain_tunnel(device, publish, establishment_lock, api):
-    udid = device.serial.casefold()
-    stack = AsyncExitStack()
-    tunnel = disconnected = None
-    try:
-        async with asyncio.timeout(10):
-            tunnel = await open_usb_tunnel(stack, device, establishment_lock, api)
-        if tunnel is None or asyncio.current_task().cancelling():
-            return
-        address = ipaddress.IPv6Address(tunnel.address)
-        if address.is_unspecified or address.is_multicast or address.is_loopback:
-            raise ValueError("Invalid tunnel address")
-        if type(tunnel.port) is not int or not 0 < tunnel.port < 65536:
-            raise ValueError("Invalid tunnel port")
-        publish(udid, {"tunnel-address": str(address), "tunnel-port": tunnel.port})
-        LOG.info("Opened a USB tunnel")
-        # Cancelling this wait must not wait for cancellation of the upstream
-        # socket reader before we can start tearing down the transport.
-        disconnected = asyncio.create_task(tunnel.client.wait_closed())
-        await asyncio.wait((disconnected,))
-        disconnected.result()
-    except Exception as error:
-        LOG.debug("USB tunnel unavailable (%s)", type(error).__name__)
-    finally:
-        publish(udid, None)
+class DeviceTunnel:
+    def __init__(self, device, generation):
+        self.device = device
+        self.generation = generation
+        self.resources = TunnelResources()
+        loop = asyncio.get_running_loop()
+        self.established = loop.create_future()
+        self.closing = loop.create_future()
+        self.worker = None
+        self.task = None
+        self.retiring = False
+        self.closed = False
+        self.force_closed = False
+
+    async def run(self, publish, establishment_lock, api):
+        serial = self.device.serial.casefold()
         try:
-            await close_tunnel(stack, tunnel)
+            tunnel = await open_usb_tunnel(self.resources, self.device, establishment_lock, api)
+            if tunnel is None or asyncio.current_task().cancelling():
+                return
+            client, host, port = tunnel
+            address = ipaddress.IPv6Address(host)
+            if address.is_unspecified or address.is_multicast or address.is_loopback:
+                raise ValueError("Invalid tunnel address")
+            if type(port) is not int or not 0 < port < 65536:
+                raise ValueError("Invalid tunnel port")
+            publish(serial, {"tunnel-address": str(address), "tunnel-port": port})
+            self.established.set_result(None)
+            LOG.info("Opened a USB tunnel")
+            await client.wait_closed()
+        except Exception as error:
+            LOG.debug("USB tunnel unavailable (%s)", type(error).__name__)
         finally:
-            if disconnected is not None:
-                cancel_detached(disconnected)
-        if tunnel is not None:
-            LOG.info("Closed a USB tunnel")
+            publish(serial, None)
+            self.closing.set_result(None)
+            await self.resources.aclose()
+            self.closed = True
+
+    def stop(self):
+        if not self.retiring and not self.task.cancelling():
+            self.task.cancel()
+
+    async def maintain(self, publish, establishment_lock, api, worker_finished):
+        self.worker = asyncio.create_task(self.run(publish, establishment_lock, api))
+        self.worker.add_done_callback(worker_finished)
+        try:
+            await asyncio.wait(
+                (self.established, self.closing, self.worker),
+                timeout=ESTABLISHMENT_TIMEOUT, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if self.established.done():
+                await asyncio.wait((self.closing, self.worker), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # The worker owns both establishment and cleanup. Its cancellation
+            # can stall in upstream code, so the supervisor enforces the bound.
+            self.retiring = True
+            publish(self.device.serial.casefold(), None)
+            if not self.closing.done() and not self.worker.done():
+                self.worker.cancel()
+            try:
+                await asyncio.wait((self.worker,), timeout=TEARDOWN_TIMEOUT)
+            finally:
+                if not self.closed:
+                    pending = not self.worker.done()
+                    if pending:
+                        LOG.warning("USB tunnel cleanup stalled; retries paused until cleanup finishes")
+                    self.force_closed = self.resources.abort()
+                    if pending:
+                        self.worker.cancel()
+                if self.established.done():
+                    LOG.info("Retired a USB tunnel")
 
 
-async def monitor(publish, api):
+class DeviceRegistry:
+    def __init__(self):
+        self.devices = {}
+        self.establishment_lock = asyncio.Lock()
+        self.logged_capacity = False
+
+    def release(self, udid, entry):
+        if not entry.task.done() or self.devices.get(udid) is not entry:
+            return
+        if entry.worker is None or (entry.worker.done() and (entry.closed or entry.force_closed)):
+            del self.devices[udid]
+            self.logged_capacity = False
+
+    def reconcile(self, generation, devices, publish, api):
+        for udid, entry in self.devices.items():
+            if entry.generation != generation:
+                continue
+            if udid not in devices or devices[udid].devid != entry.device.devid:
+                publish(entry.device.serial.casefold(), None)
+                entry.stop()
+        for udid, device in devices.items():
+            if udid in self.devices:
+                continue
+            # Reserve a slot before opening anything: every in-flight worker
+            # could become a stalled cleanup, including across lease generations.
+            if len(self.devices) >= MAX_DEVICE_TASKS:
+                if not self.logged_capacity:
+                    LOG.warning("USB tunnel task limit reached; additional attempts paused")
+                    self.logged_capacity = True
+                break
+            entry = self.devices[udid] = DeviceTunnel(device, generation)
+            entry.task = asyncio.create_task(entry.maintain(
+                publish, self.establishment_lock, api,
+                lambda worker, udid=udid, entry=entry: self.worker_finished(udid, entry, worker),
+            ))
+            entry.task.add_done_callback(lambda _, udid=udid, entry=entry: self.release(udid, entry))
+
+    def worker_finished(self, udid, entry, worker):
+        if not worker.cancelled() and (error := worker.exception()) is not None:
+            LOG.debug("USB tunnel cleanup failed (%s)", type(error).__name__)
+        self.release(udid, entry)
+
+    async def stop_generation(self, generation):
+        entries = [entry for entry in self.devices.values() if entry.generation == generation]
+        for entry in entries:
+            entry.stop()
+        if entries:
+            # Cancellation of a retiring monitor must not interrupt the
+            # supervisors that still owe their transports a bounded teardown.
+            await asyncio.wait([entry.task for entry in entries])
+
+
+async def monitor(state, generation, registry, api):
     _, _, _, scan = api
-    tasks = {}
-    legacy_establishment_lock = asyncio.Lock()
+    publish = state.lease_publisher()
+    loop = asyncio.get_running_loop()
     try:
-        while True:
+        while generation == state.generation:
             try:
                 async with asyncio.timeout(3):
-                    devices = {device.serial.casefold(): device for device in await scan("USB")}
+                    devices = {normalized_udid(device.serial): device for device in await scan("USB")}
             except Exception as error:
                 LOG.debug("USB scan unavailable (%s)", type(error).__name__)
             else:
-                for udid, (device_id, task) in list(tasks.items()):
-                    if udid not in devices or devices[udid].devid != device_id:
-                        publish(udid, None)
-                        if not task.cancelling():
-                            task.cancel()
-                    if task.done():
-                        tasks.pop(udid)
-                for udid, device in devices.items():
-                    if udid not in tasks:
-                        tasks[udid] = (
-                            device.devid, asyncio.create_task(
-                                maintain_tunnel(device, publish, legacy_establishment_lock, api),
-                            ),
-                        )
-            await asyncio.sleep(2)
+                state.expire_if_due(loop.time())
+                if generation != state.generation or asyncio.current_task().cancelling():
+                    return
+                registry.reconcile(generation, devices, publish, api)
+            await asyncio.sleep(SCAN_INTERVAL)
     finally:
-        active = [task for _, task in tasks.values()]
-        for task in active:
-            if not task.cancelling():
-                task.cancel()
-        await asyncio.gather(*active, return_exceptions=True)
+        await registry.stop_generation(generation)
 
 
 async def monitor_leases(state, api):
     loop = asyncio.get_running_loop()
     cancellation = None
+    registry = DeviceRegistry()
     async with asyncio.TaskGroup() as tasks:
         try:
             while True:
                 await state.renewed.wait()
                 generation = state.generation
-                monitor_task = tasks.create_task(monitor(state.lease_publisher(), api))
+                monitor_task = tasks.create_task(monitor(state, generation, registry, api))
                 try:
                     while generation == state.generation:
                         state.renewed.clear()

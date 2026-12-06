@@ -197,6 +197,7 @@ public enum TunnelStatus: Sendable, Equatable {
 
 public protocol TunnelProvider: AnyObject, Sendable {
     var status: TunnelStatus { get async }
+    var updateAvailable: Bool { get async }
     /// Emits every status change. Single consumer (the app model).
     var statusUpdates: AsyncStream<TunnelStatus> { get }
     /// Installs or repairs the service with one administrator prompt.
@@ -205,4 +206,8 @@ public protocol TunnelProvider: AnyObject, Sendable {
     func recheckHealth() async
     /// Removes the installed service with one administrator prompt.
     func uninstall() async throws(ParrotError)
+}
+
+public extension TunnelProvider {
+    var updateAvailable: Bool { get async { false } }
 }

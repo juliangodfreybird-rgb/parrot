@@ -116,6 +116,7 @@ public struct MovementSimulator: Sendable {
         let nodeIndices = MovementTraffic.nodeIndices(in: route)
         var outboundLines: [Double: MovementTraffic.Control] = [:]
         var returnLines: [Double: MovementTraffic.Control] = [:]
+        var intersections: [Double] = []
         for control in route.trafficControls {
             guard pathDistances.indices.contains(control.pathIndex) else { continue }
             switch (mode, control.kind) {
@@ -125,8 +126,12 @@ public struct MovementSimulator: Sendable {
             }
             let rule = control.kind == .stopSign ? stopRules[control.pathIndex] ?? .both : .both
             let behavior = MovementTraffic.Control(kind: control.kind, isAllWay: rule.isAllWay)
-            let lines = MovementTraffic.approachLines(at: pathDistances[control.pathIndex],
-                isNode: nodeIndices.contains(control.pathIndex), rule: rule, pathLength: passLength)
+            let position = pathDistances[control.pathIndex]
+            let isNode = nodeIndices.contains(control.pathIndex)
+            // Older routes store the outbound line instead of the intersection node.
+            intersections.append(isNode ? position : min(passLength, position + MovementTraffic.stopLineSetback))
+            let lines = MovementTraffic.approachLines(at: position,
+                isNode: isNode, rule: rule, pathLength: passLength)
             if let line = lines.outbound, outboundLines[line] == nil || control.kind == .trafficSignal {
                 outboundLines[line] = behavior
             }
@@ -136,6 +141,10 @@ public struct MovementSimulator: Sendable {
                     returnLines[distance] = behavior
                 }
             }
+        }
+        if mode == .drive {
+            outboundLines = MovementTraffic.withQueueRoom(outboundLines, intersections: intersections)
+            returnLines = MovementTraffic.withQueueRoom(returnLines, intersections: intersections.map { passLength - $0 })
         }
         // Close nearby endpoints with a short connector so repeating never teleports.
         // Open loops retrace their path before starting another forward pass.
@@ -245,7 +254,7 @@ public struct MovementSimulator: Sendable {
 
             let edge = track.edge(at: motion.position)
             let control = track.controls.indices.contains(motion.nextControl) ? track.controls[motion.nextControl] : nil
-            let decision = control?.decision(mode: mode, seed: trafficSeed, pass: motion.pass)
+            let decision = control.map { trafficDecision(for: $0, on: track, pass: motion.pass) }
             let controlDistance = control.map { $0.distance + (decision?.stopOffset ?? 0) } ?? .infinity
             let eventPosition = min(edge.endDistance, controlDistance, motion.creep?.endDistance ?? .infinity)
             let remaining = eventPosition - motion.position
@@ -290,10 +299,12 @@ public struct MovementSimulator: Sendable {
                 motion.nextControl += 1
                 if decision.wait > 0 {
                     motion.speed = 0
-                    motion.waitRemaining = decision.wait
+                    motion.waitRemaining = decision.stationaryTime
                     motion.lastStopDistance = motion.distance
                     if let speed = decision.creepSpeed {
-                        motion.creep = Creep(endDistance: control.distance, speed: speed)
+                        let end = decision.creepDistance.map { min(control.distance, eventPosition + $0) }
+                            ?? control.distance
+                        motion.creep = Creep(endDistance: end, speed: speed)
                     }
                 }
             }
@@ -330,6 +341,12 @@ public struct MovementSimulator: Sendable {
         return min(leg.cruiseSpeed, nominalSpeed * (1 + variation)) * speedMultiplier
     }
 
+    private func trafficDecision(for control: MovementTraffic, on track: MovementTrack, pass: UInt64)
+        -> MovementTraffic.Decision {
+        control.decision(mode: mode, seed: trafficSeed, pass: pass,
+                         roadKind: track.edges[control.endEdgeIndex].leg.segment?.roadKind)
+    }
+
     private func brakingSpeed(on track: MovementTrack, at edge: MovementTrack.Edge, to endDistance: Double,
                               motion: Motion, variation: Double) -> Double {
         let stoppingDistance = motion.speed * motion.speed / (2 * deceleration)
@@ -340,7 +357,7 @@ public struct MovementSimulator: Sendable {
 
         func considerControls(from index: Int, offset: Double, pass: UInt64) {
             for control in track.controls[index...] {
-                let decision = control.decision(mode: mode, seed: trafficSeed, pass: pass)
+                let decision = trafficDecision(for: control, on: track, pass: pass)
                 let distance = control.distance + offset + decision.stopOffset
                 if distance > lookAhead { break }
                 let speed: Double
@@ -401,7 +418,7 @@ public struct MovementSimulator: Sendable {
         }
         func upcoming(from index: Int, offset: Double, pass: UInt64) -> DrivingStop? {
             for control in track.controls[index...] {
-                let decision = control.decision(mode: mode, seed: trafficSeed, pass: pass)
+                let decision = trafficDecision(for: control, on: track, pass: pass)
                 let remaining = control.distance + offset + decision.stopOffset - motion.position
                 if remaining >= Self.stopWobbleTaper { break }
                 if decision.wait > 0 {

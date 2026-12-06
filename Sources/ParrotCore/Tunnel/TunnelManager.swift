@@ -2,6 +2,7 @@ import Foundation
 
 public actor TunnelManager: TunnelProvider {
     public private(set) var status: TunnelStatus = .notInstalled
+    public var updateAvailable: Bool { TunnelInstallation.updateAvailable() }
     public nonisolated let statusUpdates: AsyncStream<TunnelStatus>
 
     private let updates: AsyncStream<TunnelStatus>.Continuation
