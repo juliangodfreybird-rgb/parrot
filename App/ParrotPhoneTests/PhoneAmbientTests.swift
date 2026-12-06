@@ -59,6 +59,7 @@ import Testing
         let (session, _, _) = makeSession()
         let model = ambient()
         model.wanderClick(MapPin(coordinate: a, name: "x"))
+        #expect(AmbientGlue.townNeedsRoads(ambient: model, session: session))
         session.settings.followRealRoads = false
         #expect(AmbientGlue.plan(for: .wander, ambient: model, session: session) == nil)
         session.settings.followRealRoads = true

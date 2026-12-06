@@ -171,7 +171,7 @@ struct RouteHUD: View {
                     .font(.caption.weight(.medium))
                     .padding(.horizontal, 6)
                     .frame(height: 23)
-                    .background(manualLevel == nil ? ParrotPalette.accent.opacity(0.19) : .clear,
+                    .background(manualLevel == nil ? Color.accentColor.opacity(0.19) : .clear,
                                 in: RoundedRectangle(cornerRadius: 4))
                     .contentShape(Rectangle())
             }
@@ -186,7 +186,7 @@ struct RouteHUD: View {
                         route.setSignal(.manual(bar))
                     } label: {
                         barShape(bar, filled: manualLevel.map { bar <= $0 } ?? false)
-                            .foregroundStyle(ParrotPalette.accent)
+                            .foregroundStyle(Color.accentColor)
                             .frame(width: 13, height: 23, alignment: .bottom)
                             .padding(.bottom, 4)
                             .contentShape(Rectangle())

@@ -9,8 +9,15 @@ final class AppSettings {
     let consent = RoutePlanningConsent()
     var advancedControls: Bool { didSet { defaults.set(advancedControls, forKey: "advanced") } }
     var unit: SpeedUnit { didSet { defaults.set(unit.rawValue, forKey: "unit") } }
+    private(set) var realRoadsChoice: Bool? {
+        didSet {
+            defaults.set(realRoadsChoice, forKey: "followRealRoads")
+            consent.setAllowed(realRoadsChoice == true)
+        }
+    }
     var followRealRoads: Bool {
-        didSet { defaults.set(followRealRoads, forKey: "followRealRoads"); consent.setAllowed(followRealRoads) }
+        get { realRoadsChoice == true }
+        set { realRoadsChoice = newValue }
     }
     /// 0 = Auto, 1...4 = fixed bars (only honoured while Advanced is on).
     var manualBars: Int { didSet { defaults.set(manualBars, forKey: "manualBars") } }
@@ -24,9 +31,8 @@ final class AppSettings {
         self.defaults = defaults
         advancedControls = defaults.bool(forKey: "advanced")
         unit = SpeedUnit(rawValue: defaults.string(forKey: "unit") ?? "") ?? .mph
-        let roads = defaults.object(forKey: "followRealRoads") as? Bool ?? true
-        followRealRoads = roads
+        realRoadsChoice = defaults.object(forKey: "followRealRoads") as? Bool
         manualBars = defaults.integer(forKey: "manualBars")
-        consent.setAllowed(roads)
+        consent.setAllowed(realRoadsChoice == true)
     }
 }

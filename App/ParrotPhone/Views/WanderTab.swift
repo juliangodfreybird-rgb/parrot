@@ -6,7 +6,6 @@ struct WanderTab: View {
     let ambient: AmbientModel
     let library: LibraryModel
     @Binding var area: WanderArea?
-    let pin: Coordinate?
 
     private var locked: Bool { AmbientGlue.isBusy(session) }
 
@@ -72,9 +71,6 @@ struct WanderTab: View {
             area = ambient.wanderArea
         }
         .onChange(of: ambient.wanderArea) { _, new in area = new }
-        .onChange(of: pin) { _, new in
-            if let new { AmbientGlue.route(pin: new, kind: .wander, ambient: ambient, locked: locked) }
-        }
     }
 
     /// Set centre / Add favourite / Draw path, like the Mac's tools.

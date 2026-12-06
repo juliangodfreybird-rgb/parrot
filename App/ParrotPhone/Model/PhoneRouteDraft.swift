@@ -18,6 +18,7 @@ final class PhoneRouteDraft {
     static let limitMessage = "A route can have up to \(maxPoints) points."
 
     private let planner: Planner
+    private let canPlan: @MainActor () -> Bool
     private let canEditNow: @MainActor () -> Bool
     private let debounce: Duration
     @ObservationIgnored private var planTask: Task<Void, Never>?
@@ -38,10 +39,12 @@ final class PhoneRouteDraft {
 
     init(debounce: Duration = .milliseconds(500),
          canEdit: @escaping @MainActor () -> Bool = { true },
+         canPlan: @escaping @MainActor () -> Bool = { true },
          planner: @escaping Planner) {
         self.debounce = debounce
         self.canEditNow = canEdit
         self.planner = planner
+        self.canPlan = canPlan
     }
 
     var canEdit: Bool { canEditNow() }
@@ -104,7 +107,7 @@ final class PhoneRouteDraft {
         planningError = nil
         let points = points
         let mode = mode
-        guard points.count >= 2 else {
+        guard points.count >= 2, canPlan() else {
             plannedRoute = nil
             isPlanning = false
             return

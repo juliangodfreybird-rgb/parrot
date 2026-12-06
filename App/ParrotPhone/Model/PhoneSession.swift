@@ -439,6 +439,7 @@ final class PhoneSession {
     }
 
     func start(route: PlannedRoute, settings: MovementSettings) async {
+        guard pendingCommands == 0 else { return }
         await start(route: route, settings: settings, drivingHome: false)
     }
 
@@ -449,7 +450,6 @@ final class PhoneSession {
                 pendingRoute = nil
                 homePlanNote = nil
             } else {
-                // A second quick tap on Start is queued behind the first: ignore it.
                 guard playingRoute == nil, playingAmbient == nil else { return }
                 resetGoHome()
             }
@@ -464,6 +464,7 @@ final class PhoneSession {
     }
 
     func startAmbient(plan: AmbientPlan, settings: MovementSettings) async {
+        guard pendingCommands == 0 else { return }
         await withCommand {
             guard playingRoute == nil, playingAmbient == nil else { return }
             resetGoHome()

@@ -6,7 +6,6 @@ struct HouseTab: View {
     let ambient: AmbientModel
     let library: LibraryModel
     @Binding var area: HouseArea?
-    let pin: Coordinate?
 
     static let tooBigMessage = "That outline is too big for a house. Outline just the building (up to about 200 m across)."
     static let activityCaptions = [
@@ -87,9 +86,6 @@ struct HouseTab: View {
             area = mapPreview
         }
         .onChange(of: mapPreview) { _, new in area = new }
-        .onChange(of: pin) { _, new in
-            if let new { AmbientGlue.route(pin: new, kind: .house, ambient: ambient, locked: locked) }
-        }
     }
 
     private var outlineHelp: String {

@@ -36,6 +36,23 @@ struct PhoneRouteTests {
         #expect(!draft.isPlanning)
     }
 
+    @Test func draftWaitsForAnExplicitRoadsChoice() async {
+        let planner = SlowPlanner()
+        let (session, _, _) = makeSession(planner: planner)
+        let draft = RouteTab.makeDraft(for: session)
+        draft.add(Self.point(0))
+        draft.add(Self.point(1))
+        await draft.waitForPlanning()
+        #expect(draft.plannedRoute == nil && !draft.isPlanning)
+        #expect(planner.planCalls == 0)
+
+        session.settings.followRealRoads = false
+        draft.replan()
+        await draft.waitForPlanning()
+        #expect(draft.plannedRoute?.source == .straightLine)
+        #expect(planner.planCalls == 0)
+    }
+
     @Test func capsAtTwentyFivePoints() {
         let draft = draft()
         for n in 0..<30 { draft.add(Self.point(n)) }

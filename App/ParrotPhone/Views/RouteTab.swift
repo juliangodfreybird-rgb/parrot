@@ -4,7 +4,6 @@ import SwiftUI
 struct RouteTab: View {
     let session: PhoneSession
     let library: LibraryModel
-    let pin: Coordinate?
 
     let draft: PhoneRouteDraft
     @State private var editMode: EditMode = .inactive
@@ -13,17 +12,30 @@ struct RouteTab: View {
     static func makeDraft(for session: PhoneSession) -> PhoneRouteDraft {
         PhoneRouteDraft(
             canEdit: { PhoneRouteDraft.canEdit(session) },
+            canPlan: { session.settings.realRoadsChoice != nil },
             planner: { mode, points throws(ParrotError) in try await session.planRoute(mode: mode, waypoints: points) }
         )
     }
 
     private var canEdit: Bool { PhoneRouteDraft.canEdit(session) }
 
+    private var needsRoadsChoice: Bool {
+        draft.waypoints.count >= 2 && session.settings.realRoadsChoice == nil && session.playingRoute == nil
+    }
+
+    private var header: some View {
+        RouteHeader(session: session, draft: draft, settings: effectiveSettings)
+    }
+
     var body: some View {
         VStack(spacing: 4) {
-            RouteHeader(session: session, draft: draft, settings: effectiveSettings)
-                .padding(.horizontal, 18)
+            if !needsRoadsChoice {
+                header.padding(.horizontal, 18)
+            }
             List {
+                if needsRoadsChoice {
+                    Section { header }
+                }
                 modeSection
                 pointsSection
                 RouteSavedSection(session: session, library: library, draft: draft)
@@ -34,9 +46,6 @@ struct RouteTab: View {
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .environment(\.editMode, $editMode)
-        }
-        .onChange(of: pin) { _, new in
-            if let new { draft.add(new) }
         }
     }
 
@@ -161,6 +170,6 @@ struct RouteTab: View {
 extension PhoneRouteDraft {
     /// Editing is blocked while any session plays or the phone is busy restoring.
     static func canEdit(_ session: PhoneSession) -> Bool {
-        session.playingRoute == nil && session.playingAmbient == nil && !session.isRestoring
+        session.playingRoute == nil && session.playingAmbient == nil && !session.isRestoring && !session.isRunningCommand
     }
 }

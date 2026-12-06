@@ -236,7 +236,7 @@ struct LocationMap: View {
             .font(.system(size: 12, weight: .bold))
             .foregroundStyle(.white)
             .frame(width: Self.favoriteMarkerSize, height: Self.favoriteMarkerSize)
-            .background(selected ? ParrotPalette.accent.gradient : ParrotPalette.favorite.gradient, in: Circle())
+            .background(selected ? Color.accentColor.gradient : ParrotPalette.favorite.gradient, in: Circle())
             .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
             .shadow(radius: 2, y: 1)
             .contentShape(Circle())

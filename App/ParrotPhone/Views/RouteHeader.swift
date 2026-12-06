@@ -11,11 +11,35 @@ struct RouteHeader: View {
         VStack(alignment: .leading, spacing: 9) {
             if let route = session.playingRoute {
                 playing(route)
+            } else if draft.waypoints.count >= 2, session.settings.realRoadsChoice == nil {
+                roadsChoice
             } else {
                 summary
                 startButton
             }
         }
+    }
+
+    private var roadsChoice: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Follow real roads?").font(.headline)
+            Text("To follow real roads and paths, Parrot sends your route points and travel mode to the Valhalla server at valhalla1.openstreetmap.de. It sends the calculated route shape back to the same server for speed limits and traffic controls. OpenStreetMap’s Overpass service receives only the route’s rough area (a box around it) to look up stop signs. Choose straight lines to keep route planning on this iPhone.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack { roadsChoiceButtons }
+                VStack(alignment: .leading) { roadsChoiceButtons }
+            }
+        }
+        .disabled(!draft.canEdit)
+    }
+
+    @ViewBuilder
+    private var roadsChoiceButtons: some View {
+        Button("Use real roads") { session.settings.followRealRoads = true }
+            .buttonStyle(.borderedProminent)
+        Button("Straight lines") { session.settings.followRealRoads = false }
+            .buttonStyle(.bordered)
     }
 
     // MARK: Planning summary

@@ -32,6 +32,7 @@ struct PhoneRootView: View {
     @State private var detent = Self.small
     @State private var mapHeight: CGFloat = 800
     @State private var searchShowingResults = false
+    @State private var searchReset = 0
     @State private var panelPresented = false
     @State private var modal: Modal?
     @State private var camera = MapCameraPosition.region(
@@ -137,7 +138,7 @@ struct PhoneRootView: View {
                 }
             }
             // Watched here (not in RouteTab) so a change made from any tab re-plans the draft.
-            .onChange(of: session.settings.followRealRoads) { _, _ in routeDraft.replan() }
+            .onChange(of: session.settings.realRoadsChoice) { _, _ in routeDraft.replan() }
             // Pause/Stop don't fit the small sheet, so open it to medium when playback starts.
             .onChange(of: session.hasPlayback) { _, playing in
                 if playing, detent == Self.small { detent = .medium }
@@ -173,7 +174,7 @@ struct PhoneRootView: View {
 
             PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
                              onFocus: expandDetails, isShowingResults: $searchShowingResults)
-                .id(tab)  // each tab starts with an empty search
+                .id("\(tab.rawValue)-\(searchReset)")
                 .padding(.bottom, searchShowingResults ? 0 : 4)
                 .opacity(detent == Self.small ? 0 : 1)
                 .allowsHitTesting(detent != Self.small)
@@ -189,11 +190,11 @@ struct PhoneRootView: View {
                 TeleportTab(session: session, places: places, pin: pin,
                             showsDetails: detent != Self.small, onChoose: selectPlace)
             case .route:
-                RouteTab(session: session, library: library, pin: pin?.coordinate, draft: routeDraft)
+                RouteTab(session: session, library: library, draft: routeDraft)
             case .wander:
-                WanderTab(session: session, ambient: ambient, library: library, area: $draftWander, pin: pin?.coordinate)
+                WanderTab(session: session, ambient: ambient, library: library, area: $draftWander)
             case .house:
-                HouseTab(session: session, ambient: ambient, library: library, area: $draftHouse, pin: pin?.coordinate)
+                HouseTab(session: session, ambient: ambient, library: library, area: $draftHouse)
             }
     }
 
@@ -201,7 +202,12 @@ struct PhoneRootView: View {
         switch tab {
         case .teleport: "Search places or enter coordinates"
         case .route: "Search to add a stop"
-        case .wander: ambient.wanderTool == .addFavorite ? "Search to add a favourite spot" : "Search for the middle of the area"
+        case .wander:
+            switch ambient.wanderTool {
+            case .setCenter: "Search for the middle of the area"
+            case .addFavorite: "Search to add a favourite spot"
+            case .drawPath: "Search to add a path point"
+            }
         case .house: "Search for the house"
         }
     }
@@ -362,9 +368,21 @@ struct PhoneRootView: View {
     }
 
     private func dropPin(_ coordinate: Coordinate) {
+        if searchShowingResults {
+            searchShowingResults = false
+            searchReset += 1
+        }
         pin = PlaceResult(name: "Dropped pin", subtitle: "", coordinate: coordinate)
+        switch tab {
+        case .teleport: expandDetails()
+        case .route:
+            if routeDraft.add(coordinate), routeDraft.waypoints.count >= 2, session.settings.realRoadsChoice == nil {
+                expandDetails()
+            }
+        case .wander: AmbientGlue.route(pin: coordinate, kind: .wander, ambient: ambient, locked: AmbientGlue.isBusy(session))
+        case .house: AmbientGlue.route(pin: coordinate, kind: .house, ambient: ambient, locked: AmbientGlue.isBusy(session))
+        }
         pinHaptic += 1
-        if tab == .teleport { expandDetails() }
     }
 
     private func expandDetails() {

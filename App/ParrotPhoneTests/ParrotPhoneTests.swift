@@ -291,6 +291,7 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         let planning = Suspension()
         planner.planning = planning
         let (model, _, control) = makeSession(planner: planner)
+        model.settings.followRealRoads = true
         await model.teleport(to: nearby, name: nil)
         model.requestGoHome()
         #expect(model.goHomePhase == .planning)
@@ -407,6 +408,7 @@ enum GoHomeInterruption: CaseIterable, Sendable {
     }
     @Test func etaAndDistanceText() async {
         let (m, _, _) = makeSession()
+        m.settings.followRealRoads = true
         await m.teleport(to: nearby, name: "A")
         m.requestGoHome()
         await m.planTask?.value
@@ -492,19 +494,21 @@ enum GoHomeInterruption: CaseIterable, Sendable {
 
 @MainActor
 @Suite struct RoadConsentTests {
-    @Test func consentSettingPassedAndDefaultOn() async {
+    @Test func goHomeUsesStraightLinesUntilRoadsAreAllowed() async {
         let planner = SlowPlanner()
         let (m, _, _) = makeSession(planner: planner)
-        #expect(m.settings.followRealRoads)     // default on
+        #expect(m.settings.realRoadsChoice == nil)
         await m.teleport(to: nearby, name: "A")
         m.requestGoHome()
         await m.planTask?.value
+        #expect(planner.planCalls == 0)
+        #expect(m.pendingRoute?.source == .straightLine)
         m.cancelGoHomeDialog()
-        m.settings.followRealRoads = false
+        m.settings.followRealRoads = true
         m.requestGoHome()
         await m.planTask?.value
         #expect(planner.planCalls == 1)
-        #expect(m.pendingRoute?.source == .straightLine)
+        #expect(m.pendingRoute?.source == .roads)
     }
     @Test func onlinePlannerOnlyWhenAllowed() async throws {
         let fake = FakePlanner()
@@ -520,6 +524,7 @@ enum GoHomeInterruption: CaseIterable, Sendable {
     }
     @Test func failureShowsStraightLineEstimate() async {
         let (model, _, _) = makeSession(planner: FailingPlanner())
+        model.settings.followRealRoads = true
         await model.teleport(to: nearby, name: nil)
         model.requestGoHome()
         await model.planTask?.value
@@ -529,13 +534,65 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         #expect(model.homePlanNote?.contains("Real roads were unavailable") == true)
     }
     @Test func consentObjectFollowsSetting() {
-        let s = AppSettings(defaults: makeDefaults())
-        #expect(s.followRealRoads)
+        let defaults = makeDefaults()
+        let s = AppSettings(defaults: defaults)
+        #expect(!s.followRealRoads)
+        #expect(s.realRoadsChoice == nil)
         s.followRealRoads = false
         #expect(!s.followRealRoads)
+        #expect(AppSettings(defaults: defaults).realRoadsChoice == false)
+        s.followRealRoads = true
+        #expect(AppSettings(defaults: defaults).followRealRoads)
         s.advancedControls = true; s.manualBars = 2
         #expect(s.signalSetting == .manual(.two))
         s.advancedControls = false
         #expect(s.signalSetting == .auto)
+    }
+}
+
+@MainActor
+@Suite struct StartAdmissionTests {
+    @Test(arguments: [false, true])
+    func startBehindQueuedRestoreDoesNotReapplySimulation(ambient: Bool) async {
+        let control = ControlledLocation()
+        let defaults = makeDefaults()
+        let session = PhoneSession(control: control, startSpots: StartSpotStore(locator: FakeLocator(), defaults: defaults),
+                                   settings: AppSettings(defaults: defaults), planner: SlowPlanner())
+        let write = Suspension()
+        control.write = write
+        let teleport = Task { await session.teleport(to: nearby, name: nil) }
+        await write.waitForEntry()
+
+        var restoreRequested = false
+        let restore = Task {
+            restoreRequested = true
+            await session.restore()
+        }
+        #expect(await waitUntil { restoreRequested })
+        #expect(!session.isRestoring)
+        let draft = RouteTab.makeDraft(for: session)
+        #expect(!draft.load(mode: .drive, points: [nearby, veryNear]))
+
+        var startRequested = false
+        let start = Task {
+            startRequested = true
+            if ambient {
+                let corner = Coordinate(latitude: nearby.latitude, longitude: nearby.longitude + 0.001)
+                let house = HouseArea(outline: [nearby, veryNear, corner], bedroom: nil, activityLevel: 3)
+                await session.startAmbient(plan: .house(house), settings: MovementSettings())
+            } else {
+                await session.start(route: makeRoute(nearby, veryNear), settings: MovementSettings())
+            }
+        }
+        #expect(await waitUntil { startRequested })
+        write.resume()
+        await teleport.value
+        await restore.value
+        await start.value
+
+        #expect(!session.isFaking)
+        #expect(session.playingRoute == nil && session.playingAmbient == nil)
+        #expect(control.location == nil)
+        await session.stop()
     }
 }
