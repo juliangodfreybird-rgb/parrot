@@ -68,16 +68,28 @@ struct MapScreen: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             model.setJoystickActive(phase != .background)
+            model.setBackgrounded(phase == .background)
         }
-        .sheet(isPresented: $showSettings) { SettingsView(model: model, settings: model.settings, openSetup: { showSettings = false; showSetup = true }) }
-        .sheet(isPresented: $showSetup) { SetupView() }
+        .sheet(isPresented: $showSettings) { SettingsView(model: model, settings: model.settings) }
+        .sheet(isPresented: $showSetup) {
+            NavigationStack { SetupView(model: model, showsDone: true) }
+        }
+        .onOpenURL { url in
+            guard url.isFileURL else { return }
+            PairingStore.shared.importFile(at: url)
+            if !showSettings {
+                model.cancelGoHomeDialog()
+                showSetup = true
+            }
+        }
         .task {
             #if DEBUG
-            // Screenshot/demo hook: PARROT_DEMO = faking | dialog | settings
+            // Screenshot/demo hook: PARROT_DEMO = faking | dialog | settings | setup
             guard let demo = ProcessInfo.processInfo.environment["PARROT_DEMO"] else { return }
             let c = Coordinate(latitude: 37.7749, longitude: -122.4194)
             camera = .camera(MapCamera(centerCoordinate: c.cl, distance: 4000))
             if demo == "settings" { showSettings = true; return }
+            if demo == "setup" { showSetup = true; return }
             await model.teleport(to: Coordinate(latitude: 37.8199, longitude: -122.4783), name: "Golden Gate Bridge")
             camera = .camera(MapCamera(centerCoordinate: Coordinate(latitude: 37.8199, longitude: -122.4783).cl, distance: 3000))
             if demo == "dialog" { model.requestGoHome() }

@@ -5,15 +5,30 @@ import SwiftUI
 struct ParrotPhoneApp: App {
     @State private var model: PhoneModel
     init() {
-        // Skip heavy setup when hosting unit tests.
         let settings = AppSettings()
-        let mode = ProcessInfo.processInfo.environment["PARROT_DEMO_DISCONNECTED"] != nil
-        let control = MockPhoneLocationControl(status: mode ? .notConnected : .ready)
+        let environment = ProcessInfo.processInfo.environment
+        let control = Self.makeControl(environment: environment)
         _model = State(initialValue: PhoneModel(control: control,
                                                 startSpots: StartSpotStore(locator: Self.makeLocator()),
                                                 driver: RoadDriveSimulator(online: ValhallaRoutePlanner(consent: settings.consent)),
-                                                settings: settings))
+                                                settings: settings,
+                                                keepAlive: environment["PARROT_DEMO"] == nil ? KeepAlive() : nil))
     }
+    @MainActor private static func makeControl(environment: [String: String]) -> any PhoneLocationControl {
+        if environment["PARROT_DEMO_DISCONNECTED"] != nil {
+            return MockPhoneLocationControl(status: .notConnected)
+        }
+        #if !targetEnvironment(simulator)
+        if environment["PARROT_DEMO"] == nil && environment["XCTestConfigurationFilePath"] == nil {
+            // KeepAlive drives resendTick while this app runs the engine.
+            return IDevicePhoneLocationControl(link: DeviceLink(ffi: IDeviceFFI()), loadPairing: {
+                try PairingStore.shared.load()
+            }, automaticallyResends: false)
+        }
+        #endif
+        return MockPhoneLocationControl()
+    }
+
     @MainActor static func makeLocator() -> OneShotLocator {
         #if DEBUG
         if ProcessInfo.processInfo.environment["PARROT_DEMO"] != nil { return DemoLocator() }
@@ -21,7 +36,14 @@ struct ParrotPhoneApp: App {
         return CoreLocationOneShot()
     }
     var body: some Scene {
-        WindowGroup { MapScreen(model: model, search: MapKitPlaceSearch()) }
+        WindowGroup {
+            if let control = model.control as? IDevicePhoneLocationControl {
+                MapScreen(model: model, search: MapKitPlaceSearch())
+                    .task(id: PairingStore.shared.revision) { await model.reloadPairing(using: control) }
+            } else {
+                MapScreen(model: model, search: MapKitPlaceSearch())
+            }
+        }
     }
 }
 

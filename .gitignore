@@ -12,3 +12,8 @@ build/
 .codex-temp/
 dist/
 build/release/
+
+# Pinned idevice release (scripts/fetch-idevice.sh)
+/Packages/IDevice/IDevice.xcframework/
+/Packages/IDevice/.fetch-*
+/Packages/IDevice/.idevice-*

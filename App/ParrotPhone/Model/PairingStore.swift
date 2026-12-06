@@ -1,0 +1,196 @@
+import Foundation
+import Observation
+import Security
+
+protocol PairingKeychain {
+    func read() throws -> (data: Data, filenameID: String?)?
+    func save(_ data: Data, filenameID: String?) throws
+    func remove() throws
+}
+
+struct SystemPairingKeychain: PairingKeychain {
+    var service = "app.parrot.ParrotPhone.pairing"
+    private var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "pairing-file",
+            kSecAttrSynchronizable as String: false,
+        ]
+    }
+
+    func read() throws -> (data: Data, filenameID: String?)? {
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query.merging([
+            kSecReturnData as String: true,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]) { _, new in new } as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw PairingKeychainFailure(status: status) }
+        guard let item = result as? [String: Any],
+              let data = item[kSecValueData as String] as? Data else {
+            throw PairingKeychainFailure(status: errSecDecode)
+        }
+        let metadata = item[kSecAttrGeneric as String] as? Data ?? Data()
+        return (data, metadata.isEmpty ? nil : String(data: metadata, encoding: .utf8))
+    }
+
+    func save(_ data: Data, filenameID: String?) throws {
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrGeneric as String: Data((filenameID ?? "").utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+            guard updated == errSecSuccess else { throw PairingKeychainFailure(status: updated) }
+        } else if status != errSecSuccess {
+            throw PairingKeychainFailure(status: status)
+        }
+    }
+
+    func remove() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw PairingKeychainFailure(status: status)
+        }
+    }
+}
+
+struct PairingKeychainFailure: LocalizedError {
+    let status: OSStatus
+    var errorDescription: String? { PairingStoreError.keychain.rawValue }
+}
+
+enum PairingStoreError: String, LocalizedError {
+    case unreadable = "Parrot couldn’t open this file. Save it to Files and try importing it again."
+    case invalid = "This isn’t a complete Parrot-compatible pairing file. Export it again from iloader on your Mac."
+    case keychain = "Parrot couldn’t access its secure storage. Unlock this iPhone and try again."
+
+    var errorDescription: String? { rawValue }
+}
+
+@MainActor @Observable
+final class PairingStore {
+    static let shared = PairingStore()
+
+    struct Identity: Equatable {
+        let label: String
+        let value: String
+    }
+
+    private let keychain: PairingKeychain
+    private(set) var identity: Identity?
+    private(set) var revision = 0
+    var errorMessage: String?
+
+    init(keychain: PairingKeychain = SystemPairingKeychain()) {
+        self.keychain = keychain
+        do {
+            if let item = try keychain.read() {
+                identity = try Self.parse(item.data, filenameID: item.filenameID).identity
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func load() throws -> PairingFile? {
+        guard let item = try keychain.read() else { return nil }
+        return try Self.parse(item.data, filenameID: item.filenameID).file
+    }
+
+    func importFile(at url: URL) {
+        do {
+            guard url.isFileURL else { throw PairingStoreError.unreadable }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+            var coordinationError: NSError?
+            var readResult: Result<Data, Error>?
+            NSFileCoordinator().coordinate(readingItemAt: url, error: &coordinationError) { readableURL in
+                readResult = Result {
+                    let handle = try FileHandle(forReadingFrom: readableURL)
+                    defer { try? handle.close() }
+                    return try handle.read(upToCount: 1_048_577) ?? Data()
+                }
+            }
+            guard coordinationError == nil, let data = try? readResult?.get() else {
+                throw PairingStoreError.unreadable
+            }
+            try importData(data, filename: url.lastPathComponent)
+
+            // iOS can hand Parrot its own temporary Inbox copy when opening a shared file.
+            let inbox = URL.documentsDirectory.appending(path: "Inbox", directoryHint: .isDirectory)
+            if url.standardizedFileURL.deletingLastPathComponent().path == inbox.standardizedFileURL.path {
+                try? FileManager.default.removeItem(at: url)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func importData(_ data: Data, filename: String? = nil) throws {
+        let filenameID = filename.flatMap(Self.deviceID(from:))
+        let parsed = try Self.parse(data, filenameID: filenameID)
+        try keychain.save(data, filenameID: filenameID)
+        identity = parsed.identity
+        revision += 1
+        errorMessage = nil
+    }
+
+    func forget() throws {
+        try keychain.remove()
+        identity = nil
+        revision += 1
+        errorMessage = nil
+    }
+
+    private static func deviceID(from filename: String) -> String? {
+        let stem = (filename as NSString).deletingPathExtension
+        let candidates = stem.split(whereSeparator: { $0 == "_" || $0 == " " })
+        let pattern = /^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})$/
+        return candidates.first { $0.wholeMatch(of: pattern) != nil }.map(String.init)
+    }
+
+    private static func parse(_ data: Data, filenameID: String?) throws -> (file: PairingFile, identity: Identity) {
+        guard data.count <= 1_048_576,
+              let fields = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
+        else { throw PairingStoreError.invalid }
+
+        func string(_ key: String) -> String? {
+            guard let value = fields[key] as? String,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            return value
+        }
+        guard fields["UDID"] == nil || string("UDID") != nil else { throw PairingStoreError.invalid }
+
+        let identity: Identity
+        let kind: PairingFile.Kind
+        let udid = string("UDID") ?? filenameID
+        if fields["public_key"] != nil || fields["private_key"] != nil || fields["identifier"] != nil {
+            guard (fields["public_key"] as? Data)?.count == 32,
+                  (fields["private_key"] as? Data)?.count == 32,
+                  let identifier = string("identifier"),
+                  fields["alt_irk"] == nil || (fields["alt_irk"] as? Data)?.count == 16
+            else { throw PairingStoreError.invalid }
+            kind = .rppairing
+            identity = udid.map { Identity(label: "Device ID", value: $0) }
+                ?? Identity(label: "Pairing ID", value: identifier)
+        } else {
+            let requiredData = ["DeviceCertificate", "HostCertificate", "HostPrivateKey",
+                                "RootCertificate", "RootPrivateKey", "EscrowBag"]
+            guard requiredData.allSatisfy({ (fields[$0] as? Data)?.isEmpty == false }),
+                  string("HostID") != nil, string("SystemBUID") != nil,
+                  let macAddress = string("WiFiMACAddress")
+            else { throw PairingStoreError.invalid }
+            kind = .lockdown
+            identity = udid.map { Identity(label: "Device ID", value: $0) }
+                ?? Identity(label: "Device Wi-Fi address", value: macAddress)
+        }
+        return (PairingFile(data: data, kind: kind, udid: udid ?? identity.value), identity)
+    }
+}

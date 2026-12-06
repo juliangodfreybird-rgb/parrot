@@ -3,12 +3,27 @@ import ParrotCore
 
 enum PhoneConnectionStatus: Sendable, Equatable { case notConnected, ready }
 
-/// The on-device engine boundary. The real implementation comes later.
+/// The on-device location engine boundary.
 @MainActor
 protocol PhoneLocationControl: AnyObject {
     var status: PhoneConnectionStatus { get }
+    var setupMessage: String? { get }
+    var developerModeEnabled: Bool? { get }
     func setLocation(_ c: Coordinate) async throws
     func clear() async throws
+    func resendTick(at coordinate: Coordinate) async throws
+    func testConnection() async -> PhoneConnectionStatus
+}
+
+extension PhoneLocationControl {
+    var setupMessage: String? { nil }
+    var developerModeEnabled: Bool? { status == .ready ? true : nil }
+
+    func resendTick(at coordinate: Coordinate) async throws {
+        try await setLocation(coordinate)
+    }
+
+    func testConnection() async -> PhoneConnectionStatus { status }
 }
 
 @MainActor

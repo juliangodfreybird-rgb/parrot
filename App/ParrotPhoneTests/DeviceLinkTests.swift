@@ -1,0 +1,245 @@
+import Foundation
+import ParrotCore
+import Testing
+@testable import ParrotPhone
+
+private let pairing = PairingFile(data: Data([1]), kind: .rppairing, udid: "fixture")
+private let first = Coordinate(latitude: 37.33, longitude: -122.03)
+private let second = Coordinate(latitude: 40.72, longitude: -74)
+
+private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
+    enum Call: Equatable {
+        case connect(PairingFile.Kind), developerMode, lookup, mount, open, location(Coordinate), clear, close
+    }
+
+    private let lock = NSLock()
+    private var history: [Call] = []
+    private var mounted: Bool
+    private var faults: [DeviceLinkError?]
+    private var clearFaults: [DeviceLinkError]
+    private let connectError: DeviceLinkError?
+    private let mountError: DeviceLinkError?
+    private let modeEnabled: Bool
+
+    init(mounted: Bool = true, modeEnabled: Bool = true, connectError: DeviceLinkError? = nil,
+         mountError: DeviceLinkError? = nil, faults: [DeviceLinkError?] = [],
+         clearFaults: [DeviceLinkError] = []) {
+        self.mounted = mounted
+        self.modeEnabled = modeEnabled
+        self.connectError = connectError
+        self.mountError = mountError
+        self.faults = faults
+        self.clearFaults = clearFaults
+    }
+
+    var calls: [Call] { lock.withLock { history } }
+    var writes: [Coordinate] {
+        calls.compactMap { if case .location(let point) = $0 { point } else { nil } }
+    }
+
+    func connect(pairing: PairingFile) throws(DeviceLinkError) {
+        record(.connect(pairing.kind))
+        if let connectError { throw connectError }
+    }
+
+    func developerModeEnabled() throws(DeviceLinkError) -> Bool {
+        record(.developerMode)
+        return modeEnabled
+    }
+
+    func developerImageMounted() throws(DeviceLinkError) -> Bool {
+        record(.lookup)
+        return mounted
+    }
+
+    func mountDeveloperImage() throws(DeviceLinkError) {
+        record(.mount)
+        if let mountError { throw mountError }
+        mounted = true
+    }
+
+    func openLocationSimulation() throws(DeviceLinkError) { record(.open) }
+
+    func setLocation(_ coordinate: Coordinate) throws(DeviceLinkError) {
+        record(.location(coordinate))
+        if !faults.isEmpty, let error = faults.removeFirst() { throw error }
+    }
+
+    func clear() throws(DeviceLinkError) {
+        record(.clear)
+        if !clearFaults.isEmpty { throw clearFaults.removeFirst() }
+    }
+    func disconnect() { record(.close) }
+
+    private func record(_ call: Call) { lock.withLock { history.append(call) } }
+}
+
+@Suite struct DeviceLinkTests {
+    @Test func publishesMountAndReadyForEachSubscriber() async throws {
+        let ffi = FakeDeviceFFI(mounted: false)
+        let link = DeviceLink(ffi: ffi)
+        var firstSubscriber = await link.statuses().makeAsyncIterator()
+        var secondSubscriber = await link.statuses().makeAsyncIterator()
+
+        try await link.connect(pairing: pairing)
+        try await link.ensureDeveloperImageMounted()
+        await link.disconnect()
+
+        for state: DeviceLinkStatus in [.disconnected, .mountingImage, .ready, .disconnected] {
+            #expect(await firstSubscriber.next() == state)
+            #expect(await secondSubscriber.next() == state)
+        }
+        #expect(ffi.calls == [.close, .connect(.rppairing), .developerMode, .lookup, .mount, .lookup, .open, .close])
+    }
+
+    @Test func lockdownSkipsMountWhenImageIsPresent() async throws {
+        let ffi = FakeDeviceFFI()
+        let link = DeviceLink(ffi: ffi)
+        try await link.connect(pairing: PairingFile(data: pairing.data, kind: .lockdown, udid: pairing.udid))
+        #expect(await link.status == .ready)
+        #expect(ffi.calls == [.close, .connect(.lockdown), .developerMode, .lookup, .open])
+    }
+
+    @Test(arguments: [DeviceLinkError.needsVPN, .needsPairing, .needsDeveloperMode, .imageUnavailable])
+    func reportsSetupFailures(_ error: DeviceLinkError) async {
+        let ffi = FakeDeviceFFI(mounted: false, modeEnabled: error != .needsDeveloperMode,
+                                connectError: [.needsVPN, .needsPairing].contains(error) ? error : nil,
+                                mountError: error == .imageUnavailable ? error : nil)
+        let link = DeviceLink(ffi: ffi)
+        await #expect(throws: error) { try await link.connect(pairing: pairing) }
+        #expect(await link.status == error.status)
+        #expect(ffi.calls.last == .close)
+        #expect(!ffi.calls.contains(.open))
+    }
+
+    @Test func mapsNativeErrorsWithoutShowingRawDetails() {
+        #expect(IDeviceFailure(message: "response: invalidhostid").mapped(otherwise: .connectionLost) == .needsPairing)
+        #expect(IDeviceFailure(message: "developermodenotenabled").mapped(otherwise: .connectionLost) == .needsDeveloperMode)
+        #expect(IDeviceFailure(message: "broken pipe").mapped(otherwise: .imageUnavailable) == .connectionLost)
+        #expect(IDeviceFailure(message: "opaque native diagnostic").mapped(otherwise: .imageUnavailable) == .imageUnavailable)
+        #expect(DeviceLinkError.needsVPN.localizedDescription.contains("LocalDevVPN"))
+        #expect(DeviceLinkError.imageUnavailable.localizedDescription.contains("Xcode"))
+    }
+
+    @Test func rejectsInvalidCoordinatesBeforeTheFFI() async throws {
+        let ffi = FakeDeviceFFI()
+        let link = DeviceLink(ffi: ffi)
+        try await link.connect(pairing: pairing)
+        await #expect(throws: DeviceLinkError.invalidCoordinate) {
+            try await link.setLocation(Coordinate(latitude: .nan, longitude: 0))
+        }
+        #expect(ffi.writes.isEmpty)
+        #expect(await link.status == .ready)
+    }
+}
+
+private struct ResendClock: Sendable {
+    struct Sleep: Sendable {
+        let duration: Duration
+        let resume: CheckedContinuation<Void, Never>
+    }
+
+    let sleeps: AsyncStream<Sleep>
+    private let continuation: AsyncStream<Sleep>.Continuation
+
+    init() { (sleeps, continuation) = AsyncStream<Sleep>.makeStream() }
+
+    func sleep(for duration: Duration) async throws {
+        await withCheckedContinuation { continuation.yield(Sleep(duration: duration, resume: $0)) }
+        try Task.checkCancellation()
+    }
+}
+
+@Suite @MainActor struct IDevicePhoneLocationControlTests {
+    @Test func resendsLatestPointEveryFourSecondsAndStopsOnRestore() async throws {
+        let ffi = FakeDeviceFFI()
+        let clock = ResendClock()
+        let control = IDevicePhoneLocationControl(link: DeviceLink(ffi: ffi), sleep: clock.sleep)
+        var intervals = clock.sleeps.makeAsyncIterator()
+
+        try await control.connect(pairing: pairing)
+        try await control.setLocation(first)
+        let firstInterval = try #require(await intervals.next())
+        #expect(firstInterval.duration == .seconds(4))
+        #expect(ffi.writes == [first])
+
+        try await control.setLocation(second)
+        firstInterval.resume.resume()
+        let secondInterval = try #require(await intervals.next())
+        #expect(secondInterval.duration == .seconds(4))
+        #expect(ffi.writes == [first, second, second])
+
+        try await control.clear()
+        secondInterval.resume.resume()
+        try await control.resendTick()
+        #expect(ffi.writes == [first, second, second])
+        #expect(ffi.calls.filter { $0 == .clear }.count == 1)
+    }
+
+    @Test func restoreClearsThroughThePhoneModel() async throws {
+        let ffi = FakeDeviceFFI()
+        let control = IDevicePhoneLocationControl(link: DeviceLink(ffi: ffi), loadPairing: { pairing },
+                                                  automaticallyResends: false)
+        let locator = FakeLocator()
+        let defaults = makeDefaults()
+        let model = PhoneModel(control: control, startSpots: StartSpotStore(locator: locator, defaults: defaults),
+                               driver: SlowDriver(arrives: true), settings: AppSettings(defaults: defaults))
+
+        #expect(await control.testConnection() == .ready)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while control.status != .ready, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(control.status == .ready)
+        await model.teleport(to: second, name: nil)
+        #expect(model.isFaking)
+        await model.restore()
+        #expect(!model.isFaking)
+        #expect(ffi.calls.suffix(2) == [.location(second), .clear])
+    }
+
+    @Test func reconnectsAndRetriesTheLocationCommandOnce() async throws {
+        let ffi = FakeDeviceFFI(faults: [nil, .connectionLost])
+        let link = DeviceLink(ffi: ffi)
+        let control = IDevicePhoneLocationControl(link: link, automaticallyResends: false)
+
+        try await control.connect(pairing: pairing)
+        try await control.setLocation(first)
+        try await control.resendTick(at: second)
+        #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 2)
+        #expect(ffi.writes == [first, first, first])
+        #expect(await link.status == .ready)
+    }
+
+    @Test func restoresAfterADropWithoutReapplyingTheFakeLocation() async throws {
+        let ffi = FakeDeviceFFI(clearFaults: [.connectionLost])
+        let link = DeviceLink(ffi: ffi)
+        let control = IDevicePhoneLocationControl(link: link, automaticallyResends: false)
+        try await control.connect(pairing: pairing)
+        try await control.setLocation(first)
+        try await control.clear()
+        #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 2)
+        #expect(ffi.calls.filter { $0 == .clear }.count == 2)
+        #expect(ffi.writes == [first])
+        #expect(await link.status == .ready)
+    }
+
+    @Test func failedRetryStopsWithoutAnAdditionalReconnect() async throws {
+        let ffi = FakeDeviceFFI(faults: [.connectionLost, .connectionLost])
+        let link = DeviceLink(ffi: ffi)
+        let control = IDevicePhoneLocationControl(link: link, automaticallyResends: false)
+        try await control.connect(pairing: pairing)
+        await #expect(throws: DeviceLinkError.connectionLost) { try await control.setLocation(first) }
+        await #expect(throws: DeviceLinkError.disconnected) { try await control.resendTick() }
+        #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 2)
+        #expect(ffi.writes == [first, first])
+        #expect(await link.status == DeviceLinkError.connectionLost.status)
+    }
+
+    @Test func testConnectionReadsPairingAndReportsItMissing() async {
+        let ffi = FakeDeviceFFI()
+        let link = DeviceLink(ffi: ffi)
+        let control = IDevicePhoneLocationControl(link: link)
+        #expect(await control.testConnection() == .notConnected)
+        #expect(await link.status == .needsPairing)
+        #expect(!ffi.calls.contains(.connect(.rppairing)))
+    }
+}

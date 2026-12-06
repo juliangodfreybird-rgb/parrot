@@ -11,6 +11,7 @@ final class PhoneModel {
     let startSpots: StartSpotStore
     let driver: DriveSimulator
     let settings: AppSettings
+    private let keepAlive: KeepAlive?
 
     private(set) var isFaking = false
     private(set) var current: Coordinate?
@@ -37,11 +38,13 @@ final class PhoneModel {
     private var locationOperationInProgress = false
     private var locationWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(control: PhoneLocationControl, startSpots: StartSpotStore, driver: DriveSimulator, settings: AppSettings) {
+    init(control: PhoneLocationControl, startSpots: StartSpotStore, driver: DriveSimulator,
+         settings: AppSettings, keepAlive: KeepAlive? = nil) {
         self.control = control
         self.startSpots = startSpots
         self.driver = driver
         self.settings = settings
+        self.keepAlive = keepAlive
     }
 
     deinit {
@@ -85,6 +88,11 @@ final class PhoneModel {
         placeName = name ?? "Custom spot"
         isFaking = true
         message = nil
+        keepAlive?.start(resend: { [weak self] in
+            try await self?.resendTick()
+        }, interrupted: { [weak self] in
+            Task { [weak self] in await self?.handleKeepAliveInterruption() }
+        })
     }
 
     func restore() async {
@@ -94,15 +102,52 @@ final class PhoneModel {
         do {
             try await withLocationOperation {
                 try await control.clear()
-                startSpots.clear()
-                isFaking = false
-                current = nil
-                placeName = nil
-                message = nil
+                finishRestore()
             }
         } catch {
             message = "Couldn't restore your real location. Try Restore again."
         }
+    }
+
+    func reloadPairing(using control: IDevicePhoneLocationControl) async {
+        interruptMovement()
+        pendingLocationChanges += 1
+        defer { pendingLocationChanges -= 1 }
+        await withLocationOperation {
+            guard !Task.isCancelled else { return }
+            if isFaking {
+                await control.disconnect()
+                finishRestore()
+            }
+            await control.reloadPairing()
+        }
+    }
+
+    private func finishRestore() {
+        keepAlive?.stop()
+        startSpots.clear()
+        isFaking = false
+        current = nil
+        placeName = nil
+        message = nil
+    }
+
+    func setBackgrounded(_ backgrounded: Bool) {
+        keepAlive?.setBackgrounded(backgrounded)
+    }
+
+    private func resendTick() async throws {
+        try await withLocationOperation {
+            try Task.checkCancellation()
+            guard isFaking, pendingLocationChanges == 0, let current else { return }
+            try await control.resendTick(at: current)
+        }
+    }
+
+    private func handleKeepAliveInterruption() async {
+        guard isFaking, pendingLocationChanges == 0 else { return }
+        await restore()
+        if !isFaking { message = KeepAlive.interruptionMessage }
     }
 
     private func interruptMovement() {
