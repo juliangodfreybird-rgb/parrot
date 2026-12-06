@@ -18,11 +18,11 @@ struct ParrotMenu: View {
             }
             .disabled(model.startingConnection)
         }
-        if model.route.playingRoute != nil {
+        if model.showsRouteStop {
             Button("Stop route") {
                 Task { await model.stopRoute() }
             }
-            .disabled(model.route.commandInProgress)
+            .disabled(!model.canStopRoute)
         }
         Button("Restore real location") {
             Task { await model.restoreRealLocation() }
@@ -52,6 +52,13 @@ struct ParrotCommands: Commands {
             }
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(focusSearch == nil || model.teleportUnavailable != nil)
+
+            if model.showsRouteStop {
+                Button("Stop route") {
+                    Task { await model.stopRoute() }
+                }
+                .disabled(!model.canStopRoute)
+            }
 
             Button("Restore real location") {
                 Task { await model.restoreRealLocation() }

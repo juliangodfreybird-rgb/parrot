@@ -6,6 +6,13 @@ public actor RoutePlayer: RoutePlaying {
     public nonisolated let stateUpdates: AsyncStream<PlaybackState>
     public nonisolated let acknowledgedFixes: AsyncStream<AcknowledgedRouteFix>
     public private(set) var lastAcknowledgedFix: AcknowledgedRouteFix?
+    /// The failed route's phone and whether a fence confirmed its location writes.
+    public private(set) var failedPhoneRoute: FailedPhoneRoute?
+
+    public struct FailedPhoneRoute: Sendable {
+        public let udid: String
+        public let writesSettled: Bool
+    }
 
     struct QueuedFix: Sendable {
         let id = UUID()
@@ -15,11 +22,11 @@ public actor RoutePlayer: RoutePlaying {
     enum Delivery {
         case idle
         case queued(UUID)
-        case sending(UUID)
+        case sending(UUID, RouteDeliveryToken)
 
         mutating func offer(_ coordinate: Coordinate, lagging: Bool, shouldReport: Bool) -> QueuedFix? {
             if lagging {
-                discardQueued()
+                revokeOutstanding()
                 return nil
             }
             guard shouldReport, case .idle = self else { return nil }
@@ -28,14 +35,20 @@ public actor RoutePlayer: RoutePlaying {
             return fix
         }
 
-        mutating func claim(_ fix: QueuedFix) -> Bool {
-            guard case .queued(fix.id) = self else { return false }
-            self = .sending(fix.id)
-            return true
+        mutating func claim(_ fix: QueuedFix) -> RouteDeliveryToken? {
+            guard case .queued(fix.id) = self else { return nil }
+            let token = RouteDeliveryToken()
+            self = .sending(fix.id, token)
+            return token
         }
 
         mutating func discardQueued() {
             if case .queued = self { self = .idle }
+        }
+
+        mutating func revokeOutstanding() {
+            if case let .sending(_, token) = self { token.revoke() }
+            discardQueued()
         }
     }
 
@@ -56,7 +69,8 @@ public actor RoutePlayer: RoutePlaying {
     private var submittedSession: LocationSessionID?
     private var lostSessions: Set<LocationSessionID> = []
     private var stoppedEngines: Set<UUID> = []
-    private var fenceTask: Task<ParrotError?, Never>?
+    private var fenceTask: Task<RouteWriteSettlement, Never>?
+    private var unreportedWriteUncertainty = false
     private var transition = UUID()
 
     public init(locationService: any LocationService, seed: UInt64? = nil) {
@@ -69,6 +83,7 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     deinit {
+        delivery.revokeOutstanding()
         driver?.cancel()
         sampleContinuation.finish()
         stateContinuation.finish()
@@ -78,12 +93,15 @@ public actor RoutePlayer: RoutePlaying {
     public func start(route: PlannedRoute, settings: MovementSettings, target: PlaybackTarget) async {
         let operation = UUID()
         transition = operation
-        let failure = await settlePlayback()
+        let settlingPhone = phoneToFence?.udid ?? failedPhoneRoute?.udid
+        let settlement = await settlePlayback(operation: operation)
         guard transition == operation else { return }
-        if let failure, case .phone = target {
-            updateState(.failed(failure))
+        if settlement == .locationUncertain, case .phone = target {
+            failedPhoneRoute = settlingPhone.map { FailedPhoneRoute(udid: $0, writesSettled: false) }
+            updateState(.failed(Self.locationUncertain))
             return
         }
+        failedPhoneRoute = nil
         if case let .phone(udid) = target {
             bindingPhone = udid
             do throws(ParrotError) {
@@ -134,14 +152,24 @@ public actor RoutePlayer: RoutePlaying {
                         for await fix in fixes {
                             guard !Task.isCancelled else { return }
                             guard let write = await self?.beginDelivery(fix, id: id) else { continue }
-                            let result: Result<LocationSessionID, ParrotError>
+                            let result: Result<LocationSessionID?, ParrotError>
                             do throws(ParrotError) {
-                                let session = try await locationService.setRouteLocation(
-                                    fix.coordinate, udid: udid, binding: binding, continuing: write.previous
-                                ) { [weak self] session in
+                                let onSubmit: @Sendable (LocationSessionID) -> Void = { [weak self] session in
                                     Task { await self?.submitted(session, write: fix.id, id: id) }
                                 }
-                                result = .success(session)
+                                if let revocable = locationService as? any RevocableRouteWriting {
+                                    result = .success(try await revocable.setRouteLocation(
+                                        fix.coordinate, udid: udid, binding: binding, continuing: write.previous,
+                                        deliveryToken: write.token, onSubmit: onSubmit
+                                    ))
+                                } else if write.token.isRevoked {
+                                    result = .success(nil)
+                                } else {
+                                    result = .success(try await locationService.setRouteLocation(
+                                        fix.coordinate, udid: udid, binding: binding,
+                                        continuing: write.previous, onSubmit: onSubmit
+                                    ))
+                                }
                             } catch {
                                 result = .failure(error)
                             }
@@ -201,18 +229,29 @@ public actor RoutePlayer: RoutePlaying {
     public func stop() async {
         let operation = UUID()
         transition = operation
-        let failure = await settlePlayback()
+        let settlingPhone = phoneToFence?.udid ?? failedPhoneRoute?.udid
+        let settlement = await settlePlayback(operation: operation)
         guard transition == operation else { return }
-        updateState(failure.map(PlaybackState.failed) ?? .idle)
+        if settlement == .locationUncertain {
+            failedPhoneRoute = settlingPhone.map { FailedPhoneRoute(udid: $0, writesSettled: false) }
+            updateState(.failed(Self.locationUncertain))
+        } else {
+            failedPhoneRoute = nil
+            updateState(.idle)
+        }
     }
 
-    private func settlePlayback() async -> ParrotError? {
+    private func settlePlayback(operation: UUID) async -> RouteWriteSettlement {
         cancelPlayback()
         guard let (udid, binding) = phoneToFence else {
             driver = nil
-            return nil
+            if unreportedWriteUncertainty {
+                unreportedWriteUncertainty = false
+                return .locationUncertain
+            }
+            return .settled(nil)
         }
-        let task: Task<ParrotError?, Never>
+        let task: Task<RouteWriteSettlement, Never>
         if let fenceTask {
             task = fenceTask
         } else {
@@ -225,26 +264,19 @@ public actor RoutePlayer: RoutePlaying {
                     result = fence == .settled ? .settled(nil) : .locationUncertain
                 }
                 await driver?.value
-                switch result {
-                case .settled(let fix):
-                    if let fix { publishFix(fix) }
-                    return nil
-                case .locationUncertain:
-                    return ParrotError(code: "location_uncertain", message:
-                        "Parrot did not receive confirmation of every route write. Your iPhone’s location is uncertain. Try Restore real location.")
-                }
+                return result
             }
             fenceTask = task
         }
-        let operation = transition
-        let failure = await task.value
+        let result = await task.value
         if transition == operation {
             fenceTask = nil
             phoneToFence = nil
             driver = nil
             delivery = .idle
+            if case let .settled(fix?) = result { publishFix(fix) }
         }
-        return failure
+        return result
     }
 
     private func tick(
@@ -285,14 +317,15 @@ public actor RoutePlayer: RoutePlaying {
 
     private struct ClaimedFix {
         let previous: LocationSessionID?
+        let token: RouteDeliveryToken
     }
 
     private func beginDelivery(_ fix: QueuedFix, id: UUID) -> ClaimedFix? {
         guard !Task.isCancelled, generation == id else { return nil }
         switch state {
         case .playing, .finished:
-            guard delivery.claim(fix) else { return nil }
-            return ClaimedFix(previous: acknowledgedSession)
+            guard let token = delivery.claim(fix) else { return nil }
+            return ClaimedFix(previous: acknowledgedSession, token: token)
         case .paused, .idle, .failed:
             if case .queued(fix.id) = delivery { delivery.discardQueued() }
             return nil
@@ -300,30 +333,38 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     private func submitted(_ session: LocationSessionID, write: UUID, id: UUID) {
-        guard generation == id, case .sending(write) = delivery else { return }
+        guard generation == id, case .sending(write, _) = delivery else { return }
         submittedSession = session
         if wasLost(session) { failPlayback(Self.disconnected) }
     }
 
     private func completeDelivery(
-        write: UUID, id: UUID, coordinate: Coordinate, udid: String, result: Result<LocationSessionID, ParrotError>
+        write: UUID, id: UUID, coordinate: Coordinate, udid: String, result: Result<LocationSessionID?, ParrotError>
     ) {
-        guard case .sending(write) = delivery else { return }
+        guard case .sending(write, _) = delivery else { return }
         delivery = .idle
-        if case let .success(session) = result {
+        if case let .success(session?) = result {
             let fix = AcknowledgedRouteFix(coordinate: coordinate, udid: udid, session: session)
             publishFix(fix)
         }
-        guard generation == id else { return }
+        guard generation == id else {
+            // A disconnect event can precede the failed reply for the same write.
+            if case .failure = result, case let .failed(error) = state, fenceTask == nil, phoneToFence != nil {
+                settleWriteFailure(error, udid: udid)
+            }
+            return
+        }
         switch result {
-        case let .success(session):
+        case let .success(session?):
             if wasLost(session) {
                 failPlayback(Self.disconnected)
             } else {
                 acknowledgedSession = session
             }
         case let .failure(error):
-            failPlayback(Self.playbackError(error))
+            settleWriteFailure(Self.playbackError(error), udid: udid)
+        case .success(nil):
+            break
         }
         submittedSession = nil
         lostSessions.removeAll()
@@ -346,7 +387,34 @@ public actor RoutePlayer: RoutePlaying {
     private static let disconnected = ParrotError(code: "device_disconnected", message:
         "Your iPhone disconnected, so the route stopped. Reconnect and press Start to continue.")
 
+    private static let locationUncertain = ParrotError(code: "location_uncertain", message:
+        "Parrot could not confirm your iPhone’s last route position. Try Restore real location.")
+
+    private func settleWriteFailure(_ error: ParrotError, udid: String) {
+        cancelPlayback()
+        let operation = transition
+        // The fence drains the driver, so run it outside the delivery task.
+        Task {
+            guard transition == operation else { return }
+            let result = await settlePlayback(operation: operation)
+            guard transition == operation else { return }
+            failedPhoneRoute = FailedPhoneRoute(udid: udid, writesSettled: result != .locationUncertain)
+            switch result {
+            case .settled(nil):
+                updateState(.failed(error))
+            case .settled(.some):
+                updateState(.failed(ParrotError(code: error.code, message:
+                    "The route stopped after a location write failed. Parrot confirmed your iPhone’s last simulated location.")))
+            case .locationUncertain:
+                // Let a subsequent Stop hand the uncertainty to the caller's restore flow.
+                unreportedWriteUncertainty = true
+                updateState(.failed(Self.locationUncertain))
+            }
+        }
+    }
+
     private func failPlayback(_ error: ParrotError) {
+        failedPhoneRoute = (phoneToFence?.udid ?? bindingPhone).map { FailedPhoneRoute(udid: $0, writesSettled: false) }
         cancelPlayback()
         updateState(.failed(error))
     }
@@ -356,7 +424,7 @@ public actor RoutePlayer: RoutePlaying {
         bindingPhone = nil
         generation = nil
         simulator = nil
-        delivery.discardQueued()
+        delivery.revokeOutstanding()
         acknowledgedSession = nil
         submittedSession = nil
         lostSessions.removeAll()

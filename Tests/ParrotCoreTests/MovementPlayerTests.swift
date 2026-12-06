@@ -138,21 +138,64 @@ struct MovementPlayerTests {
 
         #expect(delivery.offer(beforeHold, lagging: true, shouldReport: true) == nil)
         let claimedDuringHold = delivery.claim(stale)
-        #expect(!claimedDuringHold)
+        #expect(claimedDuringHold == nil)
         let recovered = delivery.offer(afterHold, lagging: false, shouldReport: true)
         let fresh = try #require(recovered)
         #expect(fresh.coordinate == afterHold)
         let claimedStaleAfterHold = delivery.claim(stale)
-        #expect(!claimedStaleAfterHold)
-        let claimedFreshAfterHold = delivery.claim(fresh)
-        #expect(claimedFreshAfterHold)
+        #expect(claimedStaleAfterHold == nil)
+        let claimedFresh = delivery.claim(fresh)
+        let token = try #require(claimedFresh)
 
         #expect(delivery.offer(afterHold, lagging: true, shouldReport: true) == nil)
+        #expect(token.isRevoked)
         #expect(delivery.offer(afterHold, lagging: false, shouldReport: true) == nil)
-        guard case .sending(fresh.id) = delivery else {
+        guard case .sending(fresh.id, _) = delivery else {
             Issue.record("The signal hold must leave the claimed write under the fence.")
             return
         }
+    }
+
+    @Test func signalHoldRevokesAClaimedFixWaitingToSend() async throws {
+        let service = MovementLocationFake(holdBeforeFirstSend: true)
+        let player = RoutePlayer(locationService: service, seed: 5)
+        let target = PlaybackTarget.phone(udid: "test")
+        var samples = player.samples.makeAsyncIterator()
+        await player.start(route: movementTestRoute(mode: .walk, meters: 500),
+                           settings: .init(gpsWobble: false, signal: .manual(.one)), target: target)
+        _ = await samples.next()
+        let first = try #require(await samples.next())
+        #expect(!first.lagging)
+        #expect(try await eventually { await service.waitingToSend })
+        let held = try #require(await samples.next())
+        #expect(held.lagging)
+        #expect(try await eventually { await service.waitingFixWasRevoked })
+        await service.releaseBeforeSend()
+        #expect(await service.calls.isEmpty)
+        #expect(await player.state == .playing(target))
+
+        await player.update(settings: .init(gpsWobble: false, signal: .manual(.four)))
+        let recovered = try #require(await samples.next())
+        #expect(!recovered.lagging)
+        #expect(try await eventually { await service.completed == 1 })
+        #expect(await service.calls.map(\.coordinate) == [recovered.reported])
+        #expect(await service.fencedPhones.isEmpty)
+        await player.stop()
+    }
+
+    @Test func stopRevokesAClaimedFixWaitingToSend() async throws {
+        let service = MovementLocationFake(holdBeforeFirstSend: true)
+        let player = RoutePlayer(locationService: service, seed: 5)
+        await player.start(route: movementTestRoute(mode: .walk, meters: 500),
+                           settings: .init(), target: .phone(udid: "test"))
+        #expect(try await eventually { await service.waitingToSend })
+        let stopping = Task { await player.stop() }
+        #expect(try await eventually { await service.waitingFixWasRevoked })
+        await service.releaseBeforeSend()
+        await stopping.value
+        #expect(await player.state == .idle)
+        #expect(await service.calls.isEmpty)
+        #expect(await service.fencedPhones == ["test"])
     }
 
     @Test(arguments: [SignalLevel.one, .four])
@@ -186,23 +229,54 @@ struct MovementPlayerTests {
         await player.stop()
     }
 
-    @Test func stopPublishesTheFixRecoveredByTheFence() async throws {
+    @Test func aWriteFailureAutomaticallyPublishesTheFixRecoveredByTheFence() async throws {
         let timeout = ParrotError(code: "timed_out", message: "The route write timed out.")
         let service = MovementLocationFake(firstFailure: timeout, reconcileFirst: true)
         let player = RoutePlayer(locationService: service, seed: 7)
         var fixes = player.acknowledgedFixes.makeAsyncIterator()
         await player.start(route: movementTestRoute(mode: .walk, meters: 100), settings: .init(),
                            target: .phone(udid: "test"))
-        #expect(try await eventually { await player.state == .failed(timeout) })
-        #expect(await player.lastAcknowledgedFix == nil)
+        #expect(try await eventually { await player.failedPhoneRoute?.udid == "test" })
+        #expect(await player.failedPhoneRoute?.writesSettled == true)
+        guard case let .failed(error) = await player.state else {
+            Issue.record("Expected playback to stop after reconciliation.")
+            return
+        }
+        #expect(error.code == timeout.code)
+        #expect(error.message.contains("confirmed your iPhone’s last simulated location"))
         let first = try #require(await service.calls.first)
         let session = await service.firstSession
-
-        await player.stop()
         let recovered = AcknowledgedRouteFix(coordinate: first.coordinate, udid: first.udid, session: session)
-        #expect(await player.state == .idle)
         try #require(await player.lastAcknowledgedFix == recovered)
         #expect(await fixes.next() == recovered)
+        #expect(await service.fencedPhones == ["test"])
+
+        await player.stop()
+        #expect(await player.state == .idle)
+        #expect(await player.failedPhoneRoute == nil)
+        #expect(await service.fencedPhones == ["test"])
+    }
+
+    @Test func anUncertainAutomaticFenceIsReportedToStop() async throws {
+        let timeout = ParrotError(code: "timed_out", message: "The route write timed out.")
+        let service = MovementLocationFake(firstFailure: timeout, uncertainFence: true)
+        let player = RoutePlayer(locationService: service, seed: 7)
+        await player.start(route: movementTestRoute(mode: .walk, meters: 100), settings: .init(),
+                           target: .phone(udid: "test"))
+        #expect(try await eventually { await player.failedPhoneRoute?.udid == "test" })
+        #expect(await player.failedPhoneRoute?.writesSettled == false)
+        guard case let .failed(error) = await player.state else {
+            Issue.record("Expected an uncertain location after the fence.")
+            return
+        }
+        #expect(error.code == "location_uncertain")
+        #expect(await player.lastAcknowledgedFix == nil)
+
+        await player.stop()
+        #expect(await player.state == .failed(error))
+        #expect(await player.failedPhoneRoute?.udid == "test")
+        #expect(await service.fencedPhones == ["test"])
+        #expect(await service.clearCount == 0)
     }
 
     @Test func aPhoneErrorFailsPlaybackAndPreventsFurtherSends() async throws {
@@ -275,7 +349,7 @@ struct MovementPlayerTests {
     }
 }
 
-private actor MovementLocationFake: RouteWriteReconciling {
+private actor MovementLocationFake: RouteWriteReconciling, RevocableRouteWriting {
     struct Call: Sendable {
         let coordinate: Coordinate
         let udid: String
@@ -285,6 +359,12 @@ private actor MovementLocationFake: RouteWriteReconciling {
     let holdFirst: Bool
     let firstFailure: ParrotError?
     let reconcileFirst: Bool
+    let uncertainFence: Bool
+    private var holdBeforeFirstSend: Bool
+    private var beforeSend: CheckedContinuation<Void, Never>?
+    private var waitingToken: RouteDeliveryToken?
+    var waitingToSend: Bool { beforeSend != nil }
+    var waitingFixWasRevoked: Bool { waitingToken?.isRevoked == true }
     private var firstRequest: CheckedContinuation<Void, Never>?
     private var inFlight = 0
     private let generation = UUID()
@@ -297,10 +377,13 @@ private actor MovementLocationFake: RouteWriteReconciling {
     private var fenceWaiter: CheckedContinuation<Void, Never>?
     nonisolated let events = AsyncStream<EngineEvent> { $0.finish() }
 
-    init(holdFirst: Bool = false, firstFailure: ParrotError? = nil, reconcileFirst: Bool = false) {
+    init(holdFirst: Bool = false, firstFailure: ParrotError? = nil, reconcileFirst: Bool = false,
+         uncertainFence: Bool = false, holdBeforeFirstSend: Bool = false) {
         self.holdFirst = holdFirst
         self.firstFailure = firstFailure
         self.reconcileFirst = reconcileFirst
+        self.uncertainFence = uncertainFence
+        self.holdBeforeFirstSend = holdBeforeFirstSend
     }
 
     func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
@@ -309,6 +392,27 @@ private actor MovementLocationFake: RouteWriteReconciling {
 
     func bindRouteLocation(udid: String) -> RouteLocationBinding {
         RouteLocationBinding(session: LocationSessionID(generation: generation, requestID: 0), usbDeviceID: 7)
+    }
+
+    func setRouteLocation(
+        _ coordinate: Coordinate, udid: String, binding: RouteLocationBinding,
+        continuing previousSession: LocationSessionID?, deliveryToken: RouteDeliveryToken,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> LocationSessionID? {
+        if holdBeforeFirstSend {
+            holdBeforeFirstSend = false
+            waitingToken = deliveryToken
+            await withCheckedContinuation { beforeSend = $0 }
+            waitingToken = nil
+        }
+        guard deliveryToken.startFrame({ 1 }) != nil else { return nil }
+        return try await setRouteLocation(coordinate, udid: udid, binding: binding,
+                                          continuing: previousSession, onSubmit: onSubmit)
+    }
+
+    func releaseBeforeSend() {
+        beforeSend?.resume()
+        beforeSend = nil
     }
 
     func setRouteLocation(
@@ -343,11 +447,11 @@ private actor MovementLocationFake: RouteWriteReconciling {
         if firstRequest != nil {
             await withCheckedContinuation { fenceWaiter = $0 }
         }
-        return .settled
+        return uncertainFence ? .locationUncertain : .settled
     }
 
     func reconcileLocationWrites(udid: String, binding: RouteLocationBinding) async -> RouteWriteSettlement {
-        _ = await fenceLocationWrites(udid: udid, binding: binding)
+        guard await fenceLocationWrites(udid: udid, binding: binding) == .settled else { return .locationUncertain }
         guard reconcileFirst, let first = calls.first else { return .settled(nil) }
         return .settled(.init(coordinate: first.coordinate, udid: first.udid, session: firstSession))
     }

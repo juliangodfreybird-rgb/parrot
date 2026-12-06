@@ -43,6 +43,10 @@ enum MovementGeodesy {
         )
     }
 
+    static func forwardDistance(from start: Coordinate, to end: Coordinate, heading: Double) -> Double {
+        distance(from: start, to: end) * cos((bearing(from: start, to: end) - heading) * radians)
+    }
+
     static func offset(from start: Coordinate, east: Double, north: Double) -> Coordinate {
         destination(from: start, bearing: atan2(east, north) / radians, distance: hypot(east, north))
     }
@@ -72,6 +76,33 @@ struct PathDistances {
             values.append(distance)
         }
         self.values = values
+    }
+
+    // Insert exact boundaries while preserving the original vertices and their indices.
+    func inserting(_ cuts: [Double], pointLimit: Int)
+        -> (path: [Coordinate], oldIndices: [Int], cutIndices: [Double: Int])? {
+        var path: [Coordinate] = []
+        var oldIndices: [Int] = []
+        var cutIndices: [Double: Int] = [:]
+        var nextCut = 0
+        for (index, coordinate) in points.enumerated() {
+            guard !Task.isCancelled else { return nil }
+            let distance = values[index]
+            while nextCut < cuts.count && cuts[nextCut] < distance - 1e-6 {
+                let cut = cuts[nextCut]
+                cutIndices[cut] = path.count
+                path.append(self.coordinate(at: cut))
+                nextCut += 1
+            }
+            while nextCut < cuts.count && cuts[nextCut] <= distance + 1e-6 {
+                cutIndices[cuts[nextCut]] = path.count
+                nextCut += 1
+            }
+            oldIndices.append(path.count)
+            path.append(coordinate)
+            guard path.count <= pointLimit else { return nil }
+        }
+        return (path, oldIndices, cutIndices)
     }
 
     func coordinate(at distance: Double) -> Coordinate {

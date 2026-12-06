@@ -2,6 +2,29 @@ import Darwin
 import Foundation
 import os
 
+struct RouteWriteNotSent: Error {}
+
+final class RouteDeliveryToken: Sendable {
+    private enum State { case pending, started, revoked }
+    private let state = OSAllocatedUnfairLock(initialState: State.pending)
+
+    var isRevoked: Bool { state.withLock { $0 == .revoked } }
+
+    func revoke() {
+        state.withLock { if $0 == .pending { $0 = .revoked } }
+    }
+
+    /// Keep revocation and the first nonblocking write in the same critical section.
+    func startFrame(_ write: () -> Int) -> Int? {
+        state.withLockUnchecked { state in
+            guard state != .revoked else { return nil }
+            let count = write()
+            if count > 0 { state = .started }
+            return count
+        }
+    }
+}
+
 /// All writes and the final close are serialized on a private queue.
 final class EngineWriter: Sendable {
     private let input: FileHandle
@@ -22,6 +45,7 @@ final class EngineWriter: Sendable {
     func enqueue(
         _ data: Data,
         deadline: ContinuousClock.Instant?,
+        deliveryToken: RouteDeliveryToken? = nil,
         completion: @escaping @Sendable (WriteOutcome) -> Void
     ) -> Bool {
         // Fences have no writer deadline or slot limit. Keeping them in wire order
@@ -29,7 +53,7 @@ final class EngineWriter: Sendable {
         if deadline != nil, slots.wait(timeout: .now()) != .success { return false }
         queue.async {
             defer { if deadline != nil { self.slots.signal() } }
-            let result = self.write(data, deadline: deadline)
+            let result = self.write(data, deadline: deadline, deliveryToken: deliveryToken)
             if case .failed = result { self.close() }
             completion(result)
         }
@@ -48,10 +72,12 @@ final class EngineWriter: Sendable {
     }
 
     enum WriteOutcome: Sendable {
-        case sent, expired, failed
+        case sent, notSent, expired, failed
     }
 
-    private func write(_ data: Data, deadline: ContinuousClock.Instant?) -> WriteOutcome {
+    private func write(
+        _ data: Data, deadline: ContinuousClock.Instant?, deliveryToken: RouteDeliveryToken?
+    ) -> WriteOutcome {
         let descriptor = input.fileDescriptor
         return data.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return .failed }
@@ -63,13 +89,25 @@ final class EngineWriter: Sendable {
                     return offset == 0 ? .expired : .failed
                 }
 
-                let written = Darwin.write(descriptor, base.advanced(by: offset), bytes.count - offset)
+                var writeError: Int32 = 0
+                let write = {
+                    let count = Darwin.write(descriptor, base.advanced(by: offset), bytes.count - offset)
+                    if count < 0 { writeError = errno }
+                    return count
+                }
+                let written: Int
+                if offset == 0, let deliveryToken {
+                    guard let count = deliveryToken.startFrame(write) else { return .notSent }
+                    written = count
+                } else {
+                    written = write()
+                }
                 if written > 0 {
                     offset += written
                     continue
                 }
-                if written == -1 && errno == EINTR { continue }
-                guard written == -1 && errno == EAGAIN else { return .failed }
+                if written == -1 && writeError == EINTR { continue }
+                guard written == -1 && writeError == EAGAIN else { return .failed }
 
                 // Poll in short intervals so shutdown can reclaim even a full pipe.
                 var writable = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)

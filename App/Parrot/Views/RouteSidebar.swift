@@ -115,7 +115,7 @@ struct RouteSidebar: View {
             ))
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                Text("To follow real roads and paths, Parrot sends your route points and travel mode to the Valhalla server at valhalla1.openstreetmap.de. It sends the calculated route shape back to the same server for speed limits and traffic controls. Choose straight lines to keep route planning on this Mac.")
+                Text("To follow real roads and paths, Parrot sends your route points and travel mode to the Valhalla server at valhalla1.openstreetmap.de. It sends the calculated route shape back to the same server for speed limits and traffic controls. OpenStreetMap’s Overpass service receives only the route’s rough area (a box around it) to look up stop signs. Choose straight lines to keep route planning on this Mac.")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
@@ -176,8 +176,8 @@ struct RouteSidebar: View {
 
     private var playbackControls: some View {
         VStack(alignment: .leading, spacing: 9) {
-            if let activeRoute = route.playingRoute {
-                RouteHUD(route: route, mode: activeRoute.mode)
+            if route.playingRoute != nil {
+                RouteHUD(model: model)
                 playbackProgress
                 HStack {
                     Button {
@@ -187,13 +187,7 @@ struct RouteSidebar: View {
                             .frame(maxWidth: .infinity)
                     }
                     .disabled(!route.canPauseOrResume)
-                    Button {
-                        Task { await model.stopRoute() }
-                    } label: {
-                        Label("Stop", systemImage: "stop.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .disabled(route.commandInProgress)
+                    RouteStopButton(model: model)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
@@ -204,16 +198,15 @@ struct RouteSidebar: View {
                 startControls
             }
 
+            if route.playingRoute == nil && model.showsRouteStop {
+                RouteStopButton(model: model)
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+            }
             if model.heldLocation != nil {
-                Button(role: .destructive) {
-                    Task { await model.restoreRealLocation() }
-                } label: {
-                    Label("Restore real location", systemImage: "arrow.uturn.backward")
-                        .frame(maxWidth: .infinity, minHeight: 20)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .disabled(model.restoreUnavailable != nil)
+                RouteRestoreButton(model: model)
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
             }
         }
     }

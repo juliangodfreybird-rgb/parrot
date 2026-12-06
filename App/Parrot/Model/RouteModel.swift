@@ -51,6 +51,7 @@ final class RouteModel {
     private var stateTask: Task<Void, Never>?
     private var sampleTask: Task<Void, Never>?
     private var fixTask: Task<Void, Never>?
+    private var onPhoneWriteUncertain: ((ParrotError) -> Void)?
     private var onPhoneFix: ((AcknowledgedRouteFix) -> Void)?
     private var forwardedFix: LocationSessionID?
     private var commandTask: Task<Void, Never>?
@@ -94,16 +95,20 @@ final class RouteModel {
 
     private(set) var playbackState: PlaybackState = .idle
     private(set) var phoneFixIsUncertain = false
-    var writeFenceIsUncertain: Bool {
-        if case let .failed(error) = playbackState { return error.code == "location_uncertain" }
-        return false
-    }
+    private(set) var failedPhoneRoute = false
     private(set) var playingRoute: PlannedRoute?
     private(set) var target: PlaybackTarget?
     private(set) var sample: MovementSample?
     private var hudContext: MovementHUDContext?
     var speedLimitSource: SpeedLimitSource? { sample.flatMap { hudContext?.speedLimitSource(for: $0) } }
-    var isStoppedAtRedLight: Bool { sample.map { hudContext?.isStoppedAtRedLight($0) == true } ?? false }
+    var isStoppedAtRedLight: Bool {
+        guard let sample, let hudContext else { return false }
+        return hudContext.isStoppedAtRedLight(sample)
+    }
+    var isStoppedAtStopSign: Bool {
+        guard let sample, let hudContext else { return false }
+        return hudContext.isStoppedAtStopSign(sample)
+    }
     private(set) var commandInProgress = false
 
     init(planner: (any RoutePlanner)?, player: (any RoutePlaying)?,
@@ -260,8 +265,10 @@ final class RouteModel {
         }
     }
 
-    func startListening(onPhoneFix: @escaping (AcknowledgedRouteFix) -> Void) {
+    func startListening(onPhoneWriteUncertain: ((ParrotError) -> Void)? = nil,
+                        onPhoneFix: @escaping (AcknowledgedRouteFix) -> Void) {
         guard let player, stateTask == nil else { return }
+        self.onPhoneWriteUncertain = onPhoneWriteUncertain
         self.onPhoneFix = onPhoneFix
         stateTask = Task { [weak self] in
             for await _ in player.stateUpdates {
@@ -354,9 +361,19 @@ final class RouteModel {
     }
 
     private func applyPlaybackState(_ state: PlaybackState) {
+        if case let .failed(error) = state {
+            if case .phone? = target {
+                failedPhoneRoute = true
+                phoneFixIsUncertain = true
+            }
+            if error.code == "location_uncertain" {
+                phoneFixIsUncertain = true
+                if playbackState != state { onPhoneWriteUncertain?(error) }
+            }
+        } else {
+            failedPhoneRoute = false
+        }
         playbackState = state
-        if case .failed = state, case .phone? = target { phoneFixIsUncertain = true }
-        if writeFenceIsUncertain { phoneFixIsUncertain = true }
         switch state {
         case .idle, .failed:
             pendingSettings = nil

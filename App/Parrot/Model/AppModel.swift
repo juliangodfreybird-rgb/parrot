@@ -151,6 +151,18 @@ final class AppModel {
         return nil
     }
 
+    var showsPhoneRouteRecovery: Bool {
+        guard routeRestoreLocation != nil else { return false }
+        if case .phone? = route.target { return true }
+        return route.failedPhoneRoute || locationUncertainty != nil || routeHeld.map { wasLost($0.session) } == true
+    }
+
+    var showsRouteStop: Bool { route.playingRoute != nil || showsPhoneRouteRecovery }
+
+    var canStopRoute: Bool {
+        showsRouteStop && !quitting && !spoofState.isBusy && !startingPhoneRoute && !route.commandInProgress
+    }
+
     var restoreUnavailable: String? {
         if quitting || spoofState.isBusy || startingPhoneRoute || route.commandInProgress {
             return "Wait for Parrot to finish changing your location."
@@ -161,12 +173,15 @@ final class AppModel {
 
     func startListening() {
         guard engineTask == nil, !quitting else { return }
-        route.startListening { [weak self] fix in
+        route.startListening(onPhoneWriteUncertain: { [weak self] error in
+            guard let self, routeRestoreLocation != nil else { return }
+            routeUncertainty = .needsClear(error)
+        }) { [weak self] fix in
             guard let self, let phone = routeRestoreLocation?.phone, phone.id == fix.udid else { return }
             let location = HeldLocation(pin: MapPin(coordinate: fix.coordinate, name: "Route position"), phone: phone)
             routeHeld = (location, fix.session)
             lastAcknowledgedLocation = location
-            if !wasLost(fix.session) { routeUncertainty = nil }
+            if case .clearSent = routeUncertainty, !wasLost(fix.session) { routeUncertainty = nil }
         }
         engineTask = Task { [weak self, locationService] in
             for await event in locationService.events {
@@ -300,7 +315,7 @@ final class AppModel {
         let location = HeldLocation(pin: pin, phone: phone)
         let previous = spoofState
         spoofState = .moving(location)
-        await stopPlayback()
+        await route.stop()
         guard !quitting else { return }
         do {
             try await sendPendingRouteClear(to: phone.id)
@@ -342,7 +357,7 @@ final class AppModel {
     func restoreRealLocation() async {
         guard restoreUnavailable == nil, let held = heldLocation else { return }
         spoofState = .restoring(held)
-        await stopPlayback()
+        await route.stop()
         guard !quitting else { return }
         do {
             if case .needsClear = routeUncertainty {
@@ -372,7 +387,7 @@ final class AppModel {
     func previewRoute() async {
         guard !quitting, !spoofState.isBusy, !startingPhoneRoute, route.canStart else { return }
         startListening()
-        if case .failed = route.playbackState { await stopPlayback() }
+        if case .failed = route.playbackState { await route.stop() }
         guard !quitting else { return }
         await route.start(target: .preview(timeScale: Double(route.previewSpeed.rawValue)))
     }
@@ -382,7 +397,7 @@ final class AppModel {
         startingPhoneRoute = true
         defer { startingPhoneRoute = false }
         startListening()
-        await stopPlayback()
+        await route.stop()
         guard !quitting else { return }
         do {
             try await sendPendingRouteClear(to: phone.id)
@@ -405,19 +420,8 @@ final class AppModel {
     }
 
     func stopRoute() async {
-        guard !quitting, !spoofState.isBusy, !startingPhoneRoute, !route.commandInProgress else { return }
-        await stopPlayback()
-    }
-
-    private func stopPlayback() async {
+        guard canStopRoute else { return }
         await route.stop()
-        rememberFenceUncertainty()
-    }
-
-    private func rememberFenceUncertainty() {
-        if case let .failed(error) = route.playbackState, error.code == "location_uncertain" {
-            routeUncertainty = .needsClear(error)
-        }
     }
 
     private func sendPendingRouteClear(to udid: String) async throws(ParrotError) {
@@ -433,7 +437,6 @@ final class AppModel {
         engineTask?.cancel()
         tunnelTask?.cancel()
         await route.shutdown()
-        rememberFenceUncertainty()
         let uncertain: Bool
         if case .needsClear = routeUncertainty { uncertain = true }
         else { uncertain = false }

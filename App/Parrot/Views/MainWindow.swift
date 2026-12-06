@@ -216,8 +216,8 @@ struct MainWindow: View {
                            previewPosition: route.previewPosition,
                            destination: mapDestination, onDropPin: dropPin)
         .overlay(alignment: .bottomLeading) {
-            if let activeRoute = route.playingRoute {
-                RouteHUD(route: route, mode: activeRoute.mode, compact: true)
+            if model.showsRouteStop {
+                RouteHUD(model: model, compact: true)
                     .fixedSize()
                     .shadow(color: .black.opacity(0.15), radius: 5, y: 2)
                     .padding(.leading, 12)

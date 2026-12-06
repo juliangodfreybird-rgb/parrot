@@ -48,6 +48,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     private let baseURL: URL
     private let session: URLSession
     private let usesMPH: Bool
+    private let stopSigns: OverpassStopSigns
 
     private static let routingSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -57,10 +58,12 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     }()
 
     public init(baseURL: URL = URL(string: "https://valhalla1.openstreetmap.de")!,
-                session: URLSession? = nil, locale: Locale = .current) {
+                session: URLSession? = nil, locale: Locale = .current,
+                overpassURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!) {
         self.baseURL = baseURL
         self.session = session ?? Self.routingSession
         usesMPH = locale.measurementSystem != .metric
+        stopSigns = OverpassStopSigns(url: overpassURL, session: session)
     }
 
     public func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
@@ -68,10 +71,15 @@ public struct ValhallaRoutePlanner: RoutePlanner {
         let trip = await fetchTrip(mode: mode, points: points)
         try checkPlanningCancellation()
         if let trip, let routed = try roadRoute(trip: trip, mode: mode, waypoints: points) {
-            let trace = await fetchTrace(mode: mode, shape: routed.shape)
+            async let trace = fetchTrace(mode: mode, shape: routed.shape)
+            async let stops = stopSigns.fetch(around: routed.shape)
+            let enriched = await trace?.enrich(routed.route, routedShape: routed.shape, usesMPH: usesMPH,
+                                               pointLimit: maximumRoutePoints)
+            let nodes = await stops
             try checkPlanningCancellation()
-            let route = trace?.enrich(routed.route, routedShape: routed.shape, usesMPH: usesMPH,
-                                      pointLimit: maximumRoutePoints) ?? routed.route
+            let route = StopSignMatching.insert(nodes, into: enriched?.route ?? routed.route,
+                                                traceEdges: enriched?.edges ?? [], roadSpan: routed.roadSpan,
+                                                pointLimit: maximumRoutePoints)
             try checkPlanningCancellation()
             return route
         }
@@ -116,7 +124,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
 
     private func roadRoute(
         trip: RouteResponse.Trip, mode: TravelMode, waypoints: [Coordinate]
-    ) throws(ParrotError) -> (route: PlannedRoute, shape: [Coordinate])? {
+    ) throws(ParrotError) -> (route: PlannedRoute, shape: [Coordinate], roadSpan: ClosedRange<Double>)? {
         guard trip.status == nil || trip.status == 0 else { return nil }
         var shape: [Coordinate] = []
         var segments: [RouteSegment] = []
@@ -151,7 +159,9 @@ public struct ValhallaRoutePlanner: RoutePlanner {
 
         // Preserve the routed geometry when Valhalla snaps a waypoint to a distant road.
         // A difference within polyline6 rounding precision needs no connector.
-        if MovementGeodesy.distance(from: start, to: first) <= 0.1 {
+        let snappedStart = MovementGeodesy.distance(from: start, to: first) <= 0.1
+        let snappedFinish = MovementGeodesy.distance(from: last, to: end) <= 0.1
+        if snappedStart {
             shape[0] = start
         } else {
             shape.insert(start, at: 0)
@@ -161,7 +171,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
                 segments[index].endIndex += 1
             }
         }
-        if MovementGeodesy.distance(from: last, to: end) <= 0.1 {
+        if snappedFinish {
             shape[shape.count - 1] = end
         } else {
             shape.append(end)
@@ -169,7 +179,9 @@ public struct ValhallaRoutePlanner: RoutePlanner {
 
         guard shape.count <= maximumRoutePoints else { return nil }
         let route = try makeRoute(mode: mode, waypoints: waypoints, shape: shape, segments: segments, source: .roads)
-        return (route, routedShape)
+        let startConnector = snappedStart ? 0 : MovementGeodesy.distance(from: start, to: first)
+        let endConnector = snappedFinish ? 0 : MovementGeodesy.distance(from: last, to: end)
+        return (route, routedShape, startConnector...max(startConnector, route.distanceMeters - endConnector))
     }
 }
 
@@ -242,7 +254,7 @@ private func makeRoute(
     )
 }
 
-private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+final class RejectRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void

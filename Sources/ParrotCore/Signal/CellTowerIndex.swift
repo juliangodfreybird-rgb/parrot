@@ -181,13 +181,21 @@ struct CellTowerIndex: Sendable {
 
         private var towers: [Tower] = []
         var towerCount: Int { towers.count }
+        private static let integerColumns = [2, 3, 4, 9, 10, 11, 12]
 
-        func appendCSVLine(_ line: some Collection<UInt8>, mcc: Int) {
+        func appendCSVLine(_ line: some Collection<UInt8>, mcc: Int) -> Bool {
             let fields = line.split(separator: 44, omittingEmptySubsequences: false)
-            guard fields.count >= 9, Int(String(decoding: fields[1], as: UTF8.self)) == mcc,
+            guard fields.count == 14, Int(String(decoding: fields[1], as: UTF8.self)) == mcc,
+                  let radioPrefix = fields[0].first, (65...90).contains(radioPrefix),
+                  fields[0].allSatisfy({ (65...90).contains($0) || (48...57).contains($0) }),
+                  Self.integerColumns.allSatisfy({ Self.isInteger(fields[$0]) }),
+                  fields[5].isEmpty || Self.isInteger(fields[5]),
                   let longitude = Double(String(decoding: fields[6], as: UTF8.self)),
                   let latitude = Double(String(decoding: fields[7], as: UTF8.self)),
-                  Coordinate(latitude: latitude, longitude: longitude).isValid else { return }
+                  Coordinate(latitude: latitude, longitude: longitude).isValid,
+                  let range = Int(String(decoding: fields[8], as: UTF8.self)),
+                  fields[13].isEmpty || Double(String(decoding: fields[13], as: UTF8.self))?.isFinite == true
+            else { return false }
             let radio: UInt32
             switch String(decoding: fields[0], as: UTF8.self) {
             case "GSM": radio = 1
@@ -197,7 +205,6 @@ struct CellTowerIndex: Sendable {
             case "NR": radio = 5
             default: radio = 0
             }
-            let range = Int(String(decoding: fields[8], as: UTF8.self)) ?? 0
             let packedLatitude = Int32((latitude * 1e6).rounded())
             let packedLongitude = Int32((longitude * 1e6).rounded())
             let row = CellTowerIndex.row(Double(packedLatitude) / 1e6)
@@ -208,6 +215,12 @@ struct CellTowerIndex: Sendable {
                 longitude: UInt32(bitPattern: packedLongitude),
                 radioAndRange: (radio << 24) | UInt32(min(0xFF_FFFF, max(0, range)))
             ))
+            return true
+        }
+
+        private static func isInteger(_ field: some Collection<UInt8>) -> Bool {
+            let digits = field.first == 45 ? field.dropFirst() : field[...]
+            return !digits.isEmpty && digits.allSatisfy { (48...57).contains($0) }
         }
 
         func write(to url: URL) throws {

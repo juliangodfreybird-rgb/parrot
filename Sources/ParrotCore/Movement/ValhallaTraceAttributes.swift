@@ -20,7 +20,7 @@ struct ValhallaTraceRequest: Encodable {
         let attributes = [
             "shape", "edge.begin_shape_index", "edge.end_shape_index", "edge.length",
             "edge.speed_limit", "edge.road_class", "edge.use", "edge.tunnel",
-            "edge.traffic_signal", "node.traffic_signal",
+            "edge.traffic_signal", "node.traffic_signal", "edge.forward",
         ]
     }
 
@@ -60,6 +60,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
         let stopSign: Bool?
         let endNode: Node?
         let targetPercentAlong: Double?
+        let forward: Bool?
         let postedKPH: Double?
         let unlimited: Bool
 
@@ -72,7 +73,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             case endNode = "end_node"
             case targetPercentAlong = "target_percent_along"
             case speedLimit = "speed_limit"
-            case length, use, tunnel
+            case length, use, tunnel, forward
         }
 
         init(from decoder: any Decoder) throws {
@@ -86,6 +87,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             trafficSignal = try values.decodeIfPresent(Bool.self, forKey: .trafficSignal)
             stopSign = try values.decodeIfPresent(Bool.self, forKey: .stopSign)
             endNode = try values.decodeIfPresent(Node.self, forKey: .endNode)
+            forward = try values.decodeIfPresent(Bool.self, forKey: .forward)
             targetPercentAlong = try values.decodeIfPresent(Double.self, forKey: .targetPercentAlong)
             postedKPH = try? values.decode(Double.self, forKey: .speedLimit)
             unlimited = (try? values.decode(String.self, forKey: .speedLimit)) == "unlimited"
@@ -149,22 +151,26 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
         ]
     }
 
-    let shape: String?
+    let shape: String
     let edges: [Edge]
 
-    func enrich(_ route: PlannedRoute, routedShape: [Coordinate], usesMPH: Bool, pointLimit: Int) -> PlannedRoute {
-        guard !edges.isEmpty, edges.count < pointLimit else { return route }
-        let matchedShape: [Coordinate]
-        if let shape {
-            guard let decoded = Polyline6.decode(shape), decoded.count >= 2 else { return route }
-            matchedShape = decoded
-        } else {
-            matchedShape = routedShape
+    struct MatchedEdge {
+        let start: Double
+        let end: Double
+        let forward: Bool?
+    }
+
+    func enrich(_ route: PlannedRoute, routedShape: [Coordinate], usesMPH: Bool,
+                pointLimit: Int) -> (route: PlannedRoute, edges: [MatchedEdge])? {
+        guard routedShape.count >= 2, !edges.isEmpty, edges.count < pointLimit,
+              let matchedShape = Polyline6.decode(shape, limit: pointLimit), matchedShape.count >= 2 else {
+            return nil
         }
+        let alignmentTolerance = 2.0
 
         let routedDistances = PathDistances(routedShape)
         let traceDistances = PathDistances(matchedShape)
-        guard routedDistances.length > 0, traceDistances.length > 0 else { return route }
+        guard routedDistances.length > 0, traceDistances.length > 0 else { return nil }
         let scale = routedDistances.length / traceDistances.length
         // The indices belong to the response shape. Check the geometry before mapping
         // by distance, which also handles different vertex spacing on the same road.
@@ -172,22 +178,22 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             guard abs(routedDistances.length - traceDistances.length) <= 3,
                   matchedShape.indices.allSatisfy({
                       MovementGeodesy.distance(from: matchedShape[$0], to:
-                          routedDistances.coordinate(at: traceDistances.values[$0] * scale)) <= 2
+                          routedDistances.coordinate(at: traceDistances.values[$0] * scale)) <= alignmentTolerance
                   }),
                   routedShape.indices.allSatisfy({
                       MovementGeodesy.distance(from: routedShape[$0], to:
-                          traceDistances.coordinate(at: routedDistances.values[$0] / scale)) <= 2
-                  }) else { return route }
+                          traceDistances.coordinate(at: routedDistances.values[$0] / scale)) <= alignmentTolerance
+                  }) else { return nil }
         }
 
-        guard let start = route.path.first, let finish = route.path.last else { return route }
+        guard let start = route.path.first, let finish = route.path.last else { return nil }
         let path = PathDistances(route.path)
         let snappedStart = MovementGeodesy.distance(from: start, to: routedShape[0]) <= 0.1
         let snappedFinish = MovementGeodesy.distance(from: finish, to: routedShape[routedShape.count - 1]) <= 0.1
         var nextPathIndex = 0
         var routedAnchors: [Double] = []
         for (index, point) in routedShape.enumerated() {
-            guard !Task.isCancelled else { return route }
+            guard !Task.isCancelled else { return nil }
             let anchor: Coordinate
             if index == 0, snappedStart {
                 anchor = start
@@ -196,11 +202,10 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             } else {
                 anchor = point
             }
-            guard let match = route.path[nextPathIndex...].firstIndex(of: anchor) else { return route }
+            guard let match = route.path[nextPathIndex...].firstIndex(of: anchor) else { return nil }
             routedAnchors.append(path.values[match])
             nextPathIndex = match + 1
         }
-        let offset = routedAnchors[0]
         var routedIndex = 0
         func distance(at index: Int) -> Double {
             let position = traceDistances.values[index] * scale
@@ -218,7 +223,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
         var ranges: [(start: Double, end: Double, edge: Edge)] = []
         var controls: [Double: TrafficControl.Kind] = [:]
         func addControl(_ kind: TrafficControl.Kind, before node: Double) {
-            let stopLine = max(offset, node - 4)
+            let stopLine = node - MovementTraffic.stopLineSetback
             guard stopLine > 0, stopLine < path.length else { return }
             if controls[stopLine] == nil || kind == .trafficSignal { controls[stopLine] = kind }
         }
@@ -227,11 +232,16 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
         for edge in edges {
             guard !Task.isCancelled, edge.beginShapeIndex >= previousEndIndex,
                   edge.endShapeIndex > edge.beginShapeIndex,
-                  edge.endShapeIndex < matchedShape.count else { return route }
+                  edge.endShapeIndex < matchedShape.count else { return nil }
             previousEndIndex = edge.endShapeIndex
             let begin = distance(at: edge.beginShapeIndex)
             let end = distance(at: edge.endShapeIndex)
-            if end > begin { ranges.append((begin, end, edge)) }
+            guard end > begin,
+                  MovementGeodesy.distance(from: matchedShape[edge.beginShapeIndex],
+                                           to: path.coordinate(at: begin)) <= alignmentTolerance,
+                  MovementGeodesy.distance(from: matchedShape[edge.endShapeIndex],
+                                           to: path.coordinate(at: end)) <= alignmentTolerance else { return nil }
+            ranges.append((begin, end, edge))
             if let control = edge.endControl { addControl(control, before: end) }
             if edge.use == "pedestrian_crossing", route.mode == .walk {
                 addControl(.pedestrianCrossing, before: begin)
@@ -239,29 +249,9 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
         }
 
         let cuts = Set(ranges.flatMap { [$0.start, $0.end] }).union(controls.keys).sorted()
+        guard let (cutPath, oldIndices, cutIndices) = path.inserting(cuts, pointLimit: pointLimit) else { return nil }
         var enriched = route
-        enriched.path = []
-        var oldIndices: [Int] = []
-        var cutIndices: [Double: Int] = [:]
-        var cutIndex = 0
-        for (index, coordinate) in route.path.enumerated() {
-            guard !Task.isCancelled else { return route }
-            let distance = path.values[index]
-            while cutIndex < cuts.count && cuts[cutIndex] < distance - 1e-6 {
-                let cut = cuts[cutIndex]
-                cutIndices[cut] = enriched.path.count
-                enriched.path.append(path.coordinate(at: cut))
-                cutIndex += 1
-            }
-            while cutIndex < cuts.count && cuts[cutIndex] <= distance + 1e-6 {
-                cutIndices[cuts[cutIndex]] = enriched.path.count
-                cutIndex += 1
-            }
-            oldIndices.append(enriched.path.count)
-            enriched.path.append(coordinate)
-        }
-        guard enriched.path.count <= pointLimit else { return route }
-
+        enriched.path = cutPath
         var rangeIndex = 0
         enriched.segments = []
         for segment in route.segments {
@@ -269,7 +259,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             let end = oldIndices[segment.endIndex]
             if cursor == end { continue }
             while cursor < end {
-                guard !Task.isCancelled else { return route }
+                guard !Task.isCancelled else { return nil }
                 var stretch = segment
                 stretch.startIndex = cursor
                 stretch.endIndex = end
@@ -296,7 +286,7 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
         enriched.trafficControls = controls.sorted { $0.key < $1.key }.compactMap { distance, kind in
             cutIndices[distance].map { TrafficControl(pathIndex: $0, kind: kind) }
         }
-        return enriched
+        return (enriched, ranges.map { MatchedEdge(start: $0.start, end: $0.end, forward: $0.edge.forward) })
     }
 }
 

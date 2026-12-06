@@ -5,7 +5,13 @@ public struct MovementHUDContext: Sendable {
     private let distance: Double
     private let retraces: Bool
     private let limits: [Limit]
-    private let signalLines: [Coordinate: [Double]]
+    private let outboundStops: [StopLine]
+    private let returnStops: [StopLine]
+
+    private struct StopLine: Sendable {
+        let position: Double
+        let kind: TrafficControl.Kind
+    }
 
     private struct Limit: Sendable {
         let end: Double
@@ -23,14 +29,24 @@ public struct MovementHUDContext: Sendable {
             guard segment.startIndex < segment.endIndex, path.values.indices.contains(segment.endIndex) else { return nil }
             return Limit(end: path.values[segment.endIndex], speed: segment.speedLimitMps, source: segment.speedLimitSource)
         }
-        var lines: [Coordinate: [Double]] = [:]
-        if route.mode == .drive {
-            for control in route.trafficControls where control.kind == .trafficSignal {
-                guard route.path.indices.contains(control.pathIndex) else { continue }
-                lines[route.path[control.pathIndex], default: []].append(path.values[control.pathIndex])
+        let rules = StopSignRule.rules(in: route)
+        var outbound: [StopLine] = []
+        var returning: [StopLine] = []
+        for control in route.trafficControls {
+            guard path.values.indices.contains(control.pathIndex),
+                  control.kind == .stopSign ? route.mode != .walk
+                      : control.kind == .trafficSignal && route.mode == .drive else { continue }
+            let rule = control.kind == .stopSign ? rules[control.pathIndex] ?? .both : .both
+            let line = path.values[control.pathIndex]
+            if rule.appliesOutbound {
+                outbound.append(StopLine(position: line, kind: control.kind))
+            }
+            if retraces, let line = rule.returnLine(storedLine: line, pathLength: path.length) {
+                returning.append(StopLine(position: line, kind: control.kind))
             }
         }
-        signalLines = lines
+        outboundStops = outbound
+        returnStops = returning
     }
 
     public func speedLimitSource(for sample: MovementSample) -> SpeedLimitSource? {
@@ -53,10 +69,23 @@ public struct MovementHUDContext: Sendable {
     }
 
     public func isStoppedAtRedLight(_ sample: MovementSample) -> Bool {
-        guard !sample.finished, sample.speedMps == 0, sample.distanceCoveredMeters > 0,
-              let positions = signalLines[sample.onPath] else { return false }
-        let distanceAlongRoute = position(for: sample).distance
-        return positions.contains { abs($0 - distanceAlongRoute) < 1e-5 }
+        isStopped(sample, at: .trafficSignal)
+    }
+
+    public func isStoppedAtStopSign(_ sample: MovementSample) -> Bool {
+        isStopped(sample, at: .stopSign)
+    }
+
+    public func isStoppedAtRedLight(_ sample: MovementSample, on route: PlannedRoute,
+                                    repeatMode: RepeatMode) -> Bool {
+        MovementHUDContext(route: route, repeatMode: repeatMode).isStoppedAtRedLight(sample)
+    }
+
+    private func isStopped(_ sample: MovementSample, at kind: TrafficControl.Kind) -> Bool {
+        guard !sample.finished, sample.speedMps == 0, sample.distanceCoveredMeters > 0 else { return false }
+        let position = position(for: sample)
+        let lines = position.reversed ? returnStops : outboundStops
+        return lines.contains { $0.kind == kind && abs($0.position - position.distance) < 1e-5 }
     }
 
     private func position(for sample: MovementSample) -> (distance: Double, reversed: Bool) {

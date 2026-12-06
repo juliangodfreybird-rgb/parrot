@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Testing
+import zlib
 @testable import ParrotCore
 
 struct SignalStoreTests {
@@ -105,6 +106,56 @@ struct SignalStoreTests {
         }
     }
 
+    private static let towerHeader = "radio,mcc,net,area,cell,unit,lon,lat,range,samples,changeable,created,updated,averageSignal"
+    private static let tower235 = "LTE,235,10,42,0,,-179.999,40,500,10,1,0,0,-80"
+
+    @Test(arguments: ["header", "columns", "field", "wrong-mcc", "invalid-share"])
+    func rejectsInvalidCSVAndKeepsTheInstalledIndex(_ defect: String) async throws {
+        try await withStore { store, stub, directory in
+            try await store.setToken(stub.token)
+            try await store.download(countryCode: "GB") { _ in }
+            let installed = await store.installedCountries()
+            let file = directory.appending(path: "GB.towers")
+            let original = try Data(contentsOf: file)
+            let wrongMCC = Self.tower235.replacingOccurrences(of: ",235,", with: ",234,")
+            var header = Self.towerHeader
+            var rows = Array(repeating: Self.tower235, count: 100)
+            switch defect {
+            case "header": header = header.replacingOccurrences(of: "lon,lat", with: "lat,lon")
+            case "columns": rows[0] = "\(Self.tower235),extra"
+            case "field": rows[0] = Self.tower235.replacingOccurrences(of: ",42,", with: ",invalid,")
+            case "wrong-mcc": rows[0] = wrongMCC
+            default:
+                rows[50] = wrongMCC
+                rows[99] = "truncated"
+            }
+            let replacement = try gzip(([header] + rows).joined(separator: "\n"))
+            stub.set(.http(200, replacement), for: "235.csv.gz")
+
+            do throws(ParrotError) {
+                try await store.download(countryCode: "GB") { _ in }
+                Issue.record("Expected the invalid CSV to be rejected.")
+            } catch {
+                #expect(error.code == "tower_invalid_export")
+            }
+            #expect(stub.files == ["234.csv.gz", "235.csv.gz", "234.csv.gz", "235.csv.gz"])
+            #expect(await store.installedCountries() == installed)
+            #expect(try Data(contentsOf: file) == original)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["GB.towers"])
+        }
+    }
+
+    @Test func acceptsOnePercentInvalidRowsAfterTheInitialRows() async throws {
+        try await withStore { store, stub, _ in
+            try await store.setToken(stub.token)
+            let rows = Array(repeating: Self.tower235, count: 99) + ["truncated"]
+            let csv = (["\u{FEFF}\(Self.towerHeader)"] + rows).joined(separator: "\r\n")
+            stub.set(.http(200, try gzip(csv)), for: "235.csv.gz")
+            try await store.download(countryCode: "GB") { _ in }
+            #expect(await store.installedCountries().first?.towerCount == 111)
+        }
+    }
+
     @Test(arguments: [
         TowerExportLimits(compressedBytes: 376),
         TowerExportLimits(decompressedBytes: 904),
@@ -119,7 +170,8 @@ struct SignalStoreTests {
             let original = try Data(contentsOf: file)
             // Two gzip members arrive without a declared length or a completion signal.
             let fixture = TowerStub.fixture234
-            let chunks = [Data(fixture.prefix(5)), Data(fixture.dropFirst(5)), fixture]
+            let moreRows = (0..<40).map { "LTE,234,10,42,\($0),0,-0.1,51.5,500,10,1,0,0,-80\n" }.joined()
+            let chunks = [Data(fixture.prefix(5)), Data(fixture.dropFirst(5)), try gzip(moreRows)]
             stub.set(.stream(chunks), for: "234.csv.gz")
 
             do throws(ParrotError) {
@@ -174,6 +226,27 @@ struct SignalStoreTests {
             directory: directory, session: stub.session, tokenStorage: MemoryTokenStorage(), limits: limits
         )
         try await test(store, stub, directory)
+    }
+
+    private func gzip(_ csv: String) throws -> Data {
+        var stream = z_stream()
+        let initialized = deflateInit2_(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16,
+                                       8, Z_DEFAULT_STRATEGY, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        try #require(initialized == Z_OK)
+        defer { deflateEnd(&stream) }
+        var source = Array(csv.utf8)
+        var compressed = [UInt8](repeating: 0, count: Int(deflateBound(&stream, UInt(source.count))))
+        let result = source.withUnsafeMutableBufferPointer { input in
+            compressed.withUnsafeMutableBufferPointer { output in
+                stream.next_in = input.baseAddress
+                stream.avail_in = UInt32(input.count)
+                stream.next_out = output.baseAddress
+                stream.avail_out = UInt32(output.count)
+                return deflate(&stream, Z_FINISH)
+            }
+        }
+        try #require(result == Z_STREAM_END)
+        return Data(compressed.prefix(Int(stream.total_out)))
     }
 }
 

@@ -3,28 +3,41 @@ import ParrotCore
 import SwiftUI
 
 struct RouteHUD: View {
-    let route: RouteModel
-    let mode: TravelMode
+    let model: AppModel
     var compact = false
+
+    private var route: RouteModel { model.route }
 
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 8 : 12) {
-            HStack(spacing: 12) {
-                speedReadout
-                Divider().frame(height: 28)
-                signalReadout
+            if let mode = route.playingRoute?.mode {
+                HStack(spacing: 12) {
+                    speedReadout(mode: mode)
+                    Divider().frame(height: 28)
+                    signalReadout
+                }
+                if mode == .drive, route.isStoppedAtRedLight {
+                    Label("Red light", systemImage: "circle.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.red)
+                } else if route.isStoppedAtStopSign {
+                    Label("Stop sign", systemImage: "octagon.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.red)
+                }
+                if route.advancedControls {
+                    Divider()
+                    HStack(alignment: .top, spacing: 14) {
+                        percentControl
+                        Spacer(minLength: 0)
+                        signalControl
+                    }
+                }
             }
-            if mode == .drive, route.isStoppedAtRedLight {
-                Label("Red light", systemImage: "circle.fill")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.red)
-            }
-            if route.advancedControls {
-                Divider()
-                HStack(alignment: .top, spacing: 14) {
-                    percentControl
-                    Spacer(minLength: 0)
-                    signalControl
+            if compact && model.showsPhoneRouteRecovery {
+                HStack {
+                    RouteStopButton(model: model)
+                    RouteRestoreButton(model: model)
                 }
             }
         }
@@ -37,7 +50,7 @@ struct RouteHUD: View {
         }
     }
 
-    private var speedReadout: some View {
+    private func speedReadout(mode: TravelMode) -> some View {
         HStack(spacing: 8) {
             if mode == .drive {
                 if let limit = route.sample?.speedLimitMps {
@@ -162,6 +175,34 @@ struct RouteHUD: View {
         RoundedRectangle(cornerRadius: 1.25)
             .opacity(filled ? 1 : 0.23)
             .frame(width: 5, height: CGFloat(3 + bar.rawValue * 3))
+    }
+}
+
+struct RouteStopButton: View {
+    let model: AppModel
+
+    var body: some View {
+        Button {
+            Task { await model.stopRoute() }
+        } label: {
+            Label("Stop", systemImage: "stop.fill")
+                .frame(maxWidth: .infinity)
+        }
+        .disabled(!model.canStopRoute)
+    }
+}
+
+struct RouteRestoreButton: View {
+    let model: AppModel
+
+    var body: some View {
+        Button(role: .destructive) {
+            Task { await model.restoreRealLocation() }
+        } label: {
+            Label("Restore real location", systemImage: "arrow.uturn.backward")
+                .frame(maxWidth: .infinity)
+        }
+        .disabled(model.restoreUnavailable != nil)
     }
 }
 

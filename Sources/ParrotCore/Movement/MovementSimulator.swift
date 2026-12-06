@@ -3,6 +3,8 @@ import Foundation
 public struct MovementSimulator: Sendable {
     private static let stepsPerSecond = 20
     private static let step = 1.0 / Double(stepsPerSecond)
+    private static let stopWobbleTaper = 16.0
+    private static let bendWobbleBlend = 12.0
 
     private struct Motion {
         var position = 0.0
@@ -13,6 +15,17 @@ public struct MovementSimulator: Sendable {
         var pass: UInt64 = 0
         var nextControl = 0
         var waitRemaining = 0.0
+        var lastStopDistance: Double?
+    }
+
+    private struct DrivingStop {
+        let line: Coordinate
+        let heading: Double
+        let remaining: Double
+
+        func forwardDistance(to coordinate: Coordinate) -> Double {
+            MovementGeodesy.forwardDistance(from: line, to: coordinate, heading: heading)
+        }
     }
 
     private var settings: MovementSettings
@@ -55,11 +68,15 @@ public struct MovementSimulator: Sendable {
         let cruiseLimit = route.mode.defaultSpeedMps * 1.09
         var legs: [MovementTrack.Leg] = []
         var boundaries = [0]
+        var pathDistances = [0.0]
         let segments = route.segments.sorted { $0.startIndex < $1.startIndex }
         var segmentIndex = 0
         var passLength = 0.0
         for index in path.indices.dropLast() {
-            defer { boundaries.append(legs.count) }
+            defer {
+                boundaries.append(legs.count)
+                pathDistances.append(passLength)
+            }
             let a = path[index]
             let b = path[index + 1]
             guard a.isValid, b.isValid else { continue }
@@ -84,7 +101,12 @@ public struct MovementSimulator: Sendable {
             passLength += length
         }
 
-        var controlsAtBoundary: [Int: TrafficControl.Kind] = [:]
+        let seamLength = MovementGeodesy.distance(from: end, to: start)
+        let closed = settings.repeatMode == .loop && !legs.isEmpty && seamLength <= 30
+        let retraces = settings.repeatMode != .once && !closed && !legs.isEmpty
+        let stopRules = StopSignRule.rules(in: route)
+        var controlsAtBoundary: [Int: MovementTraffic.Control] = [:]
+        var returnLines: [Double: MovementTraffic.Control] = [:]
         for control in route.trafficControls {
             guard boundaries.indices.contains(control.pathIndex) else { continue }
             switch (mode, control.kind) {
@@ -92,13 +114,17 @@ public struct MovementSimulator: Sendable {
                 continue
             default: break
             }
+            let rule = control.kind == .stopSign ? stopRules[control.pathIndex] ?? .both : .both
+            let behavior = MovementTraffic.Control(kind: control.kind, isAllWay: rule.isAllWay)
             let boundary = boundaries[control.pathIndex]
-            if controlsAtBoundary[boundary] == nil || control.kind == .trafficSignal {
-                controlsAtBoundary[boundary] = control.kind
+            if rule.appliesOutbound, controlsAtBoundary[boundary] == nil || control.kind == .trafficSignal {
+                controlsAtBoundary[boundary] = behavior
+            }
+            if retraces, let line = rule.returnLine(storedLine: pathDistances[control.pathIndex], pathLength: passLength),
+               returnLines[line] == nil || control.kind == .trafficSignal {
+                returnLines[line] = behavior
             }
         }
-        let seamLength = MovementGeodesy.distance(from: end, to: start)
-        let closed = settings.repeatMode == .loop && !legs.isEmpty && seamLength <= 30
         // Close nearby endpoints with a short connector so repeating never teleports.
         // Open loops retrace their path before starting another forward pass.
         if closed && seamLength > 0 {
@@ -108,11 +134,11 @@ public struct MovementSimulator: Sendable {
             legs: legs, mode: route.mode, deceleration: deceleration, closed: closed, passLength: passLength,
             speedMultiplier: speedMultiplier, controlsAtBoundary: controlsAtBoundary
         )
-        if settings.repeatMode != .once && !closed && !legs.isEmpty {
+        if retraces {
+            let approach = forward.returnApproach(lines: returnLines)
             reverse = MovementTrack(
-                legs: legs.reversed().map(\.reversed), mode: route.mode, deceleration: deceleration,
-                closed: false, passLength: passLength, speedMultiplier: speedMultiplier,
-                controlsAtBoundary: Dictionary(uniqueKeysWithValues: controlsAtBoundary.map { (legs.count - $0.key, $0.value) })
+                legs: approach.legs, mode: route.mode, deceleration: deceleration, closed: false,
+                passLength: passLength, speedMultiplier: speedMultiplier, controlsAtBoundary: approach.controlsAtBoundary
             )
         } else {
             reverse = nil
@@ -239,6 +265,7 @@ public struct MovementSimulator: Sendable {
                     if decision.wait > 0 {
                         motion.speed = 0
                         motion.waitRemaining = decision.wait
+                        motion.lastStopDistance = motion.distance
                     }
                 }
             }
@@ -291,6 +318,8 @@ public struct MovementSimulator: Sendable {
                 let speed: Double
                 if decision.wait > 0 {
                     speed = 0
+                } else if let target = decision.speedMps {
+                    speed = target
                 } else if let fraction = decision.speedFraction {
                     speed = preferredSpeed(on: track.edges[control.endEdgeIndex].leg, variation: variation) * fraction
                 } else {
@@ -327,27 +356,89 @@ public struct MovementSimulator: Sendable {
             ? edge.leg.arrivalHeading : MovementGeodesy.bearing(from: onPath, to: edge.leg.end)
     }
 
-    private func reportedCoordinate(at onPath: Coordinate, heading: Double, noise: Noise) -> Coordinate {
+    private func drivingStop(for motion: Motion) -> DrivingStop? {
+        guard mode == .drive, !motion.finished else { return nil }
+        let track = motion.reversed ? (reverse ?? forward) : forward
+
+        func stop(at control: MovementTraffic, remaining: Double) -> DrivingStop {
+            let leg = track.edges[control.endEdgeIndex].leg
+            return DrivingStop(line: leg.end, heading: leg.arrivalHeading, remaining: remaining)
+        }
+
+        if motion.waitRemaining > 0 {
+            return stop(at: track.controls[motion.nextControl - 1], remaining: 0)
+        }
+        func upcoming(from index: Int, offset: Double, pass: UInt64) -> DrivingStop? {
+            for control in track.controls[index...] {
+                let remaining = control.distance + offset - motion.position
+                if remaining >= Self.stopWobbleTaper { break }
+                if control.decision(mode: mode, seed: trafficSeed, pass: pass).wait > 0 {
+                    return stop(at: control, remaining: remaining)
+                }
+            }
+            return nil
+        }
+        if let next = upcoming(from: motion.nextControl, offset: 0, pass: motion.pass) { return next }
+        if track.closed, track.length - motion.position < Self.stopWobbleTaper {
+            return upcoming(from: 0, offset: track.length, pass: motion.pass &+ 1)
+        }
+        return nil
+    }
+
+    private static func smoothstep(_ value: Double) -> Double {
+        let t = min(1, max(0, value))
+        return t * t * (3 - 2 * t)
+    }
+
+    private func reportedCoordinate(at onPath: Coordinate, heading: Double, noise: Noise,
+                                    motion: Motion, edge: MovementTrack.Edge?, stop: DrivingStop?) -> Coordinate {
         guard settings.gpsWobble else { return onPath }
         let multiplier = signal.wobbleMultiplier
         let east = noise.east * multiplier
         let north = noise.north * multiplier
         guard mode == .drive else { return MovementGeodesy.offset(from: onPath, east: east, north: north) }
+        guard let edge else {
+            let scale = min(1, 3 / hypot(east, north))
+            return MovementGeodesy.offset(from: onPath, east: east * scale, north: north * scale)
+        }
 
         let radians = heading * .pi / 180
         let headingEast = sin(radians)
         let headingNorth = cos(radians)
-        let along = min(8, max(-8, east * headingEast + north * headingNorth))
+        let distanceSinceStop = motion.lastStopDistance.map { motion.distance - $0 } ?? .infinity
+        let distanceToStop = stop?.remaining ?? .infinity
+        let taper = Self.smoothstep(min(distanceSinceStop, distanceToStop) / Self.stopWobbleTaper)
+        let along = min(8, max(-8, east * headingEast + north * headingNorth)) * taper
         let across = min(3, max(-3, east * headingNorth - north * headingEast))
-        return MovementGeodesy.offset(from: onPath, east: along * headingEast + across * headingNorth,
-                                     north: along * headingNorth - across * headingEast)
+
+        // Blend towards the same three-metre offset at either side of a bend.
+        // Both offsets satisfy the lane cap in the current heading.
+        let entryDistance = edge.bendsAtStart ? motion.position - edge.startDistance : .infinity
+        let exitDistance = edge.bendsAtEnd ? edge.endDistance - motion.position : .infinity
+        let roadWeight = Self.smoothstep(min(entryDistance, exitDistance) / Self.bendWobbleBlend)
+        let bendWeight = (1 - roadWeight) * min(1, 3 / hypot(east, north)) * taper
+        var offsetEast = roadWeight * (along * headingEast + across * headingNorth) + bendWeight * east
+        var offsetNorth = roadWeight * (along * headingNorth - across * headingEast) + bendWeight * north
+
+        if let stop {
+            let approach = stop.heading * .pi / 180
+            let forwardOffset = offsetEast * sin(approach) + offsetNorth * cos(approach)
+            let clearance = max(0, -stop.forwardDistance(to: onPath))
+            if forwardOffset > clearance {
+                let scale = clearance / forwardOffset
+                offsetEast *= scale
+                offsetNorth *= scale
+            }
+        }
+        return MovementGeodesy.offset(from: onPath, east: offsetEast, north: offsetNorth)
     }
 
     private mutating func updateSignal(at tick: Int) {
         let edge = edge(for: motion)
         signal.advance(to: tick, setting: settings.signal, estimate: edge?.leg.segment?.signalEstimate)
         let onPath = coordinate(for: motion, edge: edge)
-        let fix = reportedCoordinate(at: onPath, heading: heading(for: motion, at: onPath, edge: edge), noise: noise)
+        let fix = reportedCoordinate(at: onPath, heading: heading(for: motion, at: onPath, edge: edge), noise: noise,
+                                     motion: motion, edge: edge, stop: drivingStop(for: motion))
         signal.captureFix(at: tick, coordinate: fix)
     }
 
@@ -357,9 +448,14 @@ public struct MovementSimulator: Sendable {
         let heading = heading(for: motion, at: onPath, edge: edge)
         let progress = motion.finished ? 1 : edge.map { _ in min(1, motion.position / forward.passLength) } ?? 0
 
-        let held = signal.heldFix(at: elapsed)
+        let stop = drivingStop(for: motion)
+        var held = signal.heldFix(at: elapsed)
+        if let stop, let fix = held, stop.forwardDistance(to: fix) > 1e-6 {
+            held = nil
+        }
         return MovementSample(
-            onPath: onPath, reported: held ?? reportedCoordinate(at: onPath, heading: heading, noise: noise),
+            onPath: onPath, reported: held ?? reportedCoordinate(at: onPath, heading: heading, noise: noise,
+                                                                 motion: motion, edge: edge, stop: stop),
             speedMps: motion.speed, headingDegrees: heading, progress: progress,
             distanceCoveredMeters: motion.distance, elapsed: elapsed, finished: motion.finished,
             speedLimitMps: edge?.leg.segment?.speedLimitMps, signalLevel: signal.level, lagging: held != nil

@@ -14,7 +14,16 @@ protocol RouteWriteReconciling: LocationService {
     func reconcileLocationWrites(udid: String, binding: RouteLocationBinding) async -> RouteWriteSettlement
 }
 
-public final class EngineLocationService: RouteWriteReconciling {
+protocol RevocableRouteWriting: LocationService {
+    /// Returns nil if the frame was revoked before its first byte was written.
+    func setRouteLocation(
+        _ coordinate: Coordinate, udid: String, binding: RouteLocationBinding,
+        continuing previousSession: LocationSessionID?, deliveryToken: RouteDeliveryToken,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> LocationSessionID?
+}
+
+public final class EngineLocationService: RouteWriteReconciling, RevocableRouteWriting {
     private let client: EngineClient
 
     public init(engineDirectory: URL? = nil) {
@@ -53,7 +62,11 @@ public final class EngineLocationService: RouteWriteReconciling {
     }
 
     public func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
-        try await sendLocation(.setLocation, coordinate, udid: udid)
+        do {
+            return try await sendLocation(.setLocation, coordinate, udid: udid)
+        } catch {
+            throw Self.parrotError(error)
+        }
     }
 
     public func bindRouteLocation(udid: String) async throws(ParrotError) -> RouteLocationBinding {
@@ -72,31 +85,48 @@ public final class EngineLocationService: RouteWriteReconciling {
         continuing previousSession: LocationSessionID?,
         onSubmit: @escaping @Sendable (LocationSessionID) -> Void
     ) async throws(ParrotError) -> LocationSessionID {
-        try await sendLocation(.setRouteLocation, coordinate, udid: udid, continuing: previousSession,
-                               binding: binding, onSubmit: onSubmit)
+        do {
+            return try await sendLocation(.setRouteLocation, coordinate, udid: udid, continuing: previousSession,
+                                          binding: binding, onSubmit: onSubmit)
+        } catch {
+            throw Self.parrotError(error)
+        }
+    }
+
+    func setRouteLocation(
+        _ coordinate: Coordinate, udid: String, binding: RouteLocationBinding,
+        continuing previousSession: LocationSessionID?, deliveryToken: RouteDeliveryToken,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> LocationSessionID? {
+        do {
+            return try await sendLocation(.setRouteLocation, coordinate, udid: udid, continuing: previousSession,
+                                          binding: binding, deliveryToken: deliveryToken, onSubmit: onSubmit)
+        } catch is RouteWriteNotSent {
+            return nil
+        } catch {
+            throw Self.parrotError(error)
+        }
     }
 
     private func sendLocation(
         _ command: EngineCommand, _ coordinate: Coordinate, udid: String,
         continuing previousSession: LocationSessionID? = nil,
         binding: RouteLocationBinding? = nil,
+        deliveryToken: RouteDeliveryToken? = nil,
         onSubmit: (@Sendable (LocationSessionID) -> Void)? = nil
-    ) async throws(ParrotError) -> LocationSessionID {
+    ) async throws -> LocationSessionID {
         guard coordinate.isValid else {
             throw ParrotError(
                 code: "invalid_coordinates",
                 message: "Enter a latitude from -90 to 90 and a longitude from -180 to 180."
             )
         }
-        do {
-            let (_, session): (EmptyResult, LocationSessionID) = try await client.requestWithSession(
-                command, udid: udid, lat: coordinate.latitude, lon: coordinate.longitude,
-                deadline: .now + .seconds(30), continuing: previousSession, binding: binding, onSubmit: onSubmit
-            )
-            return session
-        } catch {
-            throw Self.parrotError(error)
-        }
+        let (_, session): (EmptyResult, LocationSessionID) = try await client.requestWithSession(
+            command, udid: udid, lat: coordinate.latitude, lon: coordinate.longitude,
+            deadline: .now + .seconds(30), continuing: previousSession, binding: binding,
+            deliveryToken: deliveryToken, onSubmit: onSubmit
+        )
+        return session
     }
 
     public func fenceLocationWrites(udid: String, binding: RouteLocationBinding) async -> LocationWriteFence {

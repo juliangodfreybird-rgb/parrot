@@ -50,6 +50,7 @@ public actor EngineClient {
     private struct RouteWrite {
         let udid: String
         let coordinate: Coordinate?
+        let deliveryToken: RouteDeliveryToken?
         var acknowledged = false
     }
 
@@ -65,7 +66,7 @@ public actor EngineClient {
     private var shutdownDeadline: ContinuousClock.Instant?
     private var nextID = 0
     private var pending: [Int: Pending] = [:]
-    private var timedOutRouteWrites: [Int: RouteWrite] = [:]
+    private var unconfirmedRouteWrites: [Int: RouteWrite] = [:]
 
     public init(
         engineDirectory: URL? = nil,
@@ -119,8 +120,10 @@ public actor EngineClient {
         progress: (@Sendable (Double?) -> Void)? = nil,
         continuing previousSession: LocationSessionID? = nil,
         binding: RouteLocationBinding? = nil,
+        deliveryToken: RouteDeliveryToken? = nil,
         onSubmit: (@Sendable (LocationSessionID) -> Void)? = nil
     ) async throws -> (Payload, LocationSessionID) {
+        if deliveryToken?.isRevoked == true { throw RouteWriteNotSent() }
         let (seconds, attoseconds) = ContinuousClock.now.duration(to: deadline).components
         let epochMilliseconds = Date().timeIntervalSince1970 * 1_000
         let timeoutMilliseconds = Double(seconds) * 1_000 + Double(attoseconds) / 1e15
@@ -141,10 +144,14 @@ public actor EngineClient {
         guard self.helper?.id == helper.id else { throw EngineClientError.stopped }
         if command == .setRouteLocation, let udid, let binding,
            let fenced = fencedBindings[udid.lowercased()], binding.session.requestID <= fenced {
+            if let deliveryToken {
+                deliveryToken.revoke()
+                throw RouteWriteNotSent()
+            }
             throw CancellationError()
         }
         guard isFence || pending.count < 32 else { throw EngineClientError.busy }
-        if command == .setRouteLocation, pending.count + timedOutRouteWrites.count >= 32 {
+        if command == .setRouteLocation, pending.count + unconfirmedRouteWrites.count >= 32 {
             throw EngineClientError.busy
         }
 
@@ -165,7 +172,7 @@ public actor EngineClient {
         let routeWrite: RouteWrite?
         if command == .setRouteLocation, let udid {
             let coordinate = lat.flatMap { latitude in lon.map { Coordinate(latitude: latitude, longitude: $0) } }
-            routeWrite = RouteWrite(udid: udid, coordinate: coordinate)
+            routeWrite = RouteWrite(udid: udid, coordinate: coordinate, deliveryToken: deliveryToken)
         } else {
             routeWrite = nil
         }
@@ -190,22 +197,27 @@ public actor EngineClient {
                     routeWrite: routeWrite
                 )
 
-                if !helper.writer.enqueue(frame, deadline: isFence ? nil : deadline, completion: { [weak self] outcome in
+                let enqueued = helper.writer.enqueue(frame, deadline: isFence ? nil : deadline,
+                                                     deliveryToken: deliveryToken) { [weak self] outcome in
                     switch outcome {
                     case .sent:
                         break
+                    case .notSent:
+                        Task { await self?.fail(id, helperID: helper.id, error: RouteWriteNotSent()) }
                     case .expired:
                         Task { await self?.fail(id, helperID: helper.id, error: EngineClientError.timeout(command)) }
                     case .failed:
                         Task { await self?.connectionFailed(helperID: helper.id, error: .stopped) }
                     }
-                }) {
-                    fail(id, helperID: helper.id, error: EngineClientError.busy)
-                } else {
+                }
+                if enqueued {
                     onSubmit?(session)
+                } else {
+                    fail(id, helperID: helper.id, error: EngineClientError.busy)
                 }
             }
         } onCancel: {
+            deliveryToken?.revoke()
             // A submitted route write can still be acknowledged before the fence.
             if command != .setRouteLocation && !isFence {
                 Task { await self.fail(id, helperID: helper.id, error: CancellationError()) }
@@ -226,6 +238,14 @@ public actor EngineClient {
         if helper?.id == helperID {
             let key = udid.lowercased()
             fencedBindings[key] = max(fencedBindings[key] ?? 0, binding.session.requestID)
+            for request in pending.values where request.helperID == helperID {
+                if let write = request.routeWrite, write.udid.caseInsensitiveCompare(udid) == .orderedSame {
+                    write.deliveryToken?.revoke()
+                }
+            }
+            for write in unconfirmedRouteWrites.values where write.udid.caseInsensitiveCompare(udid) == .orderedSame {
+                write.deliveryToken?.revoke()
+            }
         }
         let result: WriteFenceResult
         let fence: LocationSessionID
@@ -256,18 +276,19 @@ public actor EngineClient {
         for (id, _) in discarded {
             fail(id, helperID: fence.generation, error: CancellationError())
         }
-        let expiredIDs = timedOutRouteWrites.keys.filter { id in
-            id < fence.requestID && timedOutRouteWrites[id]?.udid.caseInsensitiveCompare(udid) == .orderedSame
+        let failedIDs = unconfirmedRouteWrites.keys.filter { id in
+            id < fence.requestID && unconfirmedRouteWrites[id]?.udid.caseInsensitiveCompare(udid) == .orderedSame
         }
-        for id in expiredIDs {
-            unconfirmed[id] = timedOutRouteWrites.removeValue(forKey: id)
+        for id in failedIDs {
+            unconfirmed[id] = unconfirmedRouteWrites.removeValue(forKey: id)
         }
         guard !result.locationUncertain else { return .locationUncertain }
 
         let applied = result.lastAppliedRequestID
         guard applied.map({ $0 > 0 && $0 < fence.requestID }) ?? true else { return .locationUncertain }
         if let applied, let write = unconfirmed[applied] {
-            guard applied > binding.session.requestID, let coordinate = write.coordinate,
+            guard applied > binding.session.requestID, write.deliveryToken?.isRevoked != true,
+                  let coordinate = write.coordinate,
                   !unconfirmed.contains(where: { $0.key > applied && $0.value.acknowledged }) else {
                 return .locationUncertain
             }
@@ -276,9 +297,11 @@ public actor EngineClient {
                 session: LocationSessionID(generation: helperID, requestID: applied)
             ))
         }
-        // An older (or absent) applied ID proves a timed-out write did not take effect.
+        // An older (or absent) applied ID proves an unconfirmed write did not take effect.
         // A newer unknown ID cannot be associated with a confirmed route coordinate.
-        guard !unconfirmed.contains(where: { id, write in write.acknowledged || applied.map { $0 > id } == true })
+        guard !unconfirmed.contains(where: { id, write in
+            write.acknowledged || (write.deliveryToken?.isRevoked != true && applied.map { $0 > id } == true)
+        })
         else { return .locationUncertain }
         return .settled(nil)
     }
@@ -409,7 +432,7 @@ public actor EngineClient {
                     pending.removeValue(forKey: id)
                     request.timer.cancel()
                 } else {
-                    timedOutRouteWrites[id]?.acknowledged = true
+                    unconfirmedRouteWrites[id]?.acknowledged = true
                 }
             case .failure(let id, let error):
                 fail(id, helperID: helperID, error: error)
@@ -432,8 +455,17 @@ public actor EngineClient {
         guard let request = pending[id], request.helperID == helperID else { return }
         pending.removeValue(forKey: id)
         request.timer.cancel()
-        if let routeWrite = request.routeWrite, case EngineClientError.timeout = error {
-            timedOutRouteWrites[id] = routeWrite
+        if let routeWrite = request.routeWrite {
+            if routeWrite.deliveryToken?.isRevoked == true {
+                request.fail(RouteWriteNotSent())
+                return
+            }
+            switch error {
+            case EngineClientError.timeout, is EngineFailure:
+                unconfirmedRouteWrites[id] = routeWrite
+            default:
+                break
+            }
         }
         request.fail(error)
     }
@@ -456,7 +488,7 @@ public actor EngineClient {
         _ helper: Helper, error: EngineClientError, deadline: ContinuousClock.Instant
     ) {
         self.helper = nil
-        timedOutRouteWrites.removeAll()
+        unconfirmedRouteWrites.removeAll()
         helper.writer.close()
         for id in Array(pending.keys) {
             fail(id, helperID: helper.id, error: error)

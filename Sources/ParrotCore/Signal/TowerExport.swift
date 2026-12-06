@@ -33,25 +33,27 @@ final class TowerExport {
         decompressedBytes += count
     }
 
-    func append(_ line: some Collection<UInt8>, mcc: Int) throws {
-        guard !line.isEmpty else { return }
+    func countRecord() throws {
         guard records < limits.records else { throw Self.tooLarge }
         records += 1
-        builder.appendCSVLine(line, mcc: mcc)
     }
 }
 
 /// Inflates and checks gzip members as they arrive. Only decoded tower fields can reach the index file.
 final class TowerArchiveParser {
     private static let rowLimit = 8_192
+    private static let header = Array("radio,mcc,net,area,cell,unit,lon,lat,range,samples,changeable,created,updated,averageSignal".utf8)
+    private static let requiredCleanRows = 16
     // zlib keeps the address of its stream between calls.
     private let stream: UnsafeMutablePointer<z_stream>
     private let export: TowerExport
     private let mcc: Int
-    private let initialCount: Int
     private var output = [UInt8](repeating: 0, count: 64 * 1024)
     private var pending = [UInt8]()
     private var ended = false
+    private var sawHeader = false
+    private var records = 0
+    private var invalidRecords = 0
 
     init(export: TowerExport, mcc: Int) throws {
         let stream = UnsafeMutablePointer<z_stream>.allocate(capacity: 1)
@@ -65,7 +67,6 @@ final class TowerArchiveParser {
         self.stream = stream
         self.export = export
         self.mcc = mcc
-        initialCount = export.builder.towerCount
     }
 
     deinit {
@@ -110,8 +111,28 @@ final class TowerArchiveParser {
 
     func finish() throws {
         guard ended else { throw CellTowerIndex.invalidExport }
-        try export.append(pending[...], mcc: mcc)
-        guard export.builder.towerCount > initialCount else { throw CellTowerIndex.invalidExport }
+        if !pending.isEmpty { try appendRow(pending[...]) }
+        guard sawHeader, records > 0, invalidRecords <= records / 100 else {
+            throw CellTowerIndex.invalidExport
+        }
+    }
+
+    private func appendRow(_ bytes: some BidirectionalCollection<UInt8>) throws {
+        let row = bytes.last == 13 ? bytes.dropLast() : bytes[...]
+        try export.countRecord()
+        if !sawHeader {
+            let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
+            let header = row.starts(with: bom) ? row.dropFirst(bom.count) : row
+            guard header.elementsEqual(Self.header) else { throw CellTowerIndex.invalidExport }
+            sawHeader = true
+            return
+        }
+
+        records += 1
+        if !export.builder.appendCSVLine(row, mcc: mcc) {
+            guard records > Self.requiredCleanRows else { throw CellTowerIndex.invalidExport }
+            invalidRecords += 1
+        }
     }
 
     private func parse(_ bytes: Slice<UnsafeBufferPointer<UInt8>>) throws {
@@ -120,10 +141,10 @@ final class TowerArchiveParser {
             let row = bytes[start..<newline]
             guard pending.count + row.count <= Self.rowLimit else { throw CellTowerIndex.invalidExport }
             if pending.isEmpty {
-                try export.append(row, mcc: mcc)
+                try appendRow(row)
             } else {
                 pending.append(contentsOf: row)
-                try export.append(pending[...], mcc: mcc)
+                try appendRow(pending[...])
                 pending.removeAll(keepingCapacity: true)
             }
             start = newline + 1

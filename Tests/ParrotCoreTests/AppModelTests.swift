@@ -1,5 +1,5 @@
 import Foundation
-import ParrotCore
+@testable import ParrotCore
 import Testing
 @testable import ParrotAppModel
 
@@ -188,6 +188,7 @@ import Testing
         #expect(model.confirmedLocation == nil)
         #expect(model.phoneLocationMarker == nil)
         #expect(model.restoreUnavailable == nil)
+        #expect(model.showsPhoneRouteRecovery && model.canStopRoute)
 
         let initial = try #require(await service.routeWrites.first)
         await service.acknowledgeRouteWrite()
@@ -219,15 +220,57 @@ import Testing
         try await waitForRouteWrites(1, service: service)
         let session = try #require(await service.routeWrites.first?.session)
         await model.toggleRoutePause()
+        #expect(model.route.playbackState == .paused(.phone(udid: first.udid)))
+        #expect(model.showsPhoneRouteRecovery && model.canStopRoute)
         await service.emit(.engineStopped(generation: session.generation))
         try await waitUntil {
             if case .failed = model.route.playbackState { return true }
             return false
         }
         #expect(!model.route.canPauseOrResume)
+        #expect(model.showsPhoneRouteRecovery && model.canStopRoute)
         #expect(model.confirmedLocation == nil)
         #expect(model.restoreUnavailable == nil)
         await service.acknowledgeRouteWrite(success: false)
+        await model.restoreRealLocation()
+        #expect(await service.clearTargets == [first.udid])
+    }
+
+    @Test func autoFencedWriteFailureKeepsBothRouteActionsAvailable() async throws {
+        let (model, service, _) = try await makeModel()
+        try await startRoute(model)
+        try await waitForRouteWrites(1, service: service)
+        await service.failNextFence()
+        await service.acknowledgeRouteWrite(success: false)
+        try await waitUntil { model.locationUncertainty?.code == "location_uncertain" }
+        #expect(model.route.playingRoute == nil)
+        #expect(model.showsPhoneRouteRecovery && model.canStopRoute)
+        #expect(model.restoreUnavailable == nil)
+
+        await model.stopRoute()
+        #expect(model.showsPhoneRouteRecovery && model.canStopRoute)
+        #expect(model.restoreUnavailable == nil)
+        #expect(await service.clearTargets.isEmpty)
+
+        await model.restoreRealLocation()
+        #expect(model.locationUncertainty == AppModel.restoreUnconfirmed)
+        #expect(model.showsPhoneRouteRecovery && model.canStopRoute)
+        await model.restoreRealLocation()
+        #expect(await service.clearTargets == [first.udid, first.udid])
+        #expect(!model.showsPhoneRouteRecovery && !model.showsRouteStop)
+    }
+
+    @Test func finishedPhoneRouteKeepsBothRouteActionsAvailable() async throws {
+        let (model, service, _) = try await makeModel()
+        let end = MapPin(coordinate: Coordinate(latitude: 1.000_000_01, longitude: 2), name: "Nearby")
+        try await startRoute(model, end: end)
+        try await waitForRouteWrites(1, service: service)
+        await service.acknowledgeRouteWrite()
+        try await waitUntil { model.route.playbackState == .finished(.phone(udid: first.udid)) }
+        #expect(model.showsPhoneRouteRecovery && model.canStopRoute)
+        #expect(model.restoreUnavailable == nil)
+        // Release any queued final fix before restoring.
+        await service.failNextFence()
         await model.restoreRealLocation()
         #expect(await service.clearTargets == [first.udid])
     }
@@ -249,6 +292,32 @@ import Testing
         #expect(await planner.requests == 0)
         #expect(await service.routeWrites.isEmpty)
         await model.stopRoute()
+    }
+
+    @Test func stopSignLookupRequiresTheRealRoadsChoice() async throws {
+        let end = Coordinate(latitude: 1, longitude: 2.001)
+        let shape = Polyline6.encode([pin.coordinate, end])
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"\(shape)"}]}}
+            """))
+        let (model, _, _) = try await makeModel(planner: stub.planner)
+        model.route.add(pin)
+        model.route.add(MapPin(coordinate: end, name: "End"))
+        #expect(model.route.followRealRoads == nil)
+        #expect(stub.allRequests.isEmpty)
+
+        model.route.chooseRealRoads(false)
+        try await waitUntil { model.route.canStart }
+        #expect(model.route.plannedRoute?.source == .straightLine)
+        #expect(stub.allRequests.isEmpty)
+
+        model.route.chooseRealRoads(true)
+        try await waitUntil { model.route.plannedRoute?.source == .roads }
+        #expect(stub.overpassRequests.count == 1)
+
+        model.route.chooseRealRoads(false)
+        try await waitUntil { model.route.plannedRoute?.source == .straightLine }
+        #expect(stub.overpassRequests.count == 1)
     }
 
     @Test func uncertainFenceKeepsRestoreAvailableAfterTheRestoreWasSent() async throws {
@@ -336,10 +405,10 @@ import Testing
         #expect(model.restoreUnavailable == nil)
     }
 
-    private func startRoute(_ model: AppModel) async throws {
+    private func startRoute(_ model: AppModel, end: MapPin? = nil) async throws {
         model.route.chooseRealRoads(false)
         model.route.add(pin)
-        model.route.add(MapPin(coordinate: Coordinate(latitude: 1.01, longitude: 2), name: "End"))
+        model.route.add(end ?? MapPin(coordinate: Coordinate(latitude: 1.01, longitude: 2), name: "End"))
         try await waitUntil { model.route.canStart }
         await model.startPhoneRoute()
     }

@@ -281,6 +281,32 @@ struct MovementSimulatorTests {
         #expect(maxAlong > 4)
     }
 
+    @Test func drivingWobbleBlendsAcrossARightAngleCorner() {
+        let start = Coordinate(latitude: 0, longitude: 0)
+        let corner = MovementGeodesy.offset(from: start, east: 160, north: 0)
+        let end = MovementGeodesy.offset(from: corner, east: 0, north: 160)
+        let route = movementTestRoute(mode: .drive, path: [start, corner, end])
+        var largestJump = 0.0
+        var freshCornerCrossings = 0
+        for seed in 0..<16 {
+            var simulator = MovementSimulator(route: route, settings: .init(signal: .manual(.four)), seed: UInt64(seed))
+            var previous = simulator.advance(by: 0)
+            while previous.distanceCoveredMeters < 173 {
+                let sample = simulator.advance(by: 0.05)
+                if sample.distanceCoveredMeters > 147, !previous.lagging, !sample.lagging {
+                    largestJump = max(largestJump, MovementGeodesy.distance(from: previous.reported, to: sample.reported))
+                    let crossTrack = MovementGeodesy.forwardDistance(from: sample.onPath, to: sample.reported,
+                                                                     heading: sample.headingDegrees + 90)
+                    #expect(abs(crossTrack) <= 3.000_01)
+                    if previous.headingDegrees > 45 && sample.headingDegrees < 45 { freshCornerCrossings += 1 }
+                }
+                previous = sample
+            }
+        }
+        #expect(freshCornerCrossings >= 12)
+        #expect(largestJump < 2)
+    }
+
     @Test func tickSizeDoesNotChangeTheSimulation() {
         let route = movementTestRoute(mode: .drive, meters: 260)
         let settings = MovementSettings(repeatMode: .backAndForth)

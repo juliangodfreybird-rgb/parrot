@@ -172,6 +172,29 @@ import Testing
         }
     }
 
+    @Test func reconcilesAFailedReplyWhenTheFenceReportsTheWriteApplied() async throws {
+        try await withHelper { client, _ in
+            let udid = "fence-after-error"
+            let binding = try await bind(client, udid: udid)
+            let coordinate = Coordinate(latitude: 10, longitude: 20)
+            let (submissions, submitted) = AsyncStream<LocationSessionID>.makeStream()
+            defer { submitted.finish() }
+            do {
+                let _: (Echo, LocationSessionID) = try await client.requestWithSession(
+                    .setRouteLocation, udid: udid, lat: coordinate.latitude, lon: coordinate.longitude,
+                    deadline: .now + .seconds(3), binding: binding, onSubmit: { submitted.yield($0) }
+                )
+                Issue.record("Expected a failed route reply.")
+            } catch let error as EngineFailure {
+                #expect(error.code == "timed_out")
+            }
+            var iterator = submissions.makeAsyncIterator()
+            let session = try #require(await iterator.next())
+            #expect(await client.reconcileLocationWrites(udid: udid, binding: binding) ==
+                    .settled(.init(coordinate: coordinate, udid: udid, session: session)))
+        }
+    }
+
     @Test func fenceBypassesTheFullPendingQueue() async throws {
         try await withHelper { client, _ in
             let binding = try await bind(client, udid: "echo")
@@ -184,6 +207,59 @@ import Testing
                 )
                 Issue.record("The fenced binding must reject later writes.")
             } catch is CancellationError {}
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func revocationDropsAQueuedRouteFrameWhileTheHelperIsNotReading(_ revokeWithFence: Bool) async throws {
+        try await withHelper { client, directory in
+            let udid = "revocable"
+            let binding = try await bind(client, udid: udid)
+            let _: Echo = try await client.request(.ping, udid: "pause-reader", timeout: .seconds(3))
+            let resume = directory.appendingPathComponent("resume-reading")
+            defer { try? Data().write(to: resume) }
+            // The helper is paused and these frames exceed the pipe's capacity.
+            try await withQueuedPings(client, count: 16, udid: String(repeating: "x", count: 12_000)) {
+                let token = RouteDeliveryToken()
+                let (submissions, submitted) = AsyncStream<Bool>.makeStream()
+                let write = Task {
+                    do {
+                        let _: (Echo, LocationSessionID) = try await client.requestWithSession(
+                            .setRouteLocation, udid: udid, lat: 10, lon: 20,
+                            deadline: .now + .seconds(5), binding: binding, deliveryToken: token,
+                            onSubmit: { _ in submitted.yield(true) }
+                        )
+                    } catch {
+                        submitted.yield(false)
+                        throw error
+                    }
+                }
+                defer { submitted.finish() }
+                var iterator = submissions.makeAsyncIterator()
+                try #require(await iterator.next() == true)
+
+                let fence: Task<RouteWriteSettlement, Never>?
+                if revokeWithFence {
+                    fence = Task { await client.reconcileLocationWrites(udid: udid, binding: binding) }
+                    let deadline = ContinuousClock.now + .seconds(2)
+                    while !token.isRevoked && ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(5))
+                    }
+                } else {
+                    fence = nil
+                    token.revoke()
+                }
+                #expect(token.isRevoked)
+                try Data().write(to: resume)
+                do {
+                    try await write.value
+                    Issue.record("Expected a revoked route write to return without sending a frame.")
+                } catch is RouteWriteNotSent {}
+
+                if let fence { #expect(await fence.value == .settled(nil)) }
+                let _: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+                #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("route-frame-seen").path))
+            }
         }
     }
 
@@ -230,9 +306,21 @@ import Testing
     private func withFullQueue(
         _ client: EngineClient, udid: String, run: () async throws -> Void
     ) async throws {
+        try await withQueuedPings(client, count: 32, udid: udid) {
+            do {
+                let _: Echo = try await client.request(.ping, udid: "echo")
+                Issue.record("The normal request queue should be full.")
+            } catch EngineClientError.busy {}
+            try await run()
+        }
+    }
+
+    private func withQueuedPings(
+        _ client: EngineClient, count: Int, udid: String, run: () async throws -> Void
+    ) async throws {
         let (submissions, submitted) = AsyncStream<Bool>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for _ in 0..<32 {
+            for _ in 0..<count {
                 group.addTask {
                     do {
                         let _: (Echo, LocationSessionID) = try await client.requestWithSession(
@@ -246,11 +334,7 @@ import Testing
             }
             defer { group.cancelAll() }
             var iterator = submissions.makeAsyncIterator()
-            for _ in 0..<32 { try #require(await iterator.next() == true) }
-            do {
-                let _: Echo = try await client.request(.ping, udid: "echo")
-                Issue.record("The normal request queue should be full.")
-            } catch EngineClientError.busy {}
+            for _ in 0..<count { try #require(await iterator.next() == true) }
             try await run()
         }
     }
@@ -432,6 +516,14 @@ import Testing
                 break
             elif request["cmd"] == "bind_route_location":
                 send({"id": request["id"], "ok": True, "data": {"usb_device_id": 7}})
+            elif mode == "pause-reader":
+                echo(request)
+                deadline = time.monotonic() + 6
+                while not Path("resume-reading").exists() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+            elif request["cmd"] == "set_route_location" and mode == "revocable":
+                Path("route-frame-seen").touch()
+                echo(request)
             elif mode == "die-now":
                 os._exit(9)
             elif mode in {"first", "second"}:
@@ -441,13 +533,17 @@ import Testing
                     echo({"id": -1, "udid": "unsolicited reply"})
                     for item in reversed(paired_requests):
                         echo(item)
-            elif request["cmd"] == "set_route_location" and mode in {"fence-applied", "fence-discarded", "fence-id-only", "fence-inconsistent"}:
+            elif request["cmd"] == "set_route_location" and mode in {"fence-applied", "fence-discarded", "fence-id-only", "fence-inconsistent", "fence-after-error"}:
                 assert request["usb_device_id"] == 7
                 route_write = request
+                if mode == "fence-after-error":
+                    send({"id": request["id"], "ok": False, "error": {
+                        "code": "timed_out", "message": "The test write failed."
+                    }})
             elif request["cmd"] == "fence_location_writes":
                 if mode in {"fence-applied", "fence-inconsistent"}:
                     echo(route_write)
-                applied = route_write["id"] if mode in {"fence-applied", "fence-id-only"} else None
+                applied = route_write["id"] if mode in {"fence-applied", "fence-id-only", "fence-after-error"} else None
                 if block_reply:
                     Path("fence-seen").touch()
                     stall()

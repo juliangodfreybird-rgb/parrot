@@ -214,6 +214,53 @@ struct MovementPlannerTests {
         #expect(route.trafficControls.isEmpty)
     }
 
+    @Test func invalidTraceGeometryKeepsTheOriginalRoadRoute() async throws {
+        let routeShape = Polyline6.encode([start, through, join, end])
+        let shiftedShape = Polyline6.encode([start, through, join, end].map {
+            Coordinate(latitude: $0.latitude + 0.0001, longitude: $0.longitude)
+        })
+        let routeResponse = PlannerStub.Response.http(200, """
+            {"trip":{"legs":[{"shape":"\(routeShape)","maneuvers":[
+                {"begin_shape_index":0,"end_shape_index":3,"length":0.12,"time":10}
+            ]}]}}
+            """)
+        let baselineStub = PlannerStub(routeResponse)
+        let baseline = try await baselineStub.planner.plan(mode: .drive, waypoints: [start, end])
+        #expect(baselineStub.requests.map { $0.url?.path } == ["/route", "/trace_attributes"])
+        #expect(baseline.source == .roads)
+        let edge = """
+            {"begin_shape_index":0,"end_shape_index":1,"speed_limit":82,"traffic_signal":true}
+            """
+        let outside = """
+            {"begin_shape_index":1,"end_shape_index":4,"speed_limit":90}
+            """
+        let overlapping = """
+            {"begin_shape_index":0,"end_shape_index":2,"speed_limit":90}
+            """
+        for trace in [
+            """
+            {"edges":[\(edge)]}
+            """,
+            """
+            {"shape":"??_","edges":[\(edge)]}
+            """,
+            """
+            {"shape":"\(shiftedShape)","edges":[\(edge)]}
+            """,
+            """
+            {"shape":"\(routeShape)","edges":[\(edge),\(outside)]}
+            """,
+            """
+            {"shape":"\(routeShape)","edges":[\(edge),\(overlapping)]}
+            """,
+        ] {
+            let stub = PlannerStub(routeResponse, trace: .http(200, trace))
+            let result = try await stub.planner.plan(mode: .drive, waypoints: [start, end])
+            #expect(stub.requests.map { $0.url?.path } == ["/route", "/trace_attributes"])
+            #expect(result == baseline)
+        }
+    }
+
     @Test(arguments: [TravelMode.walk, .drive])
     func fallsBackWithoutRetryingOnNetworkAndRoutingFailures(_ mode: TravelMode) async throws {
         for response in [PlannerStub.Response.networkError, .http(503, ""), .http(200, #"{"trip":{"legs":[]}}"#),
@@ -348,30 +395,35 @@ struct MovementPlannerTests {
     }
 
     private func requestBody(_ request: URLRequest) throws -> [String: Any] {
-        var data = request.httpBody ?? Data()
-        if let stream = request.httpBodyStream {
-            stream.open()
-            defer { stream.close() }
-            var buffer = [UInt8](repeating: 0, count: 1_024)
-            while true {
-                let count = stream.read(&buffer, maxLength: buffer.count)
-                if count == 0 { break }
-                if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeRawData) }
-                data.append(contentsOf: buffer.prefix(count))
-            }
-        }
+        let data = try recordedRequestBody(request)
         return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
     private func checkSpacing(_ path: [Coordinate]) {
         #expect(zip(path, path.dropFirst()).allSatisfy {
-            MovementGeodesy.distance(from: $0, to: $1) <= 10.000_001
+            MovementGeodesy.distance(from: $0.0, to: $0.1) <= 10.000_001
         })
     }
 }
 
-private final class PlannerStub {
-    enum Response {
+func recordedRequestBody(_ request: URLRequest) throws -> Data {
+    var data = request.httpBody ?? Data()
+    if let stream = request.httpBodyStream {
+        stream.open()
+        defer { stream.close() }
+        var buffer = [UInt8](repeating: 0, count: 1_024)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count == 0 { break }
+            if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeRawData) }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+    }
+    return data
+}
+
+final class PlannerStub: Sendable {
+    enum Response: Sendable {
         case http(Int, String)
         case networkError
         case timeout
@@ -380,11 +432,12 @@ private final class PlannerStub {
     private let host = UUID().uuidString.lowercased() + ".invalid"
     private let session: URLSession
 
-    init(_ response: Response, trace: Response = .http(404, "")) {
+    init(_ response: Response, trace: Response = .http(404, ""),
+         overpass: Response = .http(200, #"{"elements":[]}"#)) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubURLProtocol.self]
         session = URLSession(configuration: configuration)
-        StubURLProtocol.registry.register(response, trace: trace, for: host)
+        StubURLProtocol.registry.register(response, trace: trace, overpass: overpass, for: host)
     }
 
     deinit {
@@ -395,10 +448,13 @@ private final class PlannerStub {
     var planner: ValhallaRoutePlanner { planner(locale: .current) }
 
     func planner(locale: Locale) -> ValhallaRoutePlanner {
-        ValhallaRoutePlanner(baseURL: URL(string: "https://\(host)")!, session: session, locale: locale)
+        ValhallaRoutePlanner(baseURL: URL(string: "https://\(host)")!, session: session, locale: locale,
+                             overpassURL: URL(string: "https://\(host)/api/interpreter")!)
     }
 
-    var requests: [URLRequest] { StubURLProtocol.registry.requests(for: host) }
+    var allRequests: [URLRequest] { StubURLProtocol.registry.requests(for: host) }
+    var requests: [URLRequest] { allRequests.filter { $0.url?.path != "/api/interpreter" } }
+    var overpassRequests: [URLRequest] { allRequests.filter { $0.url?.path == "/api/interpreter" } }
 }
 
 private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
@@ -406,11 +462,13 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
 
     final class Registry: @unchecked Sendable {
         private let lock = NSLock()
-        private var responses: [String: (route: PlannerStub.Response, trace: PlannerStub.Response)] = [:]
+        private var responses: [String: (route: PlannerStub.Response, trace: PlannerStub.Response,
+                                         overpass: PlannerStub.Response)] = [:]
         private var recorded: [String: [URLRequest]] = [:]
 
-        func register(_ route: PlannerStub.Response, trace: PlannerStub.Response, for host: String) {
-            lock.withLock { responses[host] = (route, trace) }
+        func register(_ route: PlannerStub.Response, trace: PlannerStub.Response,
+                      overpass: PlannerStub.Response, for host: String) {
+            lock.withLock { responses[host] = (route, trace, overpass) }
         }
 
         func remove(_ host: String) {
@@ -427,7 +485,12 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
         func response(for request: URLRequest, host: String) -> PlannerStub.Response? {
             lock.withLock {
                 recorded[host, default: []].append(request)
-                return request.url?.path == "/trace_attributes" ? responses[host]?.trace : responses[host]?.route
+                switch request.url?.path {
+                case "/route": return responses[host]?.route
+                case "/trace_attributes": return responses[host]?.trace
+                case "/api/interpreter": return responses[host]?.overpass
+                default: return nil
+                }
             }
         }
     }
