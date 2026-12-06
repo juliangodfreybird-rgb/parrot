@@ -88,7 +88,8 @@ struct OverpassStopSigns: Sendable {
         self.session = session ?? Self.session
     }
 
-    func fetch(around shape: [Coordinate], isAllowed: @Sendable () -> Bool) async -> [Node] {
+    func fetch(around shape: [Coordinate], ticket: RoutePlanningConsent.Ticket?,
+               isAllowed: @Sendable () -> Bool) async -> [Node] {
         guard !Task.isCancelled else { return [] }
         var length = 0.0
         for (start, end) in zip(shape, shape.dropFirst()) {
@@ -119,8 +120,7 @@ struct OverpassStopSigns: Sendable {
         request.httpBody = Data("data=\(encoded)".utf8)
 
         do {
-            guard !Task.isCancelled, isAllowed() else { return [] }
-            let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
+            let (data, response) = try await session.roadData(for: request, ticket: ticket, isAllowed: isAllowed)
             guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
             let result = try JSONDecoder().decode(Response.self, from: data)
             guard result.remark == nil else { return [] }

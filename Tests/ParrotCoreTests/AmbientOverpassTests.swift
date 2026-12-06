@@ -1,32 +1,16 @@
 import Foundation
-import os
 import Testing
 @testable import ParrotCore
 
-/// Revocable permission for testing the transport in isolation.
-final class TestStreetConsent: Sendable {
-    private struct State {
-        var allowed: Bool
-        var generation = 0
-    }
-    private let state: OSAllocatedUnfairLock<State>
-
-    init(_ allowed: Bool = true) { state = OSAllocatedUnfairLock(initialState: State(allowed: allowed)) }
-
-    func setAllowed(_ allowed: Bool) {
-        state.withLock {
-            if $0.allowed && !allowed { $0.generation += 1 }
-            $0.allowed = allowed
-        }
-    }
-
-    func permission() -> OverpassStreets.Permission? {
-        guard let generation = state.withLock({ $0.allowed ? $0.generation : nil }) else { return nil }
-        return { self.state.withLock { $0.allowed && $0.generation == generation } }
+extension RoutePlanningConsent {
+    static func streetTestConsent(_ allowed: Bool = true) -> RoutePlanningConsent {
+        let consent = RoutePlanningConsent()
+        consent.setAllowed(allowed)
+        return consent
     }
 
     func source(_ transport: @escaping OverpassStreets.Transport) -> OverpassStreets {
-        OverpassStreets(permission: permission, transport: transport)
+        OverpassStreets(consent: self, transport: transport)
     }
 }
 
@@ -86,7 +70,7 @@ struct AmbientOverpassTests {
     @Test(arguments: [TravelMode.walk, .bike])
     func makesOneBoundedModeSpecificRequestAndDiscardsDisallowedAndOutsideEdges(mode: TravelMode) async throws {
         let transport = StreetTransportFake()
-        let lookup = try #require(TestStreetConsent().source(transport.load).lookup())
+        let lookup = try #require(RoutePlanningConsent.streetTestConsent().source(transport.load).lookup())
         let area = StreetRequest(center: wanderCenter, radius: 150, mode: mode)
         let graph = try #require(await lookup.fetch(area))
         let requests = await transport.requests
@@ -106,7 +90,7 @@ struct AmbientOverpassTests {
     }
 
     @Test func offAndRevokedBeforeDispatchNeverReachTransport() async throws {
-        let consent = TestStreetConsent(false)
+        let consent = RoutePlanningConsent.streetTestConsent(false)
         let transport = StreetTransportFake()
         let source = consent.source(transport.load)
         #expect(source.lookup() == nil)
@@ -120,7 +104,7 @@ struct AmbientOverpassTests {
     }
 
     @Test func revokingAnInFlightRequestCancelsTransportAndDiscardsItsResponse() async throws {
-        let consent = TestStreetConsent()
+        let consent = RoutePlanningConsent.streetTestConsent()
         let started = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let cancelled = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let source = consent.source { request in

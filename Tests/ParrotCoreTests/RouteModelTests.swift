@@ -1,7 +1,7 @@
 import Foundation
-import ParrotCore
 import Testing
 @testable import ParrotAppModel
+@testable import ParrotCore
 
 @MainActor
 struct RouteModelTests {
@@ -36,6 +36,23 @@ struct RouteModelTests {
         try await waitForRoute(model)
         #expect(model.plannedRoute?.source == .straightLine)
         #expect(await planner.requests == 1)
+    }
+
+    @Test func roadToggleSynchronouslyInvalidatesSharedTickets() throws {
+        let consent = RoutePlanningConsent()
+        let defaults = MemoryDefaults()
+        let model = RouteModel(planner: nil, player: nil, defaults: defaults, consent: consent)
+        #expect(consent.capture() == nil)
+        model.chooseRealRoads(true)
+        let ticket = try #require(consent.capture())
+        #expect(ticket.check())
+
+        model.chooseRealRoads(false)
+        #expect(!ticket.check())
+        #expect(consent.capture() == nil)
+        model.chooseRealRoads(true)
+        #expect(!ticket.check())
+        #expect(consent.capture()?.check() == true)
     }
 
     @Test func revokingRoadConsentCancelsRouteAndWanderPlans() async throws {

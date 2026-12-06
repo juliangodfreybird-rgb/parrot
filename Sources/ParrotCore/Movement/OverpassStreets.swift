@@ -7,7 +7,6 @@ struct StreetLookup: Sendable {
 
 /// One bounded Overpass query for a town Wander session.
 public struct OverpassStreets: Sendable {
-    typealias Permission = @Sendable () -> Bool
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
     private static let maxNodes = 20_000
@@ -23,28 +22,33 @@ public struct OverpassStreets: Sendable {
         return URLSession(configuration: configuration)
     }()
 
-    private let permission: @Sendable () -> Permission?
-    private let transport: Transport
+    private let consent: RoutePlanningConsent
+    private let transport: @Sendable (URLRequest, RoutePlanningConsent.Ticket) async throws -> (Data, URLResponse)
 
-    init(permission: @escaping @Sendable () -> Permission?) {
-        self.init(permission: permission) { request in
-            try await Self.session.data(for: request, delegate: RejectRedirects())
+    public init(consent: RoutePlanningConsent, session: URLSession? = nil) {
+        self.consent = consent
+        let session = session ?? Self.session
+        transport = { request, ticket in
+            try await session.roadData(for: request, ticket: ticket)
         }
     }
 
-    init(permission: @escaping @Sendable () -> Permission?, transport: @escaping Transport) {
-        self.permission = permission
-        self.transport = transport
+    init(consent: RoutePlanningConsent, transport: @escaping Transport) {
+        self.consent = consent
+        self.transport = { request, ticket in
+            guard !Task.isCancelled, ticket.check() else { throw CancellationError() }
+            return try await transport(request)
+        }
     }
 
     func lookup() -> StreetLookup? {
-        guard let allowed = permission(), allowed() else { return nil }
-        return StreetLookup(isAllowed: allowed, fetch: { area in
-            await fetch(area, isAllowed: allowed)
+        guard let ticket = consent.capture() else { return nil }
+        return StreetLookup(isAllowed: ticket.check, fetch: { area in
+            await fetch(area, ticket: ticket)
         })
     }
 
-    private func fetch(_ area: StreetRequest, isAllowed: @escaping Permission) async -> StreetGraph? {
+    private func fetch(_ area: StreetRequest, ticket: RoutePlanningConsent.Ticket) async -> StreetGraph? {
         guard area.center.isValid, WanderArea.radiusRange.contains(area.radius), area.mode != .drive else { return nil }
         let highways = (Self.commonHighways + (area.mode == .walk ? Self.walkHighways : Self.bikeHighways))
             .joined(separator: "|")
@@ -66,21 +70,20 @@ public struct OverpassStreets: Sendable {
         // revoked and granted again while this generation's request is running).
         return await withTaskGroup(of: StreetGraph?.self) { group in
             group.addTask { [request] in
-                guard !Task.isCancelled, isAllowed() else { return nil }
                 do {
-                    let (data, response) = try await transport(request)
-                    guard !Task.isCancelled, isAllowed(), (response as? HTTPURLResponse)?.statusCode == 200,
+                    let (data, response) = try await transport(request, ticket)
+                    guard !Task.isCancelled, ticket.check(), (response as? HTTPURLResponse)?.statusCode == 200,
                           data.count <= Self.maxResponseBytes else { return nil }
                     let responseBody = try JSONDecoder().decode(Response.self, from: data)
                     guard responseBody.remark == nil else { return nil }
                     let graph = responseBody.graph(in: area)
-                    return !Task.isCancelled && isAllowed() ? graph : nil
+                    return !Task.isCancelled && ticket.check() ? graph : nil
                 } catch {
                     return nil
                 }
             }
             group.addTask {
-                while !Task.isCancelled, isAllowed() {
+                while !Task.isCancelled, ticket.check() {
                     do { try await Task.sleep(for: .milliseconds(100)) }
                     catch { break }
                 }

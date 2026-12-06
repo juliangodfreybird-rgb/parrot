@@ -45,33 +45,6 @@ private func validWaypoints(_ waypoints: [Coordinate]) throws(ParrotError) -> [C
 private let routeTooLong = ParrotError(code: "invalid_route", message:
     "This route is too long or has too many points. Try closer stops or split it into shorter routes.")
 
-/// Shared by the settings model and every planner that sends coordinates to road services.
-public final class RoutePlanningConsent: Sendable {
-    private struct State {
-        var allowed = false
-        var generation: UInt64 = 0
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    public init() {}
-
-    public func setAllowed(_ allowed: Bool) {
-        state.withLock { state in
-            if state.allowed && !allowed { state.generation += 1 }
-            state.allowed = allowed
-        }
-    }
-
-    fileprivate var allowedGeneration: UInt64? {
-        state.withLock { $0.allowed ? $0.generation : nil }
-    }
-
-    fileprivate func allows(_ generation: UInt64?) -> Bool {
-        state.withLock { $0.allowed && $0.generation == generation }
-    }
-}
-
 public struct ValhallaRoutePlanner: RoutePlanner {
     private let baseURL: URL
     private let session: URLSession
@@ -114,21 +87,25 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     }
 
     public func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
-        let generation = consent?.allowedGeneration
+        let ticket = consent?.capture()
         let points = try validWaypoints(waypoints)
         // Once a request is denied, keep this plan offline even if consent changes again.
         let denied = OSAllocatedUnfairLock(initialState: false)
         let allowsRequest: @Sendable () -> Bool = {
             denied.withLock { denied in
-                if !denied { denied = !(consent?.allows(generation) ?? true) || !isAllowed() }
+                if !denied {
+                    denied = consent != nil ? ticket?.check() != true : !isAllowed()
+                }
                 return !denied
             }
         }
-        let trip = await fetchTrip(mode: mode, points: points, isAllowed: allowsRequest)
+        let trip = await fetchTrip(mode: mode, points: points, ticket: ticket, isAllowed: allowsRequest)
         try checkPlanningCancellation()
         if let trip, allowsRequest(), let routed = try roadRoute(trip: trip, mode: mode, waypoints: points) {
-            async let trace = fetchTrace(mode: mode, shape: routed.shape, isAllowed: allowsRequest)
-            async let stops = mode == .walk ? [] : stopSigns.fetch(around: routed.shape, isAllowed: allowsRequest)
+            async let trace = fetchTrace(mode: mode, shape: routed.shape, ticket: ticket, isAllowed: allowsRequest)
+            async let stops = mode == .walk ? [] : stopSigns.fetch(
+                around: routed.shape, ticket: ticket, isAllowed: allowsRequest
+            )
             let (attributes, nodes) = await (trace, stops)
             try checkPlanningCancellation()
             if allowsRequest() {
@@ -145,20 +122,21 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     }
 
     private func fetchTrip(
-        mode: TravelMode, points: [Coordinate], isAllowed: @Sendable () -> Bool
+        mode: TravelMode, points: [Coordinate], ticket: RoutePlanningConsent.Ticket?, isAllowed: @Sendable () -> Bool
     ) async -> RouteResponse.Trip? {
         let response: RouteResponse? = await post("route", body: RouteRequest(mode: mode, waypoints: points),
-                                                   isAllowed: isAllowed)
+                                                   ticket: ticket, isAllowed: isAllowed)
         return response?.trip
     }
 
     private func fetchTrace(
-        mode: TravelMode, shape: [Coordinate], isAllowed: @escaping @Sendable () -> Bool
+        mode: TravelMode, shape: [Coordinate], ticket: RoutePlanningConsent.Ticket?,
+        isAllowed: @escaping @Sendable () -> Bool
     ) async -> ValhallaTraceAttributes? {
         guard !Task.isCancelled else { return nil }
         let body = ValhallaTraceRequest(mode: mode, encoded_polyline: Polyline6.encode(shape))
         return await withTaskGroup(of: ValhallaTraceAttributes?.self) { group in
-            group.addTask { await post("trace_attributes", body: body, isAllowed: isAllowed) }
+            group.addTask { await post("trace_attributes", body: body, ticket: ticket, isAllowed: isAllowed) }
             group.addTask {
                 try? await Task.sleep(for: .seconds(10))
                 return nil
@@ -170,7 +148,8 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     }
 
     private func post<Response: Decodable>(
-        _ endpoint: String, body: some Encodable, isAllowed: @Sendable () -> Bool
+        _ endpoint: String, body: some Encodable, ticket: RoutePlanningConsent.Ticket?,
+        isAllowed: @Sendable () -> Bool
     ) async -> Response? {
         do {
             var request = URLRequest(url: baseURL.appendingPathComponent(endpoint), timeoutInterval: 10)
@@ -178,8 +157,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("Parrot/0.2 (open-source location simulator)", forHTTPHeaderField: "User-Agent")
             request.httpBody = try JSONEncoder().encode(body)
-            guard !Task.isCancelled, isAllowed() else { return nil }
-            let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
+            let (data, response) = try await session.roadData(for: request, ticket: ticket, isAllowed: isAllowed)
             guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
             return try JSONDecoder().decode(Response.self, from: data)
         } catch {

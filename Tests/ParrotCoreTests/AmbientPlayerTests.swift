@@ -42,7 +42,7 @@ private actor ActivityLog {
 struct AmbientPlayerTests {
     @Test func previewTownPublishesNamedStreetActivityAndFetchesOnlyOnce() async throws {
         let transport = StreetTransportFake()
-        let source = TestStreetConsent().source(transport.load)
+        let source = RoutePlanningConsent.streetTestConsent().source(transport.load)
         let now = TestNow()
         let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6,
@@ -159,7 +159,7 @@ struct AmbientPlayerTests {
 
     @Test func streetRequestsAreRateLimitedInRealTimeAcrossSessions() async throws {
         let transport = StreetTransportFake()
-        let source = TestStreetConsent().source(transport.load)
+        let source = RoutePlanningConsent.streetTestConsent().source(transport.load)
         let now = TestNow()
         let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6,
@@ -191,7 +191,7 @@ struct AmbientPlayerTests {
     @Test func aHungStreetRequestTimesOutWithoutFreezingOrOverlappingAnotherRequest() async throws {
         let transport = StreetTransportFake(blocking: true)
         defer { Task { await transport.releaseAll() } }
-        let source = TestStreetConsent().source(transport.load)
+        let source = RoutePlanningConsent.streetTestConsent().source(transport.load)
         let now = TestNow()
         let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6, streetSource: source,
@@ -239,7 +239,7 @@ struct AmbientPlayerTests {
 
     @Test func consentOffOrRevokedBeforeTheGateOpensStaysOffline() async throws {
         let transport = StreetTransportFake()
-        let consent = TestStreetConsent()
+        let consent = RoutePlanningConsent.streetTestConsent()
         let now = TestNow()
         let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6,
@@ -274,7 +274,7 @@ struct AmbientPlayerTests {
 
     @Test func aFailedFetchFallsBackToSyntheticStreetsWithoutRetrying() async throws {
         let transport = StreetTransportFake()
-        let source = TestStreetConsent().source { request in
+        let source = RoutePlanningConsent.streetTestConsent().source { request in
             let (fixture, _) = try await transport.load(request)
             let failure = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
             return (fixture, failure)
@@ -302,7 +302,7 @@ struct AmbientPlayerTests {
         let transport = StreetTransportFake()
         let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6,
-                                 streetSource: TestStreetConsent().source(transport.load)) { clock.yield($0) }
+                                 streetSource: RoutePlanningConsent.streetTestConsent().source(transport.load)) { clock.yield($0) }
         let plan = AmbientPlan.wander(WanderArea(center: wanderCenter, radiusMeters: 150, style: .park(paths: [
             [wanderPoint(-100, 0), wanderPoint(100, 0)],
         ])))

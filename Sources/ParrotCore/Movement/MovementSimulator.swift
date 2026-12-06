@@ -458,11 +458,39 @@ public struct MovementSimulator: Sendable {
         let track = motion.reversed ? (reverse ?? forward) : forward
         // Reserve the final minute even on a pass where the driver stays at
         // their fastest cruise speed. Turns, acceleration and stops add time.
-        let earliestArrival = track.edges.reduce(0.0) {
-            $0 + $1.leg.length / preferredSpeed(on: $1.leg, variation: 0.09)
+        var earliestArrival = 0.0
+        var projectedTime = 0.0
+        var signalSpans: [(end: TimeInterval, level: SignalLevel)] = []
+        for edge in track.edges {
+            let leg = edge.leg
+            earliestArrival += leg.length / preferredSpeed(on: leg, variation: 0.09)
+            if case .auto = settings.signal {
+                projectedTime += leg.length / preferredSpeed(on: leg, variation: 0)
+                let level = leg.segment?.signalEstimate ?? .three
+                if signalSpans.last?.level == level {
+                    signalSpans[signalSpans.count - 1].end = projectedTime
+                } else {
+                    signalSpans.append((projectedTime, level))
+                }
+            }
         }
+
+        let signalAt: ((Int) -> SignalLevel)? = signalSpans.count > 1 ? { second in
+            var lower = 0
+            var upper = signalSpans.count - 1
+            while lower < upper {
+                let middle = lower + (upper - lower) / 2
+                if Double(second) < signalSpans[middle].end {
+                    upper = middle
+                } else {
+                    lower = middle + 1
+                }
+            }
+            return signalSpans[lower].level
+        } : nil
         // A repeating pass can begin between the one-second signal ticks.
-        majorLag.startPass(motion.pass, at: tick, earliestArrival: earliestArrival - (tick == 0 ? 0 : 1))
+        majorLag.startPass(motion.pass, at: tick, earliestArrival: earliestArrival - (tick == 0 ? 0 : 1),
+                           signalAt: signalAt)
     }
 
     private mutating func updateSignal(at tick: Int) {

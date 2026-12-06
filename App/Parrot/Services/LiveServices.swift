@@ -48,7 +48,8 @@ enum ServiceFactory {
         let consent = RoutePlanningConsent()
         let planner = ValhallaRoutePlanner(consent: consent)
         return Services(location: location, tunnel: tunnel, routePlanner: planner, routeConsent: consent,
-                        routePlayer: RoutePlayer(locationService: location, signalEstimator: estimator),
+                        routePlayer: RoutePlayer(locationService: location, signalEstimator: estimator,
+                                                 streetSource: OverpassStreets(consent: consent)),
                         signalEstimator: estimator, cellTowers: store, testTowerToken: testTowerToken)
     }
 }

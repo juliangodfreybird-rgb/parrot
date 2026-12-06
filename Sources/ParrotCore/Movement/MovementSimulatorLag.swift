@@ -20,14 +20,17 @@ struct MovementSimulatorLag: Sendable {
         self.seed = seed
     }
 
-    mutating func startPass(_ pass: UInt64, at tick: Int, earliestArrival: TimeInterval) {
+    mutating func startPass(_ pass: UInt64, at tick: Int, earliestArrival: TimeInterval,
+                            signalAt: ((Int) -> SignalLevel)?) {
         self.pass = pass
         spikes = Self.schedule(expectedDuration: expectedDuration, earliestArrival: earliestArrival,
-                               seed: seed, pass: pass, startTick: tick, previousStart: lastStart)[...]
+                               seed: seed, pass: pass, startTick: tick, previousStart: lastStart,
+                               signalAt: signalAt)[...]
     }
 
     static func schedule(expectedDuration: TimeInterval, earliestArrival: TimeInterval, seed: UInt64,
-                         pass: UInt64, startTick: Int = 0, previousStart: Int? = nil) -> [Spike] {
+                         pass: UInt64, startTick: Int = 0, previousStart: Int? = nil,
+                         signalAt: ((Int) -> SignalLevel)? = nil) -> [Spike] {
         let margin = 60
         let spacing = 180
         let longestHold = 16
@@ -39,16 +42,56 @@ struct MovementSimulatorLag: Sendable {
         guard latestStart >= firstStart else { return [] }
         let capacity = (latestStart - firstStart) / spacing + 1
         let count = Int(min((expectedDuration / 600).rounded(.down), Double(capacity)))
-        let slack = latestStart - firstStart - (count - 1) * spacing
         var random = SplitMix64(state: seed ^ 0xA0761D6478BD642F ^ (pass &* 0xE7037ED1A0B428DB))
-        // Split the extra time into windows so starts stay spread out and every
-        // pair of consecutive starts is at least three minutes apart.
-        return (0..<count).map { index in
-            let lower = Double(index) * Double(slack) / Double(count)
-            let upper = Double(index + 1) * Double(slack) / Double(count)
-            let jitter = Int(lower + (upper - lower) * random.uniform())
-            let start = startTick + firstStart + index * spacing + jitter
-            return Spike(start: start, end: start + min(16, random.interval(11...16)))
+        var windows = [firstStart...latestStart]
+        var slots = capacity
+        var spikes: [Spike] = []
+        for remaining in stride(from: count, through: 1, by: -1) {
+            let available = windows.reduce(0) { $0 + $1.count }
+            var index = 0
+            var start = firstStart
+            // Sample available seconds with rejection by signal weight. Keep enough
+            // room for the remaining spikes even when a pass is tightly packed.
+            for _ in 0..<32 {
+                var offset = min(available - 1, Int(random.uniform() * Double(available)))
+                index = 0
+                while offset >= windows[index].count {
+                    offset -= windows[index].count
+                    index += 1
+                }
+                let window = windows[index]
+                let candidate = window.lowerBound + offset
+                let before = offset / spacing
+                let after = (window.upperBound - candidate) / spacing
+                let windowSlots = (window.count - 1) / spacing + 1
+                if slots - windowSlots + before + after >= remaining - 1,
+                   signalAt.map({ random.uniform() * 4 < weight(for: $0(candidate)) }) ?? true {
+                    start = candidate
+                    break
+                }
+                // The window's first second always leaves the rest of its capacity available.
+                start = window.lowerBound
+            }
+
+            let window = windows.remove(at: index)
+            let before = start - window.lowerBound
+            let after = window.upperBound - start
+            slots += before / spacing + after / spacing - ((window.count - 1) / spacing + 1)
+            if before >= spacing { windows.append(window.lowerBound...(start - spacing)) }
+            if after >= spacing { windows.append((start + spacing)...window.upperBound) }
+
+            let tick = startTick + start
+            spikes.append(Spike(start: tick, end: tick + min(longestHold, random.interval(11...16))))
+        }
+        return spikes.sorted { $0.start < $1.start }
+    }
+
+    private static func weight(for signal: SignalLevel) -> Double {
+        switch signal {
+        case .one: 4
+        case .two: 2.5
+        case .three: 1.5
+        case .four: 1
         }
     }
 

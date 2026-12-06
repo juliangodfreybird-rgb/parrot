@@ -24,6 +24,68 @@ struct MovementSimulatorLagTests {
         #expect(starts(seed: 15, pass: 0) != starts(seed: 15, pass: 1))
     }
 
+    @Test func weakSignalReceivesAboutFourTimesAsManySpikesOnEqualLengthHalves() {
+        var weak = 0
+        var uniform = 0
+        for seed in UInt64(0)..<2_000 {
+            let weighted = MovementSimulatorLag.schedule(
+                expectedDuration: 610, earliestArrival: 610, seed: seed, pass: 0
+            ) { $0 < 305 ? .one : .four }
+            let manual = MovementSimulatorLag.schedule(
+                expectedDuration: 610, earliestArrival: 610, seed: seed, pass: 0
+            )
+            weak += weighted.filter { $0.start < 305 }.count
+            uniform += manual.filter { $0.start < 305 }.count
+        }
+        // The final margin includes the 16-second hold, leaving a few more starts in the first half.
+        #expect((1_540...1_700).contains(weak))
+        #expect((970...1_100).contains(uniform))
+    }
+
+    @Test func theSimulatorUsesSegmentSignalInAutoAndUniformPlacementInManual() throws {
+        let duration = 610.5
+        let origin = Coordinate(latitude: 0, longitude: 0)
+        let middle = MovementGeodesy.destination(from: origin, bearing: 90, distance: duration * 5)
+        let end = MovementGeodesy.destination(from: origin, bearing: 90, distance: duration * 10)
+        let segments = [
+            RouteSegment(startIndex: 0, endIndex: 1, typicalSpeedMps: 10, signalEstimate: .one),
+            RouteSegment(startIndex: 1, endIndex: 2, typicalSpeedMps: 10, signalEstimate: .four),
+        ]
+        var route = movementTestRoute(mode: .drive, path: [origin, middle, end], segments: segments)
+        route.expectedDuration = duration
+        for seed in UInt64(0)..<12 {
+            for setting in [SignalSetting.auto, .manual(.one), .manual(.four)] {
+                let signalAt: ((Int) -> SignalLevel)? = switch setting {
+                case .auto: { Double($0) < duration / 2 ? .one : .four }
+                case .manual: nil
+                }
+                let spikes = MovementSimulatorLag.schedule(expectedDuration: duration, earliestArrival: duration,
+                                                           seed: seed, pass: 0, signalAt: signalAt)
+                let spike = try #require(spikes.first)
+                var simulator = MovementSimulator(route: route, settings: .init(gpsWobble: true, signal: setting),
+                                                  seed: seed)
+                #expect(simulator.advance(by: Double(spike.end) - 0.25).lagging)
+                let recovery = simulator.advance(by: 0.25)
+                #expect(!recovery.lagging)
+                #expect(recovery.reported == recovery.onPath)
+            }
+        }
+    }
+
+    @Test func weightingKeepsMultipleSpikesSpacedAndWithinMargins() {
+        for seed in UInt64(0)..<150 {
+            let spikes = MovementSimulatorLag.schedule(
+                expectedDuration: 3_600, earliestArrival: 1_050, seed: seed, pass: 1,
+                startTick: 1_000, previousStart: 900
+            ) { $0 < 525 ? .one : .four }
+            #expect(spikes.count == 5)
+            #expect(spikes.allSatisfy {
+                $0.start >= 1_080 && $0.end <= 1_990 && (11...16).contains($0.end - $0.start)
+            })
+            #expect(zip(spikes, spikes.dropFirst()).allSatisfy { $1.start - $0.start >= 180 })
+        }
+    }
+
     @Test(arguments: SignalLevel.allCases)
     func majorSpikesFreezeThroughTurnsAndReleaseToTheTruePosition(level: SignalLevel) throws {
         let seed: UInt64 = 15
