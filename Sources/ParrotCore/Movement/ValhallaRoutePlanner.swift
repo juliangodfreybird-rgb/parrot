@@ -45,11 +45,39 @@ private func validWaypoints(_ waypoints: [Coordinate]) throws(ParrotError) -> [C
 private let routeTooLong = ParrotError(code: "invalid_route", message:
     "This route is too long or has too many points. Try closer stops or split it into shorter routes.")
 
+/// Shared by the settings model and every planner that sends coordinates to road services.
+public final class RoutePlanningConsent: Sendable {
+    private struct State {
+        var allowed = false
+        var generation: UInt64 = 0
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    public init() {}
+
+    public func setAllowed(_ allowed: Bool) {
+        state.withLock { state in
+            if state.allowed && !allowed { state.generation += 1 }
+            state.allowed = allowed
+        }
+    }
+
+    fileprivate var allowedGeneration: UInt64? {
+        state.withLock { $0.allowed ? $0.generation : nil }
+    }
+
+    fileprivate func allows(_ generation: UInt64?) -> Bool {
+        state.withLock { $0.allowed && $0.generation == generation }
+    }
+}
+
 public struct ValhallaRoutePlanner: RoutePlanner {
     private let baseURL: URL
     private let session: URLSession
     private let usesMPH: Bool
     private let stopSigns: OverpassStopSigns
+    private let consent: RoutePlanningConsent?
     private let isAllowed: @Sendable () -> Bool
 
     private static let routingSession: URLSession = {
@@ -63,20 +91,36 @@ public struct ValhallaRoutePlanner: RoutePlanner {
                 session: URLSession? = nil, locale: Locale = .current,
                 overpassURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!,
                 isAllowed: @escaping @Sendable () -> Bool = { true }) {
+        self.init(baseURL: baseURL, session: session, locale: locale, overpassURL: overpassURL,
+                  consent: nil, isAllowed: isAllowed)
+    }
+
+    public init(baseURL: URL = URL(string: "https://valhalla1.openstreetmap.de")!,
+                session: URLSession? = nil, locale: Locale = .current,
+                overpassURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!,
+                consent: RoutePlanningConsent) {
+        self.init(baseURL: baseURL, session: session, locale: locale, overpassURL: overpassURL,
+                  consent: consent, isAllowed: { true })
+    }
+
+    private init(baseURL: URL, session: URLSession?, locale: Locale, overpassURL: URL,
+                 consent: RoutePlanningConsent?, isAllowed: @escaping @Sendable () -> Bool) {
         self.baseURL = baseURL
         self.session = session ?? Self.routingSession
         usesMPH = locale.measurementSystem != .metric
         stopSigns = OverpassStopSigns(url: overpassURL, session: session)
+        self.consent = consent
         self.isAllowed = isAllowed
     }
 
     public func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
+        let generation = consent?.allowedGeneration
         let points = try validWaypoints(waypoints)
         // Once a request is denied, keep this plan offline even if consent changes again.
         let denied = OSAllocatedUnfairLock(initialState: false)
         let allowsRequest: @Sendable () -> Bool = {
             denied.withLock { denied in
-                if !denied { denied = !isAllowed() }
+                if !denied { denied = !(consent?.allows(generation) ?? true) || !isAllowed() }
                 return !denied
             }
         }

@@ -278,6 +278,34 @@ import Testing
         }
     }
 
+    @Test func revokedBindNeverReachesTheHelperWhileItsReaderIsPaused() async throws {
+        try await withHelper { client, directory in
+            let service = EngineLocationService(client: client)
+            let _: Echo = try await client.request(.ping, udid: "pause-reader", timeout: .seconds(3))
+            let resume = directory.appendingPathComponent("resume-reading")
+            defer { try? Data().write(to: resume) }
+
+            try await withQueuedPings(client, count: 16, udid: String(repeating: "x", count: 12_000)) {
+                let token = RouteDeliveryToken()
+                let (submissions, submitted) = AsyncStream<Bool>.makeStream()
+                let bind = Task {
+                    defer { submitted.finish() }
+                    return try await service.bindRouteLocation(udid: "revocable-bind", deliveryToken: token) { _ in
+                        submitted.yield(true)
+                    }
+                }
+                var iterator = submissions.makeAsyncIterator()
+                try #require(await iterator.next() == true)
+                token.revoke()
+                try Data().write(to: resume)
+
+                #expect(try await bind.value == nil)
+                let _: Echo = try await client.request(.ping, udid: "echo", timeout: .seconds(3))
+                #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("bind-frame-seen").path))
+            }
+        }
+    }
+
     @Test(arguments: [false, true])
     func fenceDeadlineReapsTheUnresponsiveHelper(_ blockedWriter: Bool) async throws {
         let (armed, didArm) = AsyncStream<Void>.makeStream()
@@ -552,6 +580,8 @@ import Testing
                     send({"id": request["id"], "ok": True, "data": {}})
                 break
             elif request["cmd"] == "bind_route_location":
+                if mode == "revocable-bind":
+                    Path("bind-frame-seen").touch()
                 send({"id": request["id"], "ok": True, "data": {"usb_device_id": 7}})
             elif mode == "pause-reader":
                 echo(request)

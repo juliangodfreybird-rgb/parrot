@@ -77,6 +77,24 @@ class WriteFenceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(EngineError, "cancelled this write"):
             await stale
 
+    async def test_fence_invalidates_bind_during_usb_lookup(self):
+        lookup_started = asyncio.Event()
+        finish_lookup = asyncio.Event()
+
+        async def usb_devices():
+            lookup_started.set()
+            await finish_lookup.wait()
+            return [SimpleNamespace(serial="phone", devid=7)]
+
+        with patch("parrot_engine.usb_devices", usb_devices):
+            binding = asyncio.create_task(self.command("bind_route_location"))
+            await lookup_started.wait()
+            await self.command("fence_location_writes", udid="PHONE")
+            finish_lookup.set()
+            with self.assertRaisesRegex(EngineError, "cancelled this write"):
+                await binding
+        self.assertEqual(self.engine.route_watchers, {})
+
 
 class DispatchFenceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

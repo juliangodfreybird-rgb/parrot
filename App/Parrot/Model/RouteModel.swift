@@ -41,12 +41,10 @@ enum PreviewSpeed: Int, CaseIterable {
 
 @Observable @MainActor
 final class RouteModel {
-    private nonisolated static let routePrivacyKey = "followRealRoads"
-    nonisolated static var realRoadsAllowed: Bool {
-        UserDefaults.standard.object(forKey: routePrivacyKey) as? Bool == true
-    }
+    private static let routePrivacyKey = "followRealRoads"
     private let defaults: UserDefaults
     private let roadPlanner: (any RoutePlanner)?
+    private let consent: RoutePlanningConsent?
     private(set) var followRealRoads: Bool?
     private let signalEstimator: (any SignalEstimator)?
     private let player: (any RoutePlaying)?
@@ -119,9 +117,11 @@ final class RouteModel {
     private(set) var commandInProgress = false
 
     init(planner: (any RoutePlanner)?, player: (any RoutePlaying)?,
-         signalEstimator: (any SignalEstimator)? = nil, defaults: UserDefaults = .standard) {
+         signalEstimator: (any SignalEstimator)? = nil, defaults: UserDefaults = .standard,
+         consent: RoutePlanningConsent? = nil) {
         self.defaults = defaults
         roadPlanner = planner
+        self.consent = consent
         self.player = player
         self.signalEstimator = signalEstimator
         units = (defaults.object(forKey: PreferenceKey.units) as? String)
@@ -130,7 +130,9 @@ final class RouteModel {
         speedPercent = Self.clampedPercent(defaults.object(forKey: PreferenceKey.speedPercent) as? Int ?? 100)
         let manualLevel = (defaults.object(forKey: PreferenceKey.signal) as? Int).flatMap(SignalLevel.init(rawValue:))
         signalSetting = manualLevel.map(SignalSetting.manual) ?? .auto
-        followRealRoads = defaults.object(forKey: Self.routePrivacyKey) as? Bool
+        let savedChoice = defaults.object(forKey: Self.routePrivacyKey) as? Bool
+        followRealRoads = savedChoice
+        consent?.setAllowed(savedChoice == true)
     }
 
     var effectiveSettings: MovementSettings {
@@ -179,6 +181,7 @@ final class RouteModel {
 
     func chooseRealRoads(_ enabled: Bool) {
         guard followRealRoads != enabled else { return }
+        consent?.setAllowed(enabled)
         defaults.set(enabled, forKey: Self.routePrivacyKey)
         followRealRoads = enabled
         replan()

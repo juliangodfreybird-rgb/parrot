@@ -144,6 +144,54 @@ struct MovementPlayerTests {
         await player.stop()
     }
 
+    @Test(arguments: [(false, false), (true, false), (true, true)])
+    func quitRevokesAnUnsentBindAndFencesASentBind(sentBeforeQuit: Bool, bindReplyFails: Bool) async throws {
+        let service = MovementLocationFake(delayFirstBind: sentBeforeQuit, bindReplyFails: bindReplyFails)
+        let player = RoutePlayer(locationService: service)
+        let starting = Task {
+            await player.start(route: movementTestRoute(mode: .walk, meters: 500),
+                               settings: .init(), target: .phone(udid: "test-phone"))
+        }
+        #expect(try await eventually { await service.bindIsWaiting })
+        await player.invalidateForShutdown()
+        await service.releaseBind()
+        await starting.value
+        await player.stop()
+
+        #expect(await service.bindingFrames == (sentBeforeQuit ? ["test-phone"] : []))
+        #expect(await service.fencedPhones == (sentBeforeQuit ? ["test-phone"] : []))
+        #expect(await service.calls.isEmpty)
+        #expect(await player.state == .idle)
+    }
+
+    @Test(arguments: [false, true])
+    func stopAndReplacementBothRevokeAnUnsentBind(_ replace: Bool) async throws {
+        let service = MovementLocationFake(delayFirstBind: false)
+        let player = RoutePlayer(locationService: service)
+        let route = movementTestRoute(mode: .walk, meters: 500)
+        let starting = Task {
+            await player.start(route: route, settings: .init(), target: .phone(udid: "old"))
+        }
+        #expect(try await eventually { await service.bindIsWaiting })
+        let replacement = PlaybackTarget.preview(timeScale: 1)
+        let invalidating = Task {
+            if replace {
+                await player.start(route: route, settings: .init(), target: replacement)
+            } else {
+                await player.stop()
+            }
+        }
+        #expect(try await eventually { await service.waitingBindWasRevoked })
+        await service.releaseBind()
+        await starting.value
+        await invalidating.value
+
+        #expect(await service.bindingFrames.isEmpty)
+        #expect(await service.fencedPhones.isEmpty)
+        #expect(await player.state == (replace ? .playing(replacement) : .idle))
+        await player.stop()
+    }
+
     @Test func signalHoldInvalidatesAnUnclaimedFixAndRejectsItsIDAfterRecovery() throws {
         var delivery = RoutePlayer.Delivery.idle
         let beforeHold = Coordinate(latitude: 10, longitude: 20)
@@ -364,7 +412,7 @@ struct MovementPlayerTests {
     }
 }
 
-actor MovementLocationFake: RouteWriteReconciling, RevocableRouteWriting {
+actor MovementLocationFake: RouteWriteReconciling, RevocableRouteBinding, RevocableRouteWriting {
     struct Call: Sendable {
         let coordinate: Coordinate
         let udid: String
@@ -377,6 +425,13 @@ actor MovementLocationFake: RouteWriteReconciling, RevocableRouteWriting {
     let uncertainFence: Bool
     private var holdBeforeFirstSend: Bool
     private var beforeSend: CheckedContinuation<Void, Never>?
+    private var delayFirstBind: Bool?
+    private let bindReplyFails: Bool
+    private var bindWaiter: CheckedContinuation<Void, Never>?
+    private var bindToken: RouteDeliveryToken?
+    var bindIsWaiting: Bool { bindWaiter != nil }
+    var waitingBindWasRevoked: Bool { bindToken?.isRevoked == true }
+    private(set) var bindingFrames: [String] = []
     private var waitingToken: RouteDeliveryToken?
     var waitingToSend: Bool { beforeSend != nil }
     var waitingFixWasRevoked: Bool { waitingToken?.isRevoked == true }
@@ -393,12 +448,15 @@ actor MovementLocationFake: RouteWriteReconciling, RevocableRouteWriting {
     nonisolated let events = AsyncStream<EngineEvent> { $0.finish() }
 
     init(holdFirst: Bool = false, firstFailure: ParrotError? = nil, reconcileFirst: Bool = false,
-         uncertainFence: Bool = false, holdBeforeFirstSend: Bool = false) {
+         uncertainFence: Bool = false, holdBeforeFirstSend: Bool = false, delayFirstBind: Bool? = nil,
+         bindReplyFails: Bool = false) {
         self.holdFirst = holdFirst
         self.firstFailure = firstFailure
         self.reconcileFirst = reconcileFirst
         self.uncertainFence = uncertainFence
         self.holdBeforeFirstSend = holdBeforeFirstSend
+        self.delayFirstBind = delayFirstBind
+        self.bindReplyFails = bindReplyFails
     }
 
     func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
@@ -407,6 +465,33 @@ actor MovementLocationFake: RouteWriteReconciling, RevocableRouteWriting {
 
     func bindRouteLocation(udid: String) -> RouteLocationBinding {
         RouteLocationBinding(session: LocationSessionID(generation: generation, requestID: 0), usbDeviceID: 7)
+    }
+
+    func bindRouteLocation(
+        udid: String, deliveryToken: RouteDeliveryToken,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> RouteLocationBinding? {
+        let binding = bindRouteLocation(udid: udid)
+        onSubmit(binding.session)
+        let delay = delayFirstBind
+        delayFirstBind = nil
+        if delay == false {
+            bindToken = deliveryToken
+            await withCheckedContinuation { bindWaiter = $0 }
+            bindToken = nil
+        }
+        guard deliveryToken.startFrame({ 1 }) != nil else { return nil }
+        bindingFrames.append(udid)
+        if delay == true {
+            await withCheckedContinuation { bindWaiter = $0 }
+            if bindReplyFails { throw ParrotError(code: "timed_out", message: "Bind reply lost.") }
+        }
+        return binding
+    }
+
+    func releaseBind() {
+        bindWaiter?.resume()
+        bindWaiter = nil
     }
 
     func setRouteLocation(

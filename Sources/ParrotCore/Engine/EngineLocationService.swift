@@ -14,6 +14,14 @@ protocol RouteWriteReconciling: LocationService {
     func reconcileLocationWrites(udid: String, binding: RouteLocationBinding) async -> RouteWriteSettlement
 }
 
+protocol RevocableRouteBinding: LocationService {
+    /// Returns nil if the frame was revoked before its first byte was written.
+    func bindRouteLocation(
+        udid: String, deliveryToken: RouteDeliveryToken,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> RouteLocationBinding?
+}
+
 protocol RevocableRouteWriting: LocationService {
     /// Returns nil if the frame was revoked before its first byte was written.
     func setRouteLocation(
@@ -23,11 +31,15 @@ protocol RevocableRouteWriting: LocationService {
     ) async throws(ParrotError) -> LocationSessionID?
 }
 
-public final class EngineLocationService: RouteWriteReconciling, RevocableRouteWriting {
+public final class EngineLocationService: RouteWriteReconciling, RevocableRouteBinding, RevocableRouteWriting {
     private let client: EngineClient
 
     public init(engineDirectory: URL? = nil) {
         client = EngineClient(engineDirectory: engineDirectory)
+    }
+
+    init(client: EngineClient) {
+        self.client = client
     }
 
     public var events: AsyncStream<EngineEvent> { client.events }
@@ -71,13 +83,34 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteW
 
     public func bindRouteLocation(udid: String) async throws(ParrotError) -> RouteLocationBinding {
         do {
-            let (result, session): (RouteBindingResult, LocationSessionID) = try await client.requestWithSession(
-                .bindRouteLocation, udid: udid, deadline: .now + .seconds(3)
-            )
-            return RouteLocationBinding(session: session, usbDeviceID: result.usbDeviceID)
+            return try await requestRouteBinding(udid: udid)
         } catch {
             throw Self.parrotError(error)
         }
+    }
+
+    func bindRouteLocation(
+        udid: String, deliveryToken: RouteDeliveryToken,
+        onSubmit: @escaping @Sendable (LocationSessionID) -> Void
+    ) async throws(ParrotError) -> RouteLocationBinding? {
+        do {
+            return try await requestRouteBinding(udid: udid, deliveryToken: deliveryToken, onSubmit: onSubmit)
+        } catch is RouteWriteNotSent {
+            return nil
+        } catch {
+            throw Self.parrotError(error)
+        }
+    }
+
+    private func requestRouteBinding(
+        udid: String, deliveryToken: RouteDeliveryToken? = nil,
+        onSubmit: (@Sendable (LocationSessionID) -> Void)? = nil
+    ) async throws -> RouteLocationBinding {
+        let (result, session): (RouteBindingResult, LocationSessionID) = try await client.requestWithSession(
+            .bindRouteLocation, udid: udid, deadline: .now + .seconds(3),
+            deliveryToken: deliveryToken, onSubmit: onSubmit
+        )
+        return RouteLocationBinding(session: session, usbDeviceID: result.usbDeviceID)
     }
 
     public func setRouteLocation(

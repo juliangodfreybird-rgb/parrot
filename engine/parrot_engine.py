@@ -58,6 +58,7 @@ TUNNELD = ("127.0.0.1", 49151)
 MAX_PENDING = 32
 LOCATION_SETS = ("set_location", "set_route_location")
 WRITE_BARRIERS = ("clear_location", "fence_location_writes")
+ROUTE_BIND = "bind_route_location"
 MAX_REQUEST_BYTES = 16 * 1024
 DROPPED_CHANNEL = (
     exc.ChannelClosedError, exc.ConnectionTerminatedError, exc.NotConnectedError,
@@ -765,7 +766,7 @@ class Engine:
 
     def location_write_order(self, request):
         command, udid = request.get("cmd"), request.get("udid")
-        if command not in (*LOCATION_SETS, *WRITE_BARRIERS) or not isinstance(udid, str) or not udid.strip():
+        if command not in (ROUTE_BIND, *LOCATION_SETS, *WRITE_BARRIERS) or not isinstance(udid, str) or not udid.strip():
             return None
         commands = self.commands_for(udid)
         if command in WRITE_BARRIERS:
@@ -779,7 +780,7 @@ class Engine:
             return {"pong": True}
         if command == "devices":
             return await list_iphones()
-        if command not in ("status", "mount", "reveal_developer_mode", "bind_route_location", *LOCATION_SETS, *WRITE_BARRIERS):
+        if command not in ("status", "mount", "reveal_developer_mode", ROUTE_BIND, *LOCATION_SETS, *WRITE_BARRIERS):
             raise EngineError("unknown_command", "This command is not supported.")
         udid = request.get("udid")
         if not isinstance(udid, str) or not udid.strip():
@@ -821,8 +822,11 @@ class Engine:
 
         clearing = command == "clear_location"
         async with commands.hold(clear=clearing):
-            if command == "bind_route_location":
-                for device in await usb_devices():
+            if command == ROUTE_BIND:
+                check_current()
+                devices = await usb_devices()
+                check_current()
+                for device in devices:
                     if device.serial.casefold() == udid.casefold():
                         self.stop_watching_route(udid)
                         self.route_watchers[udid.casefold()] = asyncio.create_task(

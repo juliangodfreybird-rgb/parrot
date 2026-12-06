@@ -441,6 +441,32 @@ struct MovementPlannerTests {
         #expect(stub.allRequests.count == expectedRequests)
     }
 
+    @Test func restoringConsentDoesNotAuthorizeEnrichmentForAnEarlierPlan() async throws {
+        let consent = RoutePlanningConsent()
+        consent.setAllowed(true)
+        let revokeOnReply = OSAllocatedUnfairLock(initialState: true)
+        let shape = Polyline6.encode([start, end])
+        let stub = PlannerStub(.http(200, """
+            {"trip":{"legs":[{"shape":"\(shape)"}]}}
+            """, beforeReply: {
+                if revokeOnReply.withLock({ $0 }) {
+                    consent.setAllowed(false)
+                    consent.setAllowed(true)
+                }
+            }))
+        let planner = stub.planner(consent: consent)
+        let route = try await planner.plan(mode: .drive, waypoints: [start, end])
+
+        #expect(route.source == .straightLine)
+        #expect(route.waypoints == [start, end])
+        #expect(stub.allRequests.map { $0.url?.path } == ["/route"])
+
+        revokeOnReply.withLock { $0 = false }
+        let newRoute = try await planner.plan(mode: .drive, waypoints: [start, end])
+        #expect(newRoute.source == .roads)
+        #expect(Set(stub.allRequests.dropFirst(2).compactMap { $0.url?.path }) == ["/trace_attributes", "/api/interpreter"])
+    }
+
     @Test func cancelledPlansDoNotBuildFallbacksOrMakeRequests() async {
         let stub = PlannerStub(.networkError)
         for planner in [stub.planner as any RoutePlanner, StraightLineRoutePlanner()] {
@@ -523,10 +549,16 @@ final class PlannerStub: Sendable {
 
     var planner: ValhallaRoutePlanner { planner(locale: .current) }
 
-    func planner(locale: Locale = .current,
+    func planner(locale: Locale = .current, consent: RoutePlanningConsent? = nil,
                  isAllowed: @escaping @Sendable () -> Bool = { true }) -> ValhallaRoutePlanner {
-        ValhallaRoutePlanner(baseURL: URL(string: "https://\(host)")!, session: session, locale: locale,
-                             overpassURL: URL(string: "https://\(host)/api/interpreter")!, isAllowed: isAllowed)
+        let baseURL = URL(string: "https://\(host)")!
+        let overpassURL = baseURL.appendingPathComponent("api/interpreter")
+        if let consent {
+            return ValhallaRoutePlanner(baseURL: baseURL, session: session, locale: locale,
+                                       overpassURL: overpassURL, consent: consent)
+        }
+        return ValhallaRoutePlanner(baseURL: baseURL, session: session, locale: locale,
+                                   overpassURL: overpassURL, isAllowed: isAllowed)
     }
 
     var allRequests: [URLRequest] { StubURLProtocol.registry.requests(for: host) }

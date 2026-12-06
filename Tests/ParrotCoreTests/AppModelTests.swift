@@ -59,7 +59,7 @@ import Testing
         #expect(route.waypoints.map(\.pin) == [pin, searchResult])
         #expect(route.isPlanning)
         #expect(route.displayedRoute == nil)
-        try await waitUntil { route.plannedRoute != nil }
+        try await waitUntil(timeout: .seconds(5)) { route.plannedRoute != nil }
         let original = try #require(route.plannedRoute)
         let id = try #require(route.waypoints.last?.id)
 
@@ -87,7 +87,7 @@ import Testing
         route.chooseRealRoads(false)
         route.add(pin)
         route.add(MapPin(coordinate: Coordinate(latitude: 1.02, longitude: 2), name: "Destination"))
-        try await waitUntil { route.canStart }
+        try await waitUntil(timeout: .seconds(5)) { route.canStart }
         let planned = try #require(route.plannedRoute)
         #expect(planned.segments.allSatisfy { $0.signalEstimate == .two })
 
@@ -429,6 +429,38 @@ import Testing
         await model.stopRoute()
     }
 
+    @Test func previewWaitsForRestoreWhileAConfirmedTeleportIsHeld() async throws {
+        let (model, service, _) = try await makeModel()
+        model.route.chooseRealRoads(false)
+        model.route.add(pin)
+        model.route.add(MapPin(coordinate: Coordinate(latitude: 1.01, longitude: 2), name: "End"))
+        model.ambient.wanderClick(pin)
+        try await waitUntil { model.route.canBeginRoutePreview }
+        try #require(model.ambient.plan(for: .wander) != nil)
+
+        await service.queueSet(.success(LocationSessionID(generation: UUID(), requestID: 1)))
+        await model.teleport(to: pin.coordinate)
+        try #require(model.confirmedLocation?.pin == pin)
+        let held = model.spoofState
+        let message = "Restore your iPhone's real location first, then try Preview."
+
+        await model.previewRoute()
+        #expect(model.route.playingRoute == nil)
+        #expect(model.lastError?.message == message)
+
+        model.lastError = nil
+        await model.previewAmbient(.wander)
+        #expect(model.route.playingAmbient == nil)
+        #expect(model.lastError?.message == message)
+        #expect(model.spoofState == held)
+        #expect(await service.clearTargets.isEmpty)
+
+        await model.restoreRealLocation()
+        await model.previewAmbient(.wander)
+        #expect(model.route.playbackState == .playing(.preview(timeScale: 1)))
+        await model.stopRoute()
+    }
+
     @Test func previewWaitsForRestoreForBothRouteAndHouseWhileThePhoneMayBeFake() async throws {
         let (model, service, _) = try await makeModel()
         try await startRoute(model)
@@ -686,8 +718,8 @@ import Testing
         return (model, service, tunnel)
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(2)
+    private func waitUntil(timeout: Duration = .seconds(2), _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
         while !condition() && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }

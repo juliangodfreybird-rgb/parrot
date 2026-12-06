@@ -100,12 +100,12 @@ final class AppModel {
     init(locationService: LocationService, tunnel: TunnelProvider, places: PlacesStore = PlacesStore(),
          routePlanner: (any RoutePlanner)? = nil, routePlayer: (any RoutePlaying)? = nil,
          signalEstimator: (any SignalEstimator)? = nil, routeDefaults: UserDefaults = .standard,
-         ambientDefaults: UserDefaults? = nil) {
+         ambientDefaults: UserDefaults? = nil, routeConsent: RoutePlanningConsent? = nil) {
         self.locationService = locationService
         self.tunnel = tunnel
         self.places = places
         route = RouteModel(planner: routePlanner, player: routePlayer,
-                           signalEstimator: signalEstimator, defaults: routeDefaults)
+                           signalEstimator: signalEstimator, defaults: routeDefaults, consent: routeConsent)
         ambient = AmbientModel(defaults: ambientDefaults ?? routeDefaults)
         lastError = places.loadError
     }
@@ -424,9 +424,12 @@ final class AppModel {
         message: "Stop the iPhone session first, then try Preview.")
 
     private func allowPreview() -> Bool {
-        if case .possiblySimulating = spoofState {
+        switch spoofState {
+        case .holding, .possiblySimulating:
             lastError = Self.restoreBeforePreview
             return false
+        default:
+            break
         }
         if route.hasPhoneSession {
             lastError = Self.stopBeforePreview

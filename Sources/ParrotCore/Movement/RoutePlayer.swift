@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public actor RoutePlayer: RoutePlaying {
     public private(set) var state: PlaybackState = .idle
@@ -82,7 +83,24 @@ public actor RoutePlayer: RoutePlaying {
     private var delivery = Delivery.idle
     private var holdTicks = 0
     private var heldLastTick = false
-    private var bindingPhone: String?
+    private struct PendingBinding {
+        let udid: String
+        let token: RouteDeliveryToken
+        let task: Task<BindOutcome, Never>
+    }
+
+    private struct BindOutcome {
+        let result: Result<RouteLocationBinding?, ParrotError>
+        let submittedSession: LocationSessionID?
+
+        var fenceBinding: RouteLocationBinding? {
+            if case let .success(binding) = result { return binding }
+            // The fence needs only the helper generation and the bind request ID.
+            return submittedSession.map { RouteLocationBinding(session: $0, usbDeviceID: 0) }
+        }
+    }
+
+    private var pendingBinding: PendingBinding?
     private var phoneToFence: (udid: String, binding: RouteLocationBinding)?
     private var acknowledgedSession: LocationSessionID?
     private var submittedSession: LocationSessionID?
@@ -125,6 +143,7 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     deinit {
+        pendingBinding?.token.revoke()
         delivery.revokeOutstanding()
         driver?.cancel()
         planDeadlineTask?.cancel()
@@ -155,7 +174,7 @@ public actor RoutePlayer: RoutePlaying {
         guard !shuttingDown else { return }
         let operation = UUID()
         transition = operation
-        let settlingPhone = phoneToFence?.udid ?? failedPhoneRoute?.udid
+        let settlingPhone = phoneToFence?.udid ?? pendingBinding?.udid ?? failedPhoneRoute?.udid
         let settlement = await settlePlayback(operation: operation)
         guard transition == operation else { return }
         if settlement == .locationUncertain, case .phone = target {
@@ -180,19 +199,33 @@ public actor RoutePlayer: RoutePlaying {
             }
         }
         if case let .phone(udid) = target {
-            bindingPhone = udid
-            do throws(ParrotError) {
-                let binding = try await locationService.bindRouteLocation(udid: udid)
-                guard transition == operation else { return }
-                bindingPhone = nil
+            let pending = requestBinding(udid: udid)
+            pendingBinding = pending
+            let outcome = await withTaskCancellationHandler {
+                await pending.task.value
+            } onCancel: {
+                pending.token.revoke()
+            }
+            guard transition == operation else { return }
+            if Task.isCancelled {
+                await stop()
+                return
+            }
+            switch outcome.result {
+            case let .success(binding?):
+                pendingBinding = nil
                 phoneToFence = (udid, binding)
                 if wasLost(binding.session) {
                     failPlayback(Self.disconnected)
                     return
                 }
-            } catch {
-                guard transition == operation else { return }
+            case .success(nil):
+                pendingBinding = nil
+                return
+            case let .failure(error):
+                phoneToFence = outcome.fenceBinding.map { (udid, $0) }
                 failPlayback(Self.playbackError(error))
+                pendingBinding = nil
                 return
             }
         }
@@ -272,8 +305,32 @@ public actor RoutePlayer: RoutePlaying {
         }
     }
 
+    private func requestBinding(udid: String) -> PendingBinding {
+        let token = RouteDeliveryToken()
+        let task = Task { [locationService] in
+            let submitted = OSAllocatedUnfairLock<LocationSessionID?>(initialState: nil)
+            let result: Result<RouteLocationBinding?, ParrotError>
+            do throws(ParrotError) {
+                if let revocable = locationService as? any RevocableRouteBinding {
+                    result = .success(try await revocable.bindRouteLocation(udid: udid, deliveryToken: token) { session in
+                        submitted.withLock { $0 = session }
+                    })
+                } else if token.isRevoked {
+                    result = .success(nil)
+                } else {
+                    result = .success(try await locationService.bindRouteLocation(udid: udid))
+                }
+            } catch {
+                token.revoke()
+                result = .failure(error)
+            }
+            return BindOutcome(result: result, submittedSession: token.hasStartedFrame ? submitted.withLock { $0 } : nil)
+        }
+        return PendingBinding(udid: udid, token: token, task: task)
+    }
+
     public func handleEngineEvent(_ event: EngineEvent) {
-        if let bindingPhone {
+        if let bindingPhone = pendingBinding?.udid {
             switch event {
             case let .sessionLost(udid, session, _) where udid.caseInsensitiveCompare(bindingPhone) == .orderedSame:
                 lostSessions.insert(session)
@@ -323,7 +380,7 @@ public actor RoutePlayer: RoutePlaying {
     public func stop() async {
         let operation = UUID()
         transition = operation
-        let settlingPhone = phoneToFence?.udid ?? failedPhoneRoute?.udid
+        let settlingPhone = phoneToFence?.udid ?? pendingBinding?.udid ?? failedPhoneRoute?.udid
         let settlement = await settlePlayback(operation: operation)
         guard transition == operation else { return }
         if settlement == .locationUncertain {
@@ -337,7 +394,7 @@ public actor RoutePlayer: RoutePlaying {
 
     private func settlePlayback(operation: UUID) async -> RouteWriteSettlement {
         cancelPlayback()
-        guard let (udid, binding) = phoneToFence else {
+        guard phoneToFence != nil || pendingBinding != nil else {
             driver = nil
             if unreportedWriteUncertainty {
                 unreportedWriteUncertainty = false
@@ -349,7 +406,15 @@ public actor RoutePlayer: RoutePlaying {
         if let fenceTask {
             task = fenceTask
         } else {
-            task = Task { [locationService, driver] in
+            task = Task { [locationService, driver, phoneToFence, pendingBinding] in
+                let fenceTarget: (udid: String, binding: RouteLocationBinding)?
+                if let pendingBinding {
+                    let outcome = await pendingBinding.task.value
+                    fenceTarget = outcome.fenceBinding.map { (pendingBinding.udid, $0) }
+                } else {
+                    fenceTarget = phoneToFence
+                }
+                guard let (udid, binding) = fenceTarget else { return .settled(nil) }
                 let result: RouteWriteSettlement
                 if let engine = locationService as? any RouteWriteReconciling {
                     result = await engine.reconcileLocationWrites(udid: udid, binding: binding)
@@ -365,6 +430,7 @@ public actor RoutePlayer: RoutePlaying {
         let result = await task.value
         if transition == operation {
             fenceTask = nil
+            pendingBinding = nil
             phoneToFence = nil
             driver = nil
             delivery = .idle
@@ -514,14 +580,16 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     private func failPlayback(_ error: ParrotError) {
-        failedPhoneRoute = (phoneToFence?.udid ?? bindingPhone).map { FailedPhoneRoute(udid: $0, writesSettled: false) }
+        failedPhoneRoute = (phoneToFence?.udid ?? pendingBinding?.udid).map {
+            FailedPhoneRoute(udid: $0, writesSettled: false)
+        }
         cancelPlayback()
         updateState(.failed(error))
     }
 
     private func cancelPlayback() {
         driver?.cancel()
-        bindingPhone = nil
+        pendingBinding?.token.revoke()
         generation = nil
         simulator = nil
         ambient = nil

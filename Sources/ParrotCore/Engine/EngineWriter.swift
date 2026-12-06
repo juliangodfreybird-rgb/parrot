@@ -9,6 +9,7 @@ final class RouteDeliveryToken: Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State.pending)
 
     var isRevoked: Bool { state.withLock { $0 == .revoked } }
+    var hasStartedFrame: Bool { state.withLock { $0 == .started } }
 
     func revoke() {
         state.withLock { if $0 == .pending { $0 = .revoked } }

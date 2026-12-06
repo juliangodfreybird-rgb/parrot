@@ -6,6 +6,7 @@ enum ServiceFactory {
         let location: any LocationService
         let tunnel: any TunnelProvider
         let routePlanner: any RoutePlanner
+        let routeConsent: RoutePlanningConsent
         let routePlayer: any RoutePlaying
         let signalEstimator: any SignalEstimator
         let cellTowers: any CellTowerData
@@ -44,8 +45,9 @@ enum ServiceFactory {
             testTowerToken = liveStore.testToken
         }
         let estimator = LocalSignalEstimator(towers: store)
-        let planner = ValhallaRoutePlanner(isAllowed: { RouteModel.realRoadsAllowed })
-        return Services(location: location, tunnel: tunnel, routePlanner: planner,
+        let consent = RoutePlanningConsent()
+        let planner = ValhallaRoutePlanner(consent: consent)
+        return Services(location: location, tunnel: tunnel, routePlanner: planner, routeConsent: consent,
                         routePlayer: RoutePlayer(locationService: location, planner: planner,
                                                  signalEstimator: estimator),
                         signalEstimator: estimator, cellTowers: store, testTowerToken: testTowerToken)
