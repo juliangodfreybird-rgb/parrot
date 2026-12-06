@@ -1,11 +1,6 @@
 import Foundation
 import ParrotCore
 
-struct MapPin: Equatable {
-    let coordinate: Coordinate
-    let name: String
-}
-
 struct HeldLocation: Equatable {
     let pin: MapPin
     let phone: PhoneSummary

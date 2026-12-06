@@ -375,7 +375,7 @@ final class AmbientModel {
 
     /// Replaces the whole Wander setup with a saved one, checked like UI edits.
     func load(_ area: WanderArea) {
-        guard loadAllowed() else { onLoadMessage(RouteModel.loadBlockedMessage); return }
+        guard loadAllowed() else { onLoadMessage(SavedLoad.blockedMessage); return }
         onLoadMessage(nil)
         wanderCenter = area.center.isValid ? area.center : nil
         wanderRadius = Self.clampedRadius(area.radiusMeters)
@@ -403,7 +403,7 @@ final class AmbientModel {
 
     /// Replaces the whole House setup with a saved one, checked like UI edits.
     func load(_ area: HouseArea) {
-        guard loadAllowed() else { onLoadMessage(RouteModel.loadBlockedMessage); return }
+        guard loadAllowed() else { onLoadMessage(SavedLoad.blockedMessage); return }
         var outline = area.outline.filter(\.isValid)
         guard outline.count >= 3 else {
             onLoadMessage("This saved house needs at least 3 corners.")

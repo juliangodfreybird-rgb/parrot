@@ -29,6 +29,7 @@ targets:
     platform: macOS
     sources:
       - path: App/Parrot
+      - path: App/Shared
       - path: App/TunnelHelper/install-connection.sh
         buildPhase: resources
       - path: App/TunnelHelper/tunnel_daemon.py
@@ -68,7 +69,10 @@ targets:
     deploymentTarget: "17.4"
     sources:
       - path: App/ParrotPhone
+      - path: App/Shared
       - path: App/Parrot/Model/PlacesStore.swift
+      - path: App/Parrot/Model/AmbientModel.swift
+      - path: App/Parrot/Model/LibraryModel.swift
       - path: App/Parrot/Views/MapOverlayGeometry.swift
     dependencies:
       - package: ParrotKit

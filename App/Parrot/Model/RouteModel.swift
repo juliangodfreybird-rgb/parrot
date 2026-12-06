@@ -261,7 +261,7 @@ final class RouteModel {
     var loadAllowed: () -> Bool = { true }
     var onLoadMessage: (String?) -> Void = { _ in }
     var canLoadSaved: Bool { canEdit && !hasPhoneSession && !failedPhoneRoute && loadAllowed() }
-    static let loadBlockedMessage = "Stop the current session before loading a saved item."
+    static let loadBlockedMessage = SavedLoad.blockedMessage
 
     func load(mode newMode: TravelMode, points: [Coordinate]) {
         guard canLoadSaved else { onLoadMessage(Self.loadBlockedMessage); return }
