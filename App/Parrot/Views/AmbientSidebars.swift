@@ -1,0 +1,385 @@
+import SwiftUI
+import ParrotCore
+
+// MARK: - Wander
+
+struct WanderSidebar: View {
+    let model: AppModel
+    let searchFocusRequest: Int
+    let onChoose: (MapPin) -> Void
+
+    private var ambient: AmbientModel { model.ambient }
+    private var route: RouteModel { model.route }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 15) {
+                    editor.disabled(!route.canEdit)
+                }
+                .padding(14)
+            }
+            Divider()
+            AmbientPlaybackControls(model: model, kind: .wander, canStart: ambient.wanderArea != nil)
+                .padding(14)
+        }
+    }
+
+    private var editor: some View {
+        @Bindable var ambient = ambient
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(ambient.wanderCenter == nil ? "Click the map to set the middle of the area"
+                 : "Click the map to move the middle of the area")
+                .font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Picker("How they get around", selection: $ambient.wanderMode) {
+                ForEach([TravelMode.walk, .bike], id: \.self) { mode in
+                    Label(mode.title, systemImage: mode.symbol).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            PlaceSearchField(prompt: ambient.wanderTool == .addFavorite ? "Search for a favourite spot"
+                                : "Search for a place", focusRequest: searchFocusRequest, onChoose: onChoose)
+                .padding(-12)
+
+            radiusSection
+            favoritesSection
+
+            if ambient.wanderCenter != nil {
+                Button("Clear area", role: .destructive) { ambient.clearWander() }
+                    .buttonStyle(.borderless)
+                    .font(.callout)
+            }
+        }
+    }
+
+    private var radiusSection: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("Size of the area").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(AmbientDisplay.size(ambient.wanderRadius, units: route.units)) from the middle")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: Binding(
+                get: { AmbientDisplay.sliderPosition(for: ambient.wanderRadius) },
+                set: { ambient.setRadius(AmbientDisplay.radius(forSliderPosition: $0)) }
+            ), in: 0...1)
+            .accessibilityLabel("Size of the area")
+            .accessibilityValue(AmbientDisplay.size(ambient.wanderRadius, units: route.units))
+            HStack(spacing: 6) {
+                ForEach(AmbientModel.presets, id: \.name) { preset in
+                    Button(preset.name) { ambient.setRadius(preset.meters) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private var favoritesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Favourite spots").font(.subheadline.weight(.semibold))
+            if ambient.favorites.isEmpty {
+                Text("Places they like to stop and hang out, like a café or a bench.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(ambient.favorites) { spot in
+                FavoriteRow(ambient: ambient, spot: spot)
+            }
+            if ambient.wanderTool == .addFavorite {
+                HStack {
+                    Label("Click the map to drop the pin", systemImage: "star.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Cancel") { ambient.wanderTool = .setCenter }
+                        .buttonStyle(.borderless)
+                }
+            } else {
+                Button {
+                    ambient.wanderTool = .addFavorite
+                } label: {
+                    Label("Add favourite", systemImage: "star")
+                }
+                .controlSize(.regular)
+            }
+        }
+    }
+}
+
+private struct FavoriteRow: View {
+    let ambient: AmbientModel
+    let spot: FavoriteSpot
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: "star.fill").foregroundStyle(.yellow)
+                    .accessibilityHidden(true)
+                TextField("Name (for example, Café)", text: Binding(
+                    get: { spot.name ?? "" }, set: { ambient.renameFavorite(spot.id, to: $0) }))
+                    .textFieldStyle(.roundedBorder)
+                Button {
+                    ambient.removeFavorite(spot.id)
+                } label: {
+                    Image(systemName: "xmark.circle")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Remove \(spot.name ?? "favourite spot")")
+                .help("Remove this favourite")
+            }
+            HStack(spacing: 2) {
+                Text("How much they like it")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                ForEach(1...5, id: \.self) { value in
+                    Button {
+                        ambient.setWeight(spot.id, to: value)
+                    } label: {
+                        Image(systemName: value <= spot.weight ? "heart.fill" : "heart")
+                            .foregroundStyle(value <= spot.weight ? Color.pink : Color.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(value) out of 5")
+                }
+            }
+            .accessibilityElement(children: .contain)
+            if ambient.isOutsideWander(spot) {
+                Label("This spot is outside the area", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(8)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+// MARK: - House
+
+struct HouseSidebar: View {
+    let model: AppModel
+    let searchFocusRequest: Int
+    let onFind: (MapPin) -> Void
+
+    private var ambient: AmbientModel { model.ambient }
+    private var route: RouteModel { model.route }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                editor
+                    .disabled(!route.canEdit)
+                    .padding(14)
+            }
+            Divider()
+            AmbientPlaybackControls(model: model, kind: .house, canStart: ambient.houseOutlineIsValid)
+                .padding(14)
+        }
+    }
+
+    private var editor: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(ambient.houseTool == .bedroom ? "Click inside the house to place the bedroom"
+                 : "Click around the house to outline it")
+                .font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+
+            PlaceSearchField(prompt: "Search for the address", focusRequest: searchFocusRequest, onChoose: onFind)
+                .padding(-12)
+
+            Text(outlineHelp)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Button {
+                    ambient.undoCorner()
+                } label: {
+                    Label("Undo last corner", systemImage: "arrow.uturn.backward")
+                }
+                .disabled(ambient.houseOutline.isEmpty)
+                Button("Clear", role: .destructive) { ambient.clearHouse() }
+                    .disabled(ambient.houseOutline.isEmpty && ambient.bedroom == nil)
+            }
+            .controlSize(.regular)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Bedroom (optional)").font(.subheadline.weight(.semibold))
+                Text("At night they stay here.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if ambient.houseTool == .bedroom {
+                    HStack {
+                        Label("Click inside the outline", systemImage: "bed.double.fill")
+                            .font(.callout)
+                            .foregroundStyle(.purple)
+                        Spacer()
+                        Button("Cancel") { ambient.houseTool = .outline }
+                            .buttonStyle(.borderless)
+                    }
+                } else {
+                    HStack {
+                        Button {
+                            ambient.houseTool = .bedroom
+                        } label: {
+                            Label(ambient.bedroom == nil ? "Bedroom" : "Move bedroom", systemImage: "bed.double.fill")
+                        }
+                        if ambient.bedroom != nil {
+                            Button("Remove") { ambient.removeBedroom() }
+                        }
+                    }
+                }
+                if ambient.bedroomIsOutside {
+                    Label("The bedroom is outside the outline. Move it inside the house.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var outlineHelp: String {
+        switch ambient.houseOutline.count {
+        case 0: "Add a corner each time you click. You need at least 3."
+        case 1, 2: "Keep clicking to add more corners. You need at least 3."
+        default: "\(ambient.houseOutline.count) corners. They’ll move around slowly inside this outline."
+        }
+    }
+}
+
+// MARK: - Shared controls
+
+struct AmbientPlaybackControls: View {
+    let model: AppModel
+    let kind: AmbientKind
+    let canStart: Bool
+
+    private var route: RouteModel { model.route }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if route.playingAmbient != nil {
+                RouteHUD(model: model)
+                HStack {
+                    Button {
+                        Task { await model.toggleRoutePause() }
+                    } label: {
+                        Label(isPaused ? "Resume" : "Pause", systemImage: isPaused ? "play.fill" : "pause.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(!route.canPauseOrResume)
+                    RouteStopButton(model: model)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            } else {
+                if case let .failed(error) = route.playbackState {
+                    Text(error.message).font(.callout).foregroundStyle(.secondary)
+                }
+                startControls
+                if model.showsRouteStop {
+                    RouteStopButton(model: model)
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                }
+            }
+            if model.heldLocation != nil {
+                RouteRestoreButton(model: model)
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+            }
+        }
+    }
+
+    private var startControls: some View {
+        @Bindable var route = route
+        let ready = canStart && route.canBeginAmbient
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button {
+                    Task { await model.previewAmbient(kind) }
+                } label: {
+                    Label("Preview", systemImage: "play")
+                        .frame(maxWidth: .infinity, minHeight: 20)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!ready || model.spoofState.isBusy)
+                .help("Watch it move on the map. Nothing is sent to your iPhone.")
+                Picker("Preview speed", selection: $route.previewSpeed) {
+                    ForEach(PreviewSpeed.allCases, id: \.self) { speed in
+                        Text("\(speed.rawValue)×").tag(speed)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            Button {
+                Task { await model.startPhoneAmbient(kind) }
+            } label: {
+                Label("Start on iPhone", systemImage: "iphone")
+                    .frame(maxWidth: .infinity, minHeight: 24)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!ready || model.phoneRouteUnavailable != nil)
+            .accessibilityHint(model.phoneRouteUnavailable ?? "Start this on your iPhone.")
+            if !canStart {
+                Text(kind == .wander ? "Click the map to set the middle of the area first."
+                     : "Outline the house with at least 3 corners first.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let message = model.phoneRouteUnavailable {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .controlSize(.large)
+    }
+
+    private var isPaused: Bool {
+        if case .paused = route.playbackState { return true }
+        return false
+    }
+}
+
+@MainActor enum AmbientDisplay {
+    private static let ratio = WanderArea.radiusRange.upperBound / WanderArea.radiusRange.lowerBound
+
+    static func sliderPosition(for meters: Double) -> Double {
+        let clamped = AmbientModel.clampedRadius(meters)
+        return log(clamped / WanderArea.radiusRange.lowerBound) / log(ratio)
+    }
+
+    /// Log scale so small parks and whole towns are both easy to pick; rounded to tidy numbers.
+    static func radius(forSliderPosition position: Double) -> Double {
+        let raw = WanderArea.radiusRange.lowerBound * pow(ratio, min(1, max(0, position)))
+        let step: Double = raw < 500 ? 10 : raw < 2_000 ? 50 : 100
+        return AmbientModel.clampedRadius((raw / step).rounded() * step)
+    }
+
+    static func size(_ meters: Double, units: RouteUnits) -> String {
+        switch units {
+        case .kilometers:
+            if meters < 1_000 { return "\(Int(meters.rounded())) m" }
+            return "\((meters / 1_000).formatted(.number.precision(.fractionLength(0...1)))) km"
+        case .miles:
+            let feet = meters * 3.28084
+            if feet < 1_000 { return "\(Int((feet / 10).rounded()) * 10) ft" }
+            return "\((meters / 1_609.344).formatted(.number.precision(.fractionLength(0...1)))) mi"
+        }
+    }
+}

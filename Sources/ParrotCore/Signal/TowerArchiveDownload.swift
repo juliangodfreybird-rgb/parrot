@@ -15,7 +15,9 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
         "application/download", "application/x-compressed"
     ]
     private static let diagnosticLimit = 4_096
-    private static let redirectHosts = ["opencellid.org", "amazonaws.com", "cloudfront.net"]
+    private static let redirectHosts: Set<String> = ["opencellid.org"]
+    private static let serverError = ParrotError(code: "tower_server_error", message:
+        "OpenCelliD couldn't provide the tower file right now. Try again later.")
 
     private let transfer = OSAllocatedUnfairLock(initialState: Transfer())
     private let export: TowerExport
@@ -23,7 +25,6 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
     private let token: String
     private let progress: @Sendable (Double?) -> Void
     private var redirects = 0
-    private var responseStatus = 200
     private var expectedBytes: Int64 = -1
     private var receivedBytes = 0
     private var parser: TowerArchiveParser?
@@ -74,18 +75,28 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
     }
 
     static func redirectRequest(to url: URL?, token: String, redirects: Int) -> URLRequest? {
-        guard redirects < 3, let url, let host = url.host?.lowercased(), url.scheme == "https",
-              url.user == nil, url.password == nil,
-              redirectHosts.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else { return nil }
-        let isOpenCellID = host == "opencellid.org" || host.hasSuffix(".opencellid.org")
-        if !isOpenCellID {
-            let destination = url.absoluteString
-            guard !destination.contains(token), destination.removingPercentEncoding?.contains(token) != true else {
-                return nil
-            }
+        guard redirects < 3, let url, let host = url.host?.lowercased(), url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil, redirectHosts.contains(host) else { return nil }
+
+        var destination = url.absoluteString
+        while true {
+            guard !destination.contains(token), !hasCredentialQuery(in: destination),
+                  let decoded = destination.removingPercentEncoding else { return nil }
+            if decoded == destination { break }
+            destination = decoded
         }
+
         // Rebuild the GET so URLSession's proposed headers and referrer cannot carry the token.
         return archiveRequest(to: url)
+    }
+
+    private static func hasCredentialQuery(in destination: String) -> Bool {
+        guard let query = destination.firstIndex(of: "?") else { return false }
+        // Decoding can reveal query delimiters inside an encoded URL or value.
+        return destination[query...].split { $0 == "?" || $0 == "&" || $0 == ";" }.contains { item in
+            let name = item.prefix { $0 != "=" && $0 != "#" }.lowercased()
+            return name == "token" || name == "key" || name == "apikey"
+        }
     }
 
     static func archiveRequest(to url: URL) -> URLRequest {
@@ -103,17 +114,23 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
             try checkCancellation()
             if let failure { throw failure }
             guard let http = response as? HTTPURLResponse else { throw CellTowerIndex.invalidExport }
-            responseStatus = http.statusCode
-            if responseStatus == 404 { throw OpenCellIDStore.missingArchive }
-            let type = http.mimeType?.lowercased() ?? ""
-            if responseStatus == 200, Self.archiveTypes.contains(type) {
-                let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
-                guard encoding == nil || encoding == "identity" else { throw CellTowerIndex.invalidExport }
-                expectedBytes = response.expectedContentLength
-                guard expectedBytes <= export.remainingCompressedBytes else { throw TowerExport.tooLarge }
-                parser = try TowerArchiveParser(export: export, mcc: mcc)
-            } else if responseStatus == 200 && !["text/plain", "text/html", "application/json"].contains(type) {
-                throw CellTowerIndex.invalidExport
+            switch http.statusCode {
+            case 401, 403: throw OpenCellIDStore.badToken
+            case 404: throw OpenCellIDStore.missingArchive
+            case 429: throw OpenCellIDStore.dailyLimit
+            case 200:
+                let type = http.mimeType?.lowercased() ?? ""
+                if Self.archiveTypes.contains(type) {
+                    let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+                    guard encoding == nil || encoding == "identity" else { throw CellTowerIndex.invalidExport }
+                    expectedBytes = response.expectedContentLength
+                    guard expectedBytes <= export.remainingCompressedBytes else { throw TowerExport.tooLarge }
+                    parser = try TowerArchiveParser(export: export, mcc: mcc)
+                } else if !["text/plain", "text/html", "application/json"].contains(type) {
+                    throw CellTowerIndex.invalidExport
+                }
+            case 400..<500: break
+            default: throw Self.serverError
             }
             completionHandler(.allow)
         } catch {
@@ -128,8 +145,8 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
         do {
             try checkCancellation()
             guard let parser else {
-                diagnostic.append(data.prefix(Self.diagnosticLimit - diagnostic.count))
-                if diagnostic.count == Self.diagnosticLimit { throw diagnosticError }
+                guard data.count <= Self.diagnosticLimit - diagnostic.count else { throw Self.serverError }
+                diagnostic.append(data)
                 return
             }
             try export.receive(compressed: data.count)
@@ -166,41 +183,35 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
 
     private struct ServerError: Decodable {
         let status: String
-        let message: String
+        let code: String?
+        let message: String?
     }
 
     private var diagnosticError: ParrotError {
-        if responseStatus == 429 { return OpenCellIDStore.dailyLimit }
-        let payload = try? JSONDecoder().decode(ServerError.self, from: diagnostic)
-        let message = payload?.status.lowercased() == "error" ? payload?.message : nil
-        let reason = (message ?? String(decoding: diagnostic, as: UTF8.self))
-            .replacingOccurrences(of: #"(?i)https?://\S+"#, with: "[redacted]", options: .regularExpression)
-            .replacingOccurrences(of: token, with: "[redacted]", options: .caseInsensitive)
+        if let payload = try? JSONDecoder().decode(ServerError.self, from: diagnostic),
+           payload.status.lowercased() == "error" {
+            return payload.code.flatMap { Self.recognizedError($0, structured: true) }
+                ?? payload.message.flatMap { Self.recognizedError($0, structured: true) }
+                ?? Self.serverError
+        }
+        return Self.recognizedError(String(decoding: diagnostic, as: UTF8.self), structured: false) ?? Self.serverError
+    }
+
+    private static func recognizedError(_ reason: String, structured: Bool) -> ParrotError? {
+        // Only ever map to fixed local messages; the provider's text is never displayed.
         let words = reason.lowercased().split { !$0.isLetter && !$0.isNumber }
-        let normalized = words.joined(separator: " ")
-        if words.contains("quota") || words.contains("daily") || words.contains("limit") ||
-            normalized.contains("rate limited") || normalized.contains("too many requests") {
+        let text = words.joined(separator: " ")
+        if text.contains("rate limit") || text.contains("too many requests") || text.contains("quota") ||
+            text.contains("daily") && text.contains("limit") || text.contains("limit reached") ||
+            text.contains("limit exceeded") || text.contains("allowance exhausted") {
             return OpenCellIDStore.dailyLimit
         }
-        if words.contains("token") || words.contains("apikey") || normalized.contains("api key") {
+        if text.contains("invalid token") || text.contains("token expired") || text.contains("api key not known") ||
+            text.contains("invalid api key") || text.contains("invalid key") {
             return OpenCellIDStore.badToken
         }
-        if normalized.contains("not found") || normalized.contains("no data") {
-            return OpenCellIDStore.missingArchive
-        }
-        if responseStatus == 401 || responseStatus == 403 { return OpenCellIDStore.badToken }
-        if message != nil {
-            // Only display structured errors, and omit URLs and any reflected credentials.
-            let reason = reason.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            let decoded = reason.removingPercentEncoding ?? reason
-            if !reason.isEmpty, decoded.range(of: token, options: .caseInsensitive) == nil {
-                return ParrotError(code: "tower_server_error", message: "OpenCelliD couldn’t provide the tower file. \(reason.prefix(240))")
-            }
-            return ParrotError(code: "tower_server_error", message: "OpenCelliD couldn’t provide the tower file.")
-        }
-        if responseStatus != 200 {
-            return ParrotError(code: "tower_server_error", message: "OpenCelliD couldn’t provide the tower file (HTTP \(responseStatus)).")
-        }
-        return CellTowerIndex.invalidExport
+        // Only an explicit structured code may skip an MCC; free text never does.
+        if structured ? text == "file not found" : reason.trimmingCharacters(in: .whitespacesAndNewlines) == "FILE_NOT_FOUND" { return OpenCellIDStore.missingArchive }
+        return nil
     }
 }

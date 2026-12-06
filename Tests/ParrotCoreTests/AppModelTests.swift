@@ -422,6 +422,78 @@ import Testing
         try #require(await service.routeWrites.count == count)
     }
 
+    @Test func ambientSetupsPersistAndValidate() throws {
+        let defaults = MemoryDefaults()
+        let ambient = AmbientModel(defaults: defaults)
+        #expect(ambient.wanderArea == nil)
+        ambient.wanderClick(pin)
+        ambient.setRadius(1)
+        #expect(ambient.wanderRadius == WanderArea.radiusRange.lowerBound)
+        ambient.setRadius(1_000_000)
+        #expect(ambient.wanderRadius == WanderArea.radiusRange.upperBound)
+        ambient.wanderMode = .drive
+        #expect(ambient.wanderMode == .walk)
+        ambient.wanderMode = .bike
+        ambient.wanderTool = .addFavorite
+        ambient.wanderClick(MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "Dropped pin"))
+        #expect(ambient.wanderTool == .setCenter)
+        let spot = try #require(ambient.favorites.first)
+        ambient.renameFavorite(spot.id, to: "Café")
+        ambient.setWeight(spot.id, to: 99)
+
+        let square = [(0.0, 0.0), (0.0, 0.001), (0.001, 0.001), (0.001, 0.0)]
+        for (lat, lon) in square {
+            ambient.houseClick(MapPin(coordinate: Coordinate(latitude: lat, longitude: lon), name: "Dropped pin"))
+        }
+        ambient.houseTool = .bedroom
+        ambient.houseClick(MapPin(coordinate: Coordinate(latitude: 0.0005, longitude: 0.0005), name: "Dropped pin"))
+        #expect(!ambient.bedroomIsOutside)
+        #expect(ambient.houseTool == .outline)
+
+        let reloaded = AmbientModel(defaults: defaults)
+        #expect(reloaded.wanderArea == ambient.wanderArea)
+        #expect(reloaded.wanderMode == .bike)
+        #expect(reloaded.favorites.first?.name == "Café")
+        #expect(reloaded.favorites.first?.weight == 5)
+        #expect(reloaded.houseArea == ambient.houseArea)
+        #expect(reloaded.houseOutlineIsValid)
+
+        reloaded.bedroom = Coordinate(latitude: 0.01, longitude: 0.01)
+        #expect(reloaded.bedroomIsOutside)
+        reloaded.undoCorner()
+        reloaded.undoCorner()
+        #expect(!reloaded.houseOutlineIsValid)
+        #expect(reloaded.plan(for: .house) == nil)
+    }
+
+    @Test func houseStartsOnPhoneAndTeleportOrRestoreStopsIt() async throws {
+        let (model, service, _) = try await makeModel()
+        #expect(model.ambient.plan(for: .house) == nil)
+        for (lat, lon) in [(1.0, 2.0), (1.0, 2.001), (1.001, 2.001), (1.001, 2.0)] {
+            model.ambient.houseClick(MapPin(coordinate: Coordinate(latitude: lat, longitude: lon), name: "Dropped pin"))
+        }
+        await model.previewAmbient(.house)
+        try await waitUntil { model.route.playingAmbient != nil }
+        try await waitUntil { model.route.previewPosition != nil }
+        #expect(await service.routeWrites.isEmpty)
+        #expect(!model.route.canEdit)
+
+        await model.startPhoneAmbient(.house)
+        try await waitUntil { model.heldLocation != nil }
+        try await waitUntil { model.route.sample != nil }
+        #expect(model.route.playingAmbient != nil)
+        #expect(model.showsRouteStop)
+
+        await model.teleport(to: pin.coordinate)
+        #expect(model.route.playingAmbient == nil)
+
+        await model.startPhoneAmbient(.house)
+        try await waitUntil { model.route.playingAmbient != nil }
+        await model.restoreRealLocation()
+        #expect(model.route.playingAmbient == nil)
+        #expect(model.heldLocation == nil)
+    }
+
     private func waitForFence(_ service: TestLocationService) async throws {
         let deadline = ContinuousClock.now + .seconds(2)
         while await !service.fenceIsWaiting && ContinuousClock.now < deadline {

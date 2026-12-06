@@ -187,6 +187,49 @@ struct StopSignPlannerTests {
     }
 
     @Test(arguments: [false, true])
+    func adjacentEdgeWayIDDoesNotOverrideTheEdgeUnderTheStop(_ hasWayIDAtStop: Bool) async throws {
+        let junction = Coordinate(latitude: 40, longitude: -74.9985)
+        let stop = Coordinate(latitude: 40, longitude: -74.99851)
+        let points = [start, junction, end]
+        let currentWay = hasWayIDAtStop ? #","way_id":30"# : ""
+        let adjacentWay = hasWayIDAtStop ? 20 : 30
+        let stub = PlannerStub(trip(points), trace: trace(points, edges: """
+            {"begin_shape_index":0,"end_shape_index":1\(currentWay)},
+            {"begin_shape_index":1,"end_shape_index":2,"way_id":\(adjacentWay)}
+            """), overpass: stops([
+                node(1, stop, #", "direction":"forward""#), point(10, start), point(11, end), way(20, [10, 1, 11]),
+            ]))
+        let route = try await stub.planner.plan(mode: .drive, waypoints: waypoints)
+        if hasWayIDAtStop {
+            #expect(route.trafficControls.isEmpty)
+        } else {
+            try #require(route.trafficControls.count == 1)
+            let control = try #require(route.trafficControls.first)
+            #expect(StopSignRule.rules(in: route)[control.pathIndex] == .outbound)
+            #expect(MovementGeodesy.distance(from: route.path[control.pathIndex], to: stop) < 0.01)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func sharedEndpointUsesGeometryOnTheEdgeWithoutAWayID(_ wayFollowsUnidentifiedEdge: Bool) async throws {
+        let junction = Coordinate(latitude: 40, longitude: -74.9985)
+        let turnEnd = Coordinate(latitude: 40.001, longitude: junction.longitude)
+        let points = [start, junction, turnEnd]
+        let stub = PlannerStub(trip(points), trace: trace(points, edges: """
+            {"begin_shape_index":0,"end_shape_index":1,"way_id":30},
+            {"begin_shape_index":1,"end_shape_index":2}
+            """), overpass: stops([
+                node(1, junction, #", "direction":"both""#),
+                point(10, start), point(11, turnEnd), way(20, wayFollowsUnidentifiedEdge ? [1, 11] : [10, 1]),
+            ]))
+        let route = try await stub.planner.plan(mode: .drive, waypoints: [start, turnEnd])
+        #expect(route.trafficControls.count == (wayFollowsUnidentifiedEdge ? 1 : 0))
+        if let control = route.trafficControls.first {
+            #expect(route.path[control.pathIndex] == junction)
+        }
+    }
+
+    @Test(arguments: [false, true])
     func acceptsShortWaysTraversedEndToEndAndUsesWayIDsWhenPresent(_ hasWayIDs: Bool) async throws {
         let shortStart = Coordinate(latitude: 40, longitude: -74.9991)
         let stop = Coordinate(latitude: 40, longitude: -74.999)

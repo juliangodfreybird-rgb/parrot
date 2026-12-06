@@ -8,6 +8,7 @@ public actor RoutePlayer: RoutePlaying {
     public private(set) var lastAcknowledgedFix: AcknowledgedRouteFix?
     /// The failed route's phone and whether a fence confirmed its location writes.
     public private(set) var failedPhoneRoute: FailedPhoneRoute?
+    public nonisolated let ambientActivity: AsyncStream<AmbientActivity?>
 
     public struct FailedPhoneRoute: Sendable {
         public let udid: String
@@ -55,6 +56,12 @@ public actor RoutePlayer: RoutePlaying {
     private let locationService: any LocationService
     private let seed: UInt64
     private let previewClock: @Sendable (@escaping @Sendable () async -> Bool) async -> Void
+    private let planner: (any RoutePlanner)?
+    private let activityContinuation: AsyncStream<AmbientActivity?>.Continuation
+    private var ambient: (any AmbientSource)?
+    private var planTask: Task<Void, Never>?
+    private var lastActivity: AmbientActivity?
+    private var ambientStart: Date?
     private let sampleContinuation: AsyncStream<MovementSample>.Continuation
     private let stateContinuation: AsyncStream<PlaybackState>.Continuation
     private let fixContinuation: AsyncStream<AcknowledgedRouteFix>.Continuation
@@ -74,32 +81,52 @@ public actor RoutePlayer: RoutePlaying {
     private var unreportedWriteUncertainty = false
     private var transition = UUID()
 
-    public init(locationService: any LocationService, seed: UInt64? = nil) {
-        self.init(locationService: locationService, seed: seed) { tick in
+    public init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil) {
+        self.init(locationService: locationService, planner: planner, seed: seed) { tick in
             await Self.runClock(every: .milliseconds(100), tick: tick)
         }
     }
 
-    init(locationService: any LocationService, seed: UInt64? = nil,
+    init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
          previewClock: @escaping @Sendable (@escaping @Sendable () async -> Bool) async -> Void) {
         self.locationService = locationService
+        self.planner = planner
         self.seed = seed ?? UInt64.random(in: .min ... .max)
         self.previewClock = previewClock
         (samples, sampleContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         (stateUpdates, stateContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(16))
         (acknowledgedFixes, fixContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        (ambientActivity, activityContinuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         stateContinuation.yield(.idle)
     }
 
     deinit {
         delivery.revokeOutstanding()
         driver?.cancel()
+        planTask?.cancel()
+        activityContinuation.finish()
         sampleContinuation.finish()
         stateContinuation.finish()
         fixContinuation.finish()
     }
 
     public func start(route: PlannedRoute, settings: MovementSettings, target: PlaybackTarget) async {
+        await begin(.route(route), settings: settings, target: target)
+    }
+
+    public func startAmbient(_ plan: AmbientPlan, settings: MovementSettings, target: PlaybackTarget) async {
+        await begin(.ambient(plan), settings: settings, target: target)
+    }
+
+    /// Test seam: the simulated wall-clock time at which the next ambient session begins.
+    func useAmbientStart(_ date: Date?) { ambientStart = date }
+
+    private enum Content {
+        case route(PlannedRoute)
+        case ambient(AmbientPlan)
+    }
+
+    private func begin(_ content: Content, settings: MovementSettings, target: PlaybackTarget) async {
         let operation = UUID()
         transition = operation
         let settlingPhone = phoneToFence?.udid ?? failedPhoneRoute?.udid
@@ -111,6 +138,19 @@ public actor RoutePlayer: RoutePlaying {
             return
         }
         failedPhoneRoute = nil
+        var newAmbient: (any AmbientSource)?
+        if case let .ambient(plan) = content {
+            do throws(ParrotError) {
+                newAmbient = try AmbientFactory.make(
+                    plan: plan, settings: settings, seed: seed, start: ambientStart ?? Date(),
+                    hasPlanner: planner != nil
+                )
+            } catch {
+                publishActivity(nil)
+                updateState(.failed(error))
+                return
+            }
+        }
         if case let .phone(udid) = target {
             bindingPhone = udid
             do throws(ParrotError) {
@@ -131,12 +171,21 @@ public actor RoutePlayer: RoutePlaying {
         let id = UUID()
         generation = id
         lastAcknowledgedFix = nil
-        simulator = MovementSimulator(route: route, settings: settings, seed: seed)
+        switch content {
+        case let .route(route):
+            simulator = MovementSimulator(route: route, settings: settings, seed: seed)
+            ambient = nil
+            publishActivity(nil)
+        case .ambient:
+            simulator = nil
+            ambient = newAmbient
+        }
         holdTicks = 0
         heldLastTick = false
         updateState(.playing(target))
-        if let sample = simulator?.advance(by: 0) {
+        if let sample = advanceSimulation(by: 0) {
             sampleContinuation.yield(sample)
+            afterAmbientAdvance(id: id)
         }
 
         switch target {
@@ -233,6 +282,7 @@ public actor RoutePlayer: RoutePlaying {
 
     public func update(settings: MovementSettings) {
         simulator?.update(settings: settings)
+        ambient?.update(settings: settings)
     }
 
     public func stop() async {
@@ -307,8 +357,9 @@ public actor RoutePlayer: RoutePlaying {
             seconds = 1
         }
 
-        guard let sample = simulator?.advance(by: seconds) else { return false }
+        guard let sample = advanceSimulation(by: seconds) else { return false }
         sampleContinuation.yield(sample)
+        afterAmbientAdvance(id: id)
         if sample.finished && !holding {
             updateState(.finished(target))
         }
@@ -433,11 +484,49 @@ public actor RoutePlayer: RoutePlaying {
         bindingPhone = nil
         generation = nil
         simulator = nil
+        ambient = nil
+        planTask?.cancel()
+        planTask = nil
+        publishActivity(nil)
         delivery.revokeOutstanding()
         acknowledgedSession = nil
         submittedSession = nil
         lostSessions.removeAll()
         stoppedEngines.removeAll()
+    }
+
+    private func advanceSimulation(by seconds: TimeInterval) -> MovementSample? {
+        if let ambient { return ambient.advance(by: seconds) }
+        return simulator?.advance(by: seconds)
+    }
+
+    private func publishActivity(_ activity: AmbientActivity?) {
+        guard activity != lastActivity else { return }
+        lastActivity = activity
+        activityContinuation.yield(activity)
+    }
+
+    /// Publishes the status line and runs at most one planner request at a time.
+    private func afterAmbientAdvance(id: UUID) {
+        guard let ambient else { return }
+        publishActivity(ambient.activity)
+        guard planTask == nil, let planner, let request = ambient.takeRequest() else { return }
+        planTask = Task { [weak self] in
+            let result: Result<PlannedRoute, ParrotError>
+            do throws(ParrotError) {
+                result = .success(try await planner.plan(mode: request.mode, waypoints: request.waypoints))
+            } catch {
+                result = .failure(error)
+            }
+            await self?.ambientPlanned(result, request: request.id, id: id)
+        }
+    }
+
+    private func ambientPlanned(_ result: Result<PlannedRoute, ParrotError>, request: Int, id: UUID) {
+        guard generation == id else { return }
+        planTask = nil
+        guard !Task.isCancelled else { return }
+        ambient?.deliver(result, request: request)
     }
 
     private func updateState(_ newState: PlaybackState) {

@@ -50,6 +50,7 @@ final class AppModel {
     private let tunnel: TunnelProvider
     let places: PlacesStore
     let route: RouteModel
+    let ambient: AmbientModel
     static let restoreUnconfirmed = ParrotError(code: "restore_unconfirmed", message:
         "Parrot sent the restore, but couldn’t confirm your iPhone received it. If your location still looks wrong, press Restore again or unplug and replug your iPhone.")
 
@@ -98,12 +99,14 @@ final class AppModel {
 
     init(locationService: LocationService, tunnel: TunnelProvider, places: PlacesStore = PlacesStore(),
          routePlanner: (any RoutePlanner)? = nil, routePlayer: (any RoutePlaying)? = nil,
-         signalEstimator: (any SignalEstimator)? = nil, routeDefaults: UserDefaults = .standard) {
+         signalEstimator: (any SignalEstimator)? = nil, routeDefaults: UserDefaults = .standard,
+         ambientDefaults: UserDefaults? = nil) {
         self.locationService = locationService
         self.tunnel = tunnel
         self.places = places
         route = RouteModel(planner: routePlanner, player: routePlayer,
                            signalEstimator: signalEstimator, defaults: routeDefaults)
+        ambient = AmbientModel(defaults: ambientDefaults ?? routeDefaults)
         lastError = places.loadError
     }
 
@@ -157,7 +160,7 @@ final class AppModel {
         return route.failedPhoneRoute || locationUncertainty != nil || routeHeld.map { wasLost($0.session) } == true
     }
 
-    var showsRouteStop: Bool { route.playingRoute != nil || showsPhoneRouteRecovery }
+    var showsRouteStop: Bool { route.isActive || showsPhoneRouteRecovery }
 
     var canStopRoute: Bool {
         showsRouteStop && !quitting && !spoofState.isBusy && !startingPhoneRoute && !route.commandInProgress
@@ -412,6 +415,42 @@ final class AppModel {
         }
         spoofState = .idle
         await route.start(target: .phone(udid: phone.id))
+    }
+
+    func previewAmbient(_ kind: AmbientKind) async {
+        guard !quitting, !spoofState.isBusy, !startingPhoneRoute, route.canBeginAmbient,
+              let plan = ambient.plan(for: kind) else { return }
+        startListening()
+        if case .failed = route.playbackState { await route.stop() }
+        guard !quitting else { return }
+        await route.stop()
+        guard !quitting else { return }
+        await route.startAmbient(plan, target: .preview(timeScale: Double(route.previewSpeed.rawValue)))
+    }
+
+    func startPhoneAmbient(_ kind: AmbientKind) async {
+        guard phoneRouteUnavailable == nil, route.canBeginAmbient, let phone = selectedPhone,
+              ambient.plan(for: kind) != nil else { return }
+        startingPhoneRoute = true
+        defer { startingPhoneRoute = false }
+        startListening()
+        await route.stop()
+        guard !quitting else { return }
+        do {
+            try await sendPendingRouteClear(to: phone.id)
+        } catch {
+            if !quitting { lastError = error }
+            return
+        }
+        // Re-read the plan: the user could have edited while the previous session stopped.
+        guard !quitting, selectedPhoneID == phone.id, route.canStartAmbient,
+              let plan = ambient.plan(for: kind), let anchor = ambient.anchor(for: kind) else { return }
+        routeRestoreLocation = HeldLocation(pin: anchor, phone: phone)
+        if case let .holding(location, session) = spoofState {
+            routeHeld = (location, session)
+        }
+        spoofState = .idle
+        await route.startAmbient(plan, target: .phone(udid: phone.id))
     }
 
     func toggleRoutePause() async {

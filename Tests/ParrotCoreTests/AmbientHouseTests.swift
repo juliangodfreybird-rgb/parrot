@@ -1,0 +1,168 @@
+import Foundation
+import Testing
+@testable import ParrotCore
+
+private let houseOrigin = Coordinate(latitude: 37.0, longitude: -122.4)
+private let noon = Date(timeIntervalSince1970: 1_700_000_000)
+
+private func houseCorner(_ east: Double, _ north: Double) -> Coordinate {
+    MovementGeodesy.offset(from: houseOrigin, east: east, north: north)
+}
+
+/// An L shape, 12 m x 12 m with a 6 m x 6 m notch cut out of the north-east.
+private let lOutline = [houseCorner(0, 0), houseCorner(12, 0), houseCorner(12, 6), houseCorner(6, 6),
+                        houseCorner(6, 12), houseCorner(0, 12)]
+private let rectOutline = [houseCorner(0, 0), houseCorner(10, 0), houseCorner(10, 8), houseCorner(0, 8)]
+
+private func plane(for outline: [Coordinate]) -> (AmbientPlane, AmbientPolygon) {
+    let origin = Coordinate(latitude: outline.map(\.latitude).reduce(0, +) / Double(outline.count),
+                            longitude: outline.map(\.longitude).reduce(0, +) / Double(outline.count))
+    let plane = AmbientPlane(origin: origin)
+    return (plane, AmbientPolygon(outline.map(plane.local)))
+}
+
+/// A UTC instant whose local solar time at the test house (UTC-8) is `hour:minute`.
+private func houseTime(hour: Int, minute: Int = 0) -> Date {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "UTC")!
+    let utc = calendar.date(from: DateComponents(year: 2026, month: 6, day: 10, hour: hour, minute: minute))!
+    return utc.addingTimeInterval(8 * 3_600)
+}
+
+struct AmbientHouseTests {
+    private func run(_ source: HouseSource, seconds: Double, dt: Double = 1) -> [MovementSample] {
+        var samples: [MovementSample] = []
+        var elapsed = 0.0
+        while elapsed < seconds {
+            elapsed += dt
+            samples.append(source.advance(by: dt))
+        }
+        return samples
+    }
+
+    @Test(arguments: [0, 1])
+    func positionsStayInsideConvexAndConcaveOutlines(shape: Int) throws {
+        let outline = shape == 0 ? rectOutline : lOutline
+        let (plane, polygon) = plane(for: outline)
+        let source = try HouseSource(area: HouseArea(outline: outline), settings: .init(), seed: 5, start: houseTime(hour: 12))
+        let samples = run(source, seconds: 12 * 3_600, dt: 4)
+        var moved = false
+        for sample in samples {
+            let onPath = plane.local(sample.onPath)
+            #expect(polygon.outsideDistance(onPath) < 0.2)
+            let reported = plane.local(sample.reported)
+            #expect(polygon.outsideDistance(reported) <= 2)
+            #expect(AmbientPolygon.length(reported - onPath) <= 4.001)
+            #expect(sample.speedMps < 1.6)
+            if sample.speedMps > 0.2 { moved = true }
+        }
+        #expect(moved)
+    }
+
+    @Test func movesAroundTheNotchOfAnLShapedHouse() throws {
+        let (plane, polygon) = plane(for: lOutline)
+        let source = try HouseSource(area: HouseArea(outline: lOutline), settings: .init(gpsWobble: false), seed: 1, start: houseTime(hour: 12))
+        // Far end of each arm: a straight line between them crosses the notch.
+        let a = plane.local(houseCorner(11, 1)), b = plane.local(houseCorner(2, 11))
+        #expect(!polygon.segmentIsInside(a, b))
+        let path = try #require(source.route(from: a, to: b))
+        #expect(path.count > 2)
+        for (p, q) in zip(path, path.dropFirst()) { #expect(polygon.segmentIsInside(p, q)) }
+    }
+
+    @Test func movesSlowlyInShortHopsAndLingers() throws {
+        let source = try HouseSource(area: HouseArea(outline: rectOutline), settings: .init(gpsWobble: false), seed: 8, start: houseTime(hour: 12))
+        let samples = run(source, seconds: 6 * 3_600, dt: 2)
+        #expect(samples.map(\.speedMps).max()! < 1.3)
+        let stationary = samples.filter { $0.speedMps < 0.05 }.count
+        #expect(Double(stationary) / Double(samples.count) > 0.6)
+        // Whole-run travel stays small: hops of a few metres with long sits.
+        #expect(samples.last!.distanceCoveredMeters < 6 * 3_600 * 0.1)
+        #expect(samples.last!.distanceCoveredMeters > 20)
+    }
+
+    @Test func activityDescriptions() throws {
+        let source = try HouseSource(area: HouseArea(outline: rectOutline), settings: .init(), seed: 8, start: houseTime(hour: 12))
+        var seen = Set<String>()
+        var elapsed = 0.0
+        while elapsed < 4 * 3_600 {
+            elapsed += 2
+            _ = source.advance(by: 2)
+            seen.insert(source.activity?.description ?? "")
+        }
+        #expect(seen == ["Hanging out", "Moving around the house"])
+    }
+
+    @Test func bedroomAtNightStaysPut() throws {
+        let bedroom = houseCorner(2, 2)
+        let (plane, _) = plane(for: lOutline)
+        let bed = plane.local(bedroom)
+        let source = try HouseSource(area: HouseArea(outline: lOutline, bedroom: bedroom), settings: .init(), seed: 3,
+                                     start: houseTime(hour: 23, minute: 30))
+        let samples = run(source, seconds: 5 * 3_600, dt: 5)
+        for sample in samples {
+            #expect(AmbientPolygon.length(plane.local(sample.onPath) - bed) <= 1.6)
+        }
+        #expect(source.activity?.description == "Asleep in the bedroom")
+        #expect(source.activity?.kind == .sleeping)
+        let wake = try #require(source.activity?.until)
+        #expect(HouseSource.localSecondsOfDay(wake, longitude: houseOrigin.longitude) == 7 * 3_600)
+    }
+
+    @Test func goesToBedWhenNightFallsAndWakesInTheMorning() throws {
+        let bedroom = houseCorner(2, 2)
+        let (plane, _) = plane(for: lOutline)
+        let bed = plane.local(bedroom)
+        let source = try HouseSource(area: HouseArea(outline: lOutline, bedroom: bedroom), settings: .init(gpsWobble: false), seed: 12,
+                                     start: houseTime(hour: 22, minute: 30))
+        var elapsed = 0.0
+        var fellAsleepAt: Double?
+        var wokeAt: Double?
+        while elapsed < 10 * 3_600 {
+            elapsed += 5
+            let sample = source.advance(by: 5)
+            let asleep = source.activity?.kind == .sleeping
+            if asleep, fellAsleepAt == nil { fellAsleepAt = elapsed }
+            if fellAsleepAt != nil, !asleep, wokeAt == nil { wokeAt = elapsed }
+            if asleep { #expect(AmbientPolygon.length(plane.local(sample.onPath) - bed) <= 1.6) }
+        }
+        let slept = try #require(fellAsleepAt)
+        let woke = try #require(wokeAt)
+        #expect(slept > 3_600 * 0.5 && slept < 3_600 * 1.5)   // 23:00 after a walk to the bedroom
+        #expect(woke > 8.4 * 3_600 && woke < 8.6 * 3_600)   // 07:00
+    }
+
+    @Test func daytimeNeverSleepsAndNoBedroomNeverSleeps() throws {
+        for (bedroom, hour) in [(houseCorner(2, 2) as Coordinate?, 12), (nil, 2)] {
+            let source = try HouseSource(area: HouseArea(outline: lOutline, bedroom: bedroom), settings: .init(), seed: 4,
+                                         start: houseTime(hour: hour))
+            var elapsed = 0.0
+            while elapsed < 3 * 3_600 {
+                elapsed += 5
+                _ = source.advance(by: 5)
+                #expect(source.activity?.kind != .sleeping)
+            }
+        }
+    }
+
+    @Test func solarOffsetFromLongitude() {
+        // 12:00 UTC at longitude 0 is local noon; at -122.4 (UTC-8) it is 04:00.
+        let utcNoon = Date(timeIntervalSince1970: 1_700_000_000 - 1_700_000_000.truncatingRemainder(dividingBy: 86_400) + 43_200)
+        #expect(HouseSource.localSecondsOfDay(utcNoon, longitude: 0) == 43_200)
+        #expect(HouseSource.localSecondsOfDay(utcNoon, longitude: -122.4) == 4 * 3_600)
+        #expect(HouseSource.isNight(at: utcNoon, longitude: -122.4))
+        #expect(!HouseSource.isNight(at: utcNoon, longitude: 0))
+    }
+
+    @Test func invalidOutlinesAreRejectedWithPlainEnglish() {
+        #expect(throws: ParrotError.self) {
+            _ = try HouseSource(area: HouseArea(outline: [houseOrigin, houseCorner(5, 0)]), settings: .init(), seed: 1, start: noon)
+        }
+    }
+
+    @Test func houseIsDeterministic() throws {
+        let a = try HouseSource(area: HouseArea(outline: lOutline), settings: .init(), seed: 99, start: noon)
+        let b = try HouseSource(area: HouseArea(outline: lOutline), settings: .init(), seed: 99, start: noon)
+        #expect(run(a, seconds: 3_600) == run(b, seconds: 3_600))
+    }
+}

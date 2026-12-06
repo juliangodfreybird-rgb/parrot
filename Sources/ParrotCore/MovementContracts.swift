@@ -269,6 +269,13 @@ public protocol RoutePlaying: AnyObject, Sendable {
     /// restarting. Speed changes are eased by the mode's acceleration limits.
     /// `repeatMode` changes are ignored until the next start().
     func update(settings: MovementSettings) async
+    /// Starts (or replaces) an open-ended Wander/House session with the same
+    /// phone-safety guarantees as start(route:). Runs until stop(); `repeatMode`
+    /// is ignored. Wander plans its legs with the player's RoutePlanner (respecting
+    /// the user's real-roads privacy choice); House never uses the network.
+    func startAmbient(_ plan: AmbientPlan, settings: MovementSettings, target: PlaybackTarget) async
+    /// Latest ambient status (nil when playing a normal route or idle).
+    var ambientActivity: AsyncStream<AmbientActivity?> { get }
     /// Stops moving. Does NOT restore the phone's real location; the app does that
     /// explicitly with LocationService.clearLocation.
     func stop() async

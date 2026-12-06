@@ -10,7 +10,9 @@ struct RouteHUD: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 8 : 12) {
-            if let mode = route.playingRoute?.mode {
+            if let plan = route.playingAmbient {
+                ambientReadout(plan)
+            } else if let mode = route.playingRoute?.mode {
                 HStack(spacing: 12) {
                     speedReadout(mode: mode)
                     Divider().frame(height: 28)
@@ -34,10 +36,10 @@ struct RouteHUD: View {
                     }
                 }
             }
-            if compact && model.showsPhoneRouteRecovery {
+            if compact && (model.showsPhoneRouteRecovery || route.playingAmbient != nil) {
                 HStack {
                     RouteStopButton(model: model)
-                    RouteRestoreButton(model: model)
+                    if model.heldLocation != nil { RouteRestoreButton(model: model) }
                 }
             }
         }
@@ -48,6 +50,34 @@ struct RouteHUD: View {
             RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.2))
                 .allowsHitTesting(false)
         }
+    }
+
+    private func ambientReadout(_ plan: AmbientPlan) -> some View {
+        let symbol: String
+        let color: Color
+        switch plan {
+        case let .wander(area): (symbol, color) = (area.mode.symbol, area.mode.color)
+        case .house: (symbol, color) = ("house.fill", .orange)
+        }
+        return HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.title3)
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            Text(ambientText)
+                .font(.callout.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 230, alignment: .leading)
+            Divider().frame(height: 28)
+            signalReadout
+        }
+    }
+
+    private var ambientText: String {
+        if case .paused = route.playbackState { return "Paused" }
+        guard let activity = route.ambientActivity else { return "Getting started…" }
+        guard let until = activity.until, until > .now else { return activity.description }
+        return "\(activity.description) · until \(until.formatted(date: .omitted, time: .shortened))"
     }
 
     private func speedReadout(mode: TravelMode) -> some View {
@@ -110,6 +140,7 @@ struct RouteHUD: View {
                     route.setSpeedPercent(route.speedPercent - $0)
                 }
                 .frame(width: 26, height: 26)
+                .clipShape(Circle())
                 Text(route.speedPercent.formatted(.number) + "%")
                     .font(.callout.weight(.semibold).monospacedDigit())
                     .frame(minWidth: 42)
@@ -121,6 +152,7 @@ struct RouteHUD: View {
                     route.setSpeedPercent(route.speedPercent + $0)
                 }
                 .frame(width: 26, height: 26)
+                .clipShape(Circle())
             }
             Text("% of automatic speed")
                 .font(.caption2)
@@ -243,8 +275,13 @@ private struct PercentButton: NSViewRepresentable {
         static let pressedFill = NSColor(calibratedRed: 0.27, green: 0.60, blue: 0.90, alpha: 1)
         var step: ((Int) -> Void)?
 
+        static let diameter: CGFloat = 26
+
+        override var intrinsicContentSize: NSSize { NSSize(width: Self.diameter, height: Self.diameter) }
+
         override func layout() {
             super.layout()
+            layer?.cornerCurve = .circular
             layer?.cornerRadius = min(bounds.width, bounds.height) / 2
         }
 
@@ -336,18 +373,20 @@ private struct SpeedLimitSign: View {
             // border with rounded corners, "SPEED / LIMIT" stacked over a big number.
             VStack(spacing: 0) {
                 Text("SPEED")
-                    .font(.system(size: 9.5, weight: .medium).width(.condensed))
+                    .font(.system(size: 8, weight: .semibold).width(.condensed))
                 Text("LIMIT")
-                    .font(.system(size: 9.5, weight: .medium).width(.condensed))
+                    .font(.system(size: 8, weight: .semibold).width(.condensed))
                 Text(value, format: .number.precision(.fractionLength(0)))
-                    .font(.system(size: 22, weight: .heavy).width(.condensed))
+                    .font(.system(size: 21, weight: .heavy).width(.condensed))
                     .minimumScaleFactor(0.6)
                     .lineLimit(1)
                     .padding(.top, 1)
             }
-            .tracking(0.3)
-            .padding(.horizontal, 4)
-            .frame(width: 38, height: 54)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 6)
+            .frame(width: 44, height: 60)
             .background(.white, in: RoundedRectangle(cornerRadius: 4))
             .overlay {
                 RoundedRectangle(cornerRadius: 3).inset(by: 2.5).strokeBorder(.black, lineWidth: 1.8)

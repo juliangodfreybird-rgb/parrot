@@ -1,0 +1,85 @@
+// AmbientContracts.swift: "someone hanging around" modes — Wander and House.
+//
+//   App (SwiftUI)  ──uses──▶  RoutePlaying.startAmbient(...)  (same player, same
+//                             phone-safety machinery as routes: fence, binding,
+//                             single in-flight write, signal lag)
+//
+// Implemented in Sources/ParrotCore/Ambient/ plus RoutePlayer. Changing this file
+// is an architecture decision: coordinate it.
+
+import Foundation
+
+/// A place inside a Wander area where the person likes to linger.
+public struct FavoriteSpot: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var coordinate: Coordinate
+    /// Optional label shown on the map and in status text ("Café").
+    public var name: String?
+    /// How strongly the person is drawn here, 1 (a little) ... 5 (a lot).
+    public var weight: Int
+
+    public init(id: UUID = UUID(), coordinate: Coordinate, name: String? = nil, weight: Int = 3) {
+        self.id = id
+        self.coordinate = coordinate
+        self.name = name
+        self.weight = weight
+    }
+}
+
+/// Wander: walk or bike around a circular area (a park up to a whole town),
+/// always along real paths/roads, lingering at favourite spots.
+public struct WanderArea: Codable, Sendable, Equatable {
+    public var center: Coordinate
+    /// 50 m ... 10 km.
+    public var radiusMeters: Double
+    public var favorites: [FavoriteSpot]
+    /// `.walk` or `.bike` only (Wander never drives).
+    public var mode: TravelMode
+
+    public static let radiusRange: ClosedRange<Double> = 50...10_000
+
+    public init(center: Coordinate, radiusMeters: Double, favorites: [FavoriteSpot] = [], mode: TravelMode = .walk) {
+        self.center = center
+        self.radiusMeters = radiusMeters
+        self.favorites = favorites
+        self.mode = mode
+    }
+}
+
+/// House: someone at home, moving slowly and somewhat randomly inside an outline.
+public struct HouseArea: Codable, Sendable, Equatable {
+    /// Outline corners in order (at least 3). The person never leaves it.
+    public var outline: [Coordinate]
+    /// Optional bedroom: at night (about 23:00–07:00 local time at the house)
+    /// the person stays here.
+    public var bedroom: Coordinate?
+
+    public init(outline: [Coordinate], bedroom: Coordinate? = nil) {
+        self.outline = outline
+        self.bedroom = bedroom
+    }
+}
+
+public enum AmbientPlan: Codable, Sendable, Equatable {
+    case wander(WanderArea)
+    case house(HouseArea)
+}
+
+/// What the person is doing right now, for the HUD ("Walking to Café",
+/// "Hanging out at Café", "Asleep in bedroom").
+public struct AmbientActivity: Sendable, Equatable {
+    public enum Kind: String, Sendable, Equatable {
+        case moving, lingering, sleeping, planning
+    }
+    public var kind: Kind
+    /// Plain-English status line.
+    public var description: String
+    /// When the current linger/sleep is expected to end (simulated time), if known.
+    public var until: Date?
+
+    public init(kind: Kind, description: String, until: Date? = nil) {
+        self.kind = kind
+        self.description = description
+        self.until = until
+    }
+}

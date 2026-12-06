@@ -185,6 +185,8 @@ actor MockRoutePlayer: RoutePlaying {
     private let stateFeed: AsyncStream<PlaybackState>.Continuation
     private let fixFeed: AsyncStream<AcknowledgedRouteFix>.Continuation
     private let locationService: any LocationService
+    nonisolated let ambientActivity: AsyncStream<AmbientActivity?>
+    private let ambientFeed: AsyncStream<AmbientActivity?>.Continuation
     private var worker: Task<Void, Never>?
     private var settings = MovementSettings()
     private var movingTimeBeforeResume: TimeInterval = 0
@@ -196,6 +198,7 @@ actor MockRoutePlayer: RoutePlaying {
         (samples, sampleFeed) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
         (stateUpdates, stateFeed) = AsyncStream.makeStream()
         (acknowledgedFixes, fixFeed) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+        (ambientActivity, ambientFeed) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
     func start(route: PlannedRoute, settings: MovementSettings, target: PlaybackTarget) async {
@@ -227,6 +230,63 @@ actor MockRoutePlayer: RoutePlaying {
         }
     }
 
+    func startAmbient(_ plan: AmbientPlan, settings: MovementSettings, target: PlaybackTarget) async {
+        if worker != nil { await stop() }
+        lastAcknowledgedFix = nil
+        self.settings = settings
+        movingTimeBeforeResume = 0
+        elapsedBeforeResume = 0
+        resumedAt = .now
+        publish(.playing(target))
+        worker = Task { [weak self] in
+            var wanderer = MockWanderer(plan: plan)
+            let interval = Duration.seconds(1 / target.timeScale)
+            let clock = ContinuousClock()
+            var nextTick = clock.now
+            while !Task.isCancelled {
+                guard await self?.ambientTick(&wanderer, target: target) == true else { return }
+                nextTick += interval
+                if nextTick <= clock.now { nextTick = clock.now + interval }
+                try? await clock.sleep(until: nextTick)
+            }
+        }
+    }
+
+    private func ambientTick(_ wanderer: inout MockWanderer, target: PlaybackTarget) async -> Bool {
+        if case .paused = state { return true }
+        guard state == .playing(target) else { return false }
+        let delta = timeSinceResume(for: target)
+        let elapsed = elapsedBeforeResume + delta
+        let step = wanderer.step(seconds: target.timeScale * speedMultiplier)
+        var reported = step.position
+        if settings.gpsWobble {
+            reported.latitude = min(90, max(-90, reported.latitude + sin(elapsed / 6) * 0.000027))
+            reported.longitude = wrappedLongitude(reported.longitude + cos(elapsed / 8) * 0.000027)
+        }
+        if case let .phone(udid) = target {
+            do {
+                let session = try await locationService.setLocation(reported, udid: udid)
+                let fix = AcknowledgedRouteFix(coordinate: reported, udid: udid, session: session)
+                lastAcknowledgedFix = fix
+                fixFeed.yield(fix)
+            } catch {
+                if !Task.isCancelled { publish(.failed(error)) }
+                return false
+            }
+        }
+        guard !Task.isCancelled else { return false }
+        ambientFeed.yield(step.activity)
+        sampleFeed.yield(MovementSample(onPath: step.position, reported: reported, speedMps: step.speed,
+                                        headingDegrees: step.heading, progress: 0, distanceCoveredMeters: 0,
+                                        elapsed: elapsed, finished: false, signalLevel: signalLevel()))
+        return true
+    }
+
+    private func signalLevel() -> SignalLevel {
+        if case let .manual(level) = settings.signal { return level }
+        return .three
+    }
+
     func handleEngineEvent(_ event: EngineEvent) {}
 
     func pause() {
@@ -250,6 +310,7 @@ actor MockRoutePlayer: RoutePlaying {
     }
 
     func stop() async {
+        ambientFeed.yield(nil)
         let pending = worker
         pending?.cancel()
         publish(.idle)
@@ -488,5 +549,110 @@ actor MockCellTowerData: CellTowerData {
 
     func remove(countryCode: String) {
         installed.removeValue(forKey: countryCode)
+    }
+}
+
+
+/// Demo-mode stand-in for Wander and House: a dot drifting inside the area, lingering at favourites.
+private struct MockWanderer {
+    let plan: AmbientPlan
+    var position: Coordinate
+    var target: Coordinate
+    var targetName: String?
+    var lingerLeft: TimeInterval = 0
+    var lingerName: String?
+    var clock: TimeInterval = 0
+    var heading: Double = 0
+    var rng = SystemRandomNumberGenerator()
+
+    init(plan: AmbientPlan) {
+        self.plan = plan
+        switch plan {
+        case let .wander(area): position = area.center
+        case let .house(area): position = area.outline.first ?? Coordinate(latitude: 0, longitude: 0)
+        }
+        if case let .house(area) = plan, !area.outline.isEmpty {
+            position = Coordinate(latitude: area.outline.map(\.latitude).reduce(0, +) / Double(area.outline.count),
+                                  longitude: area.outline.map(\.longitude).reduce(0, +) / Double(area.outline.count))
+        }
+        target = position
+        pickTarget()
+    }
+
+    mutating func pickTarget() {
+        switch plan {
+        case let .wander(area):
+            if let spot = area.favorites.randomElement(using: &rng), Bool.random(using: &rng) {
+                target = spot.coordinate
+                targetName = spot.name ?? "a favourite spot"
+            } else {
+                let angle = Double.random(in: 0..<(2 * .pi), using: &rng)
+                let distance = area.radiusMeters * Double.random(in: 0.1...0.9, using: &rng).squareRoot()
+                target = area.center.offset(meters: distance, angle: angle)
+                targetName = nil
+            }
+        case let .house(area):
+            guard let box = area.boundingBox else { return }
+            for _ in 0..<30 {
+                let candidate = Coordinate(latitude: Double.random(in: box.minLat...box.maxLat, using: &rng),
+                                           longitude: Double.random(in: box.minLon...box.maxLon, using: &rng))
+                if AmbientGeometry.contains(candidate, in: area.outline) { target = candidate; break }
+            }
+            targetName = nil
+        }
+    }
+
+    mutating func step(seconds: TimeInterval) -> (position: Coordinate, speed: Double, heading: Double, activity: AmbientActivity?) {
+        clock += seconds
+        if lingerLeft > 0 {
+            lingerLeft -= seconds
+            let text = lingerName.map { "Hanging out at \($0)" } ?? "Taking a break"
+            return (position, 0, heading, AmbientActivity(kind: .lingering, description: text,
+                                                          until: Date().addingTimeInterval(max(0, lingerLeft))))
+        }
+        var speed: Double
+        switch plan {
+        case let .wander(area): speed = area.mode == .bike ? 4.5 : 1.4
+        case .house: speed = 0.5
+        }
+        // Keep the demo lively when the area is large.
+        if case let .wander(area) = plan { speed = max(speed, area.radiusMeters / 120) }
+        let remaining = AmbientGeometry.meters(from: position, to: target)
+        let travel = speed * seconds
+        if remaining <= max(travel, 1) {
+            position = target
+            lingerLeft = Double.random(in: 20...60, using: &rng)
+            lingerName = targetName
+            pickTarget()
+            return (position, 0, heading, AmbientActivity(
+                kind: .lingering, description: lingerName.map { "Hanging out at \($0)" } ?? "Taking a break",
+                until: Date().addingTimeInterval(lingerLeft)))
+        }
+        let fraction = travel / remaining
+        heading = position.heading(to: target)
+        position = Coordinate(latitude: position.latitude + (target.latitude - position.latitude) * fraction,
+                              longitude: position.longitude + (target.longitude - position.longitude) * fraction)
+        let text = targetName.map { "Walking to \($0)" } ?? "Wandering around"
+        return (position, speed, heading, AmbientActivity(kind: .moving, description: text))
+    }
+}
+
+private extension HouseArea {
+    var boundingBox: (minLat: Double, maxLat: Double, minLon: Double, maxLon: Double)? {
+        guard let first = outline.first else { return nil }
+        var box = (minLat: first.latitude, maxLat: first.latitude, minLon: first.longitude, maxLon: first.longitude)
+        for point in outline {
+            box.minLat = min(box.minLat, point.latitude); box.maxLat = max(box.maxLat, point.latitude)
+            box.minLon = min(box.minLon, point.longitude); box.maxLon = max(box.maxLon, point.longitude)
+        }
+        return box
+    }
+}
+
+private extension Coordinate {
+    func offset(meters: Double, angle: Double) -> Coordinate {
+        let dLat = meters * cos(angle) / 111_320
+        let dLon = meters * sin(angle) / (111_320 * max(0.01, cos(latitude * .pi / 180)))
+        return Coordinate(latitude: min(90, max(-90, latitude + dLat)), longitude: wrappedLongitude(longitude + dLon))
     }
 }

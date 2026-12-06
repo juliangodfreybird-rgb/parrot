@@ -5,8 +5,9 @@ import ParrotCore
 enum ParrotMode: String, CaseIterable, Identifiable {
     case teleport = "Teleport"
     case route = "Route"
-    case joystick = "Joystick"
+    case wander = "Wander"
     case house = "House"
+    case joystick = "Joystick"
 
     var id: Self { self }
 
@@ -14,16 +15,16 @@ enum ParrotMode: String, CaseIterable, Identifiable {
         switch self {
         case .teleport: "location.fill"
         case .route: "point.topleft.down.to.point.bottomright.curvepath"
+        case .wander: "figure.walk.motion"
+        case .house: "house.fill"
         case .joystick: "gamecontroller"
-        case .house: "house"
         }
     }
 
     var preview: String {
         switch self {
-        case .teleport, .route: ""
+        case .teleport, .route, .wander, .house: ""
         case .joystick: "Move around the map with on-screen controls."
-        case .house: "Keep a place you can return to in one click."
         }
     }
 }
@@ -31,6 +32,8 @@ enum ParrotMode: String, CaseIterable, Identifiable {
 struct MapDestination: Equatable {
     var id = UUID()
     let pin: MapPin
+    /// How much of the map to show around the pin, in metres.
+    var meters: Double = 7_000
 }
 
 struct MainWindow: View {
@@ -53,7 +56,13 @@ struct MainWindow: View {
                 case .route:
                     RouteSidebar(model: model, searchFocusRequest: searchFocusRequest,
                                  onChoose: addRoutePlace)
-                case .joystick, .house:
+                case .wander:
+                    WanderSidebar(model: model, searchFocusRequest: searchFocusRequest,
+                                  onChoose: chooseWanderPlace)
+                case .house:
+                    HouseSidebar(model: model, searchFocusRequest: searchFocusRequest,
+                                 onFind: findHouse)
+                case .joystick:
                     Spacer()
                 }
                 Divider()
@@ -75,7 +84,7 @@ struct MainWindow: View {
                 if !showingSetup, let error = model.lastError {
                     ErrorBanner(message: error.message) { model.lastError = nil }
                 }
-                if mode == .teleport || mode == .route {
+                if mode != .joystick {
                     locationMap
                 } else {
                     ContentUnavailableView {
@@ -122,7 +131,7 @@ struct MainWindow: View {
                 .accessibilityHidden(true)
         }
         .focusedSceneValue(\.parrotSearch, {
-            if mode != .route { mode = .teleport }
+            if ![.route, .wander, .house].contains(mode) { mode = .teleport }
             searchFocusRequest += 1
         })
     }
@@ -212,6 +221,15 @@ struct MainWindow: View {
     private var locationMap: some View {
         let route = model.route
         let editingRoute = mode == .route
+        let ambient = model.ambient
+        let ambientContent: AmbientMapContent? = switch mode {
+        case .wander:
+            AmbientMapContent(wander: ambient.wanderArea, canDragCenter: route.canEdit,
+                              onDragCenter: { if route.canEdit { ambient.wanderCenter = $0 } })
+        case .house:
+            AmbientMapContent(houseOutline: ambient.houseOutline, bedroom: ambient.bedroom)
+        default: nil
+        }
         return LocationMap(pin: editingRoute ? nil : model.selectedPin,
                            phoneLocation: model.phoneLocationMarker,
                            waypoints: editingRoute ? route.waypoints : [],
@@ -222,6 +240,7 @@ struct MainWindow: View {
                            usesCellTowerData: route.usesCellTowerData,
                            travelMode: route.mode,
                            previewPosition: route.previewPosition,
+                           ambient: ambientContent,
                            destination: mapDestination, onDropPin: dropPin)
         .overlay(alignment: .bottomLeading) {
             if model.showsRouteStop {
@@ -235,8 +254,24 @@ struct MainWindow: View {
     }
 
     private func dropPin(_ pin: MapPin) {
-        if mode == .route { model.route.add(pin) }
-        else { model.selectedPin = pin }
+        switch mode {
+        case .route: model.route.add(pin)
+        case .wander: if model.route.canEdit { model.ambient.wanderClick(pin) }
+        case .house: if model.route.canEdit { model.ambient.houseClick(pin) }
+        default: model.selectedPin = pin
+        }
+    }
+
+    private func chooseWanderPlace(_ pin: MapPin) {
+        guard model.route.canEdit else { return }
+        let wasCenter = model.ambient.wanderTool == .setCenter
+        model.ambient.wanderClick(pin)
+        mapDestination = MapDestination(pin: pin,
+                                        meters: wasCenter ? max(1_500, model.ambient.wanderRadius * 3) : 7_000)
+    }
+
+    private func findHouse(_ pin: MapPin) {
+        mapDestination = MapDestination(pin: pin, meters: 150)
     }
 
     private func addRoutePlace(_ pin: MapPin) {

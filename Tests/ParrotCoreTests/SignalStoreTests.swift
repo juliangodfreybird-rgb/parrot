@@ -194,7 +194,9 @@ struct SignalStoreTests {
         (.json(200, #"{"status":"error","message":"INVALID_TOKEN"}"#), "tower_token"),
         (.json(400, #"{"status":"error","message":"Access token expired"}"#), "tower_token"),
         (.json(200, #"{"status":"error","message":"RATE_LIMITED"}"#), "tower_daily_limit"),
-        (.json(403, #"{"status":"error","message":"Quota exhausted"}"#), "tower_daily_limit"),
+        (.json(403, #"{"status":"error","message":"Quota exhausted"}"#), "tower_token"),
+        (.json(400, #"{"status":"error","message":"Quota exhausted"}"#), "tower_daily_limit"),
+        (.json(429, #"{"status":"error","message":"INVALID_TOKEN"}"#), "tower_daily_limit"),
         (.json(200, #"{"status":"error","message":"Daily allowance exhausted"}"#), "tower_daily_limit"),
         (.json(400, #"{"status":"error","message":"Download limit reached"}"#), "tower_daily_limit"),
         (.http(502, Data()), "tower_server_error"),
@@ -224,8 +226,8 @@ struct SignalStoreTests {
     @Test(arguments: [
         TowerStub.Response.http(404, Data()),
         .json(200, #"{"status":"error","message":"FILE_NOT_FOUND"}"#),
-        .json(400, #"{"status":"error","message":"No data for this MCC"}"#),
-        .http(200, Data("File not found".utf8))
+        .json(400, #"{"status":"error","code":"FILE_NOT_FOUND","message":"The requested archive is unavailable"}"#),
+        .http(200, Data("FILE_NOT_FOUND".utf8))
     ])
     fileprivate func skipsMissingMCCAndInstallsTheRest(_ response: TowerStub.Response) async throws {
         try await withStore { store, stub, _ in
@@ -247,7 +249,7 @@ struct SignalStoreTests {
         try await withStore { store, stub, directory in
             try await store.setToken(stub.token)
             stub.set(.http(404, Data()), for: "234.csv.gz")
-            stub.set(.json(200, #"{"status":"error","message":"NO_DATA"}"#), for: "235.csv.gz")
+            stub.set(.json(200, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), for: "235.csv.gz")
             do throws(ParrotError) {
                 try await store.download(countryCode: "GB") { _ in }
                 Issue.record("Expected the country to have no available files.")
@@ -260,41 +262,102 @@ struct SignalStoreTests {
         }
     }
 
-    @Test func structuredServerErrorShowsItsReasonWithCredentialsRedacted() async throws {
+    @Test(arguments: [200, 503])
+    func unknownServerErrorsUseOnlyTheFixedMessage(_ status: Int) async throws {
         try await withStore { store, stub, _ in
             try await store.setToken(stub.token)
-            stub.set(.json(503, #"{"status":"error","message":"Exports are being generated. https://opencellid.org/ocid/downloads?token=\#(stub.token)"}"#), for: "234.csv.gz")
+            let encoded = stub.token.utf8.map { String(format: "%%2525%02X", $0) }.joined()
+            stub.set(.json(status, #"{"status":"error","message":"Exports are being generated. \#(encoded) https://opencellid.org/ocid/downloads?token=\#(stub.token)"}"#), for: "234.csv.gz")
             do throws(ParrotError) {
                 try await store.download(countryCode: "GB") { _ in }
                 Issue.record("Expected the download to report the server error.")
             } catch {
                 #expect(error.code == "tower_server_error")
-                #expect(error.message.contains("Exports are being generated."))
-                #expect(!error.message.contains(stub.token))
-                #expect(!error.message.contains("https://"))
+                #expect(error.message == "OpenCelliD couldn't provide the tower file right now. Try again later.")
             }
         }
     }
 
+    @Test(arguments: [
+        (TowerStub.Response.json(503, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), "tower_server_error"),
+        (.json(401, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), "tower_token"),
+        (.json(403, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), "tower_token"),
+        (.json(429, #"{"status":"error","message":"FILE_NOT_FOUND"}"#), "tower_daily_limit"),
+        (.json(400, #"{"status":"error","message":"NO_DATA"}"#), "tower_server_error"),
+        (.json(200, #"{"status":"error","message":"No data for this MCC"}"#), "tower_server_error"),
+        (.http(200, Data("File not found".utf8)), "tower_server_error"),
+        (.http(400, Data(("FILE_NOT_FOUND" + String(repeating: " ", count: 4_096) + "other error").utf8)),
+         "tower_server_error"),
+    ])
+    fileprivate func unconfirmedMissingMCCKeepsTheInstalledIndex(_ response: TowerStub.Response, _ code: String) async throws {
+        try await withStore { store, stub, directory in
+            try await store.setToken(stub.token)
+            try await store.download(countryCode: "GB") { _ in }
+            let installed = await store.installedCountries()
+            let file = directory.appending(path: "GB.towers")
+            let original = try Data(contentsOf: file)
+            stub.set(response, for: "235.csv.gz")
+
+            do throws(ParrotError) {
+                try await store.download(countryCode: "GB") { _ in }
+                Issue.record("Expected the failed MCC to abort the country download.")
+            } catch {
+                #expect(error.code == code)
+            }
+            #expect(stub.files == ["234.csv.gz", "235.csv.gz", "234.csv.gz", "235.csv.gz"])
+            #expect(await store.installedCountries() == installed)
+            #expect(try Data(contentsOf: file) == original)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["GB.towers"])
+        }
+    }
+
     @Test func onlyFollowsAllowedHTTPSRedirectsWithoutCredentialHeaders() throws {
-        let destination = try #require(URL(string: "https://files.s3.amazonaws.com/310.csv.gz?signature=abc"))
+        let destination = try #require(URL(string: "https://opencellid.org/310.csv.gz?signature=a%2Bb%2Fc%3D"))
         let request = try #require(TowerArchiveDownload.redirectRequest(to: destination, token: "secret", redirects: 2))
         #expect(request.url == destination)
+        #expect(request.httpMethod == "GET")
         #expect(request.allHTTPHeaderFields?.keys.sorted() == ["Accept-Encoding", "Cache-Control"])
         #expect(TowerArchiveDownload.redirectRequest(to: destination, token: "secret", redirects: 3) == nil)
-        for host in ["opencellid.org", "download.opencellid.org", "files.cloudfront.net"] {
-            let url = URL(string: "https://\(host)/310.csv.gz")
-            #expect(TowerArchiveDownload.redirectRequest(to: url, token: "secret", redirects: 0) != nil)
-        }
         for url in [
             "http://opencellid.org/310.csv.gz",
             "https://opencellid.org.example.com/310.csv.gz",
             "https://notopencellid.org/310.csv.gz",
+            "https://download.opencellid.org/310.csv.gz",
+            "https://files.s3.amazonaws.com/310.csv.gz", "https://evilopencellid.org/310.csv.gz",
+            "http://opencellid.org/310.csv.gz",
+            "https://files.cloudfront.net/310.csv.gz",
             "https://other.net/310.csv.gz",
-            "https://secret@opencellid.org/310.csv.gz",
-            "https://files.cloudfront.net/310.csv.gz?key=%73ecret",
+            "https://user@opencellid.org/310.csv.gz",
         ] {
             #expect(TowerArchiveDownload.redirectRequest(to: URL(string: url), token: "secret", redirects: 0) == nil)
+        }
+    }
+
+    @Test(arguments: [
+        "/secret/310.csv.gz", "/%2573ecret", "/archive?file=%25252573ecret", "/archive#%252573ecret",
+        "/archive?token=unrelated", "/archive?file=310&Key=unrelated", "/archive?%252574oken=unrelated",
+        "/archive?file=310%2526%256Bey%253Dunrelated", "/archive?file=310&KEY", "/archive%253Ftoken%253Dunrelated",
+        "/archive?apikey=unrelated", "/archive?ApiKey=x",
+    ])
+    func rejectsCredentialsInAnyPartOfTrustedRedirect(_ suffix: String) {
+        let url = URL(string: "https://opencellid.org\(suffix)")
+        #expect(url != nil)
+        #expect(TowerArchiveDownload.redirectRequest(to: url, token: "secret", redirects: 0) == nil)
+    }
+
+    @Test func refusesToSendACredentialBearingRedirect() async throws {
+        try await withStore { store, stub, _ in
+            try await store.setToken(stub.token)
+            stub.set(.redirect("archive", credentials: stub.token), for: "234.csv.gz")
+            stub.set(.http(200, TowerStub.fixture234), for: "archive")
+            do throws(ParrotError) {
+                try await store.download(countryCode: "GB") { _ in }
+                Issue.record("Expected the credential-bearing redirect to be rejected.")
+            } catch {
+                #expect(error == OpenCellIDStore.rejectedRedirect)
+            }
+            #expect(stub.files == ["234.csv.gz"])
+            #expect(await store.installedCountries().isEmpty)
         }
     }
 
@@ -319,6 +382,7 @@ struct SignalStoreTests {
             #expect(stub.files == expected)
             #expect(stub.requests.allSatisfy {
                 $0.value(forHTTPHeaderField: "Referer") == nil && $0.value(forHTTPHeaderField: "Authorization") == nil
+                    && $0.value(forHTTPHeaderField: "Cookie") == nil
             })
         }
     }
@@ -403,7 +467,7 @@ private final class TowerStub: Sendable {
     enum Response: Sendable {
         case http(Int, Data)
         case json(Int, String)
-        case redirect(String)
+        case redirect(String, credentials: String? = nil)
         case failure(URLError.Code)
         case diskFull
         case stream([Data])
@@ -423,11 +487,13 @@ private final class TowerStub: Sendable {
         configuration.timeoutIntervalForResource = 5
         session = URLSession(configuration: configuration)
         StubProtocol.registry.insert(script, for: token)
+        StubProtocol.registry.insert(script, for: script.downloadID)
     }
 
     deinit {
         session.invalidateAndCancel()
         StubProtocol.registry.remove(token)
+        StubProtocol.registry.remove(script.downloadID)
     }
 
     var requests: [URLRequest] { script.lock.withLock { script.requests } }
@@ -441,6 +507,7 @@ private final class TowerStub: Sendable {
 
     private final class Script: @unchecked Sendable {
         let lock = NSLock()
+        let downloadID = UUID().uuidString
         var requests: [URLRequest] = []
         var responses: [String: Response] = ["234.csv.gz": .http(200, fixture234), "235.csv.gz": .http(200, fixture235)]
     }
@@ -460,8 +527,9 @@ private final class TowerStub: Sendable {
 
         override func startLoading() {
             guard let url = request.url,
-                  let token = TowerStub.query(url.path == "/cell/get" ? "key" : "token", in: request),
-                  let script = Self.registry.script(for: token) else {
+                  let requestID = TowerStub.query("download", in: request)
+                    ?? TowerStub.query(url.path == "/cell/get" ? "key" : "token", in: request),
+                  let script = Self.registry.script(for: requestID) else {
                 client?.urlProtocol(self, didFailWithError: URLError(.badURL))
                 return
             }
@@ -481,15 +549,22 @@ private final class TowerStub: Sendable {
                 sendHeaders(url, status: status, type: "application/json;charset=utf-8", length: body.count)
                 client?.urlProtocol(self, didLoad: body)
                 client?.urlProtocolDidFinishLoading(self)
-            case let .redirect(file):
+            case let .redirect(file, credentials):
                 var destination = URLComponents(url: url, resolvingAgainstBaseURL: false)!
-                destination.queryItems = destination.queryItems?.map { $0.name == "file" ? URLQueryItem(name: "file", value: file) : $0 }
+                destination.queryItems = [URLQueryItem(name: "download", value: script.downloadID),
+                                          URLQueryItem(name: "type", value: "mcc"),
+                                          URLQueryItem(name: "file", value: file)]
+                if let credentials {
+                    let encoded = credentials.utf8.map { String(format: "%%2525%02X", $0) }.joined()
+                    destination.percentEncodedQuery = destination.percentEncodedQuery.map { $0 + "&signature=" + encoded }
+                }
                 let nextURL = destination.url!
                 let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1",
                                                headerFields: ["Location": nextURL.absoluteString])!
                 var nextRequest = URLRequest(url: nextURL)
                 nextRequest.setValue(url.absoluteString, forHTTPHeaderField: "Referer")
-                nextRequest.setValue(token, forHTTPHeaderField: "Authorization")
+                nextRequest.setValue(requestID, forHTTPHeaderField: "Authorization")
+                nextRequest.setValue("provider=stub", forHTTPHeaderField: "Cookie")
                 client?.urlProtocol(self, wasRedirectedTo: nextRequest, redirectResponse: response)
             case let .stream(chunks):
                 sendHeaders(url, type: "application/octet-stream")

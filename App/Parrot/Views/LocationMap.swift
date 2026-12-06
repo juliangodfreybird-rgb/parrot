@@ -2,6 +2,15 @@ import MapKit
 import SwiftUI
 import ParrotCore
 
+/// What the Wander and House tabs draw on the map.
+struct AmbientMapContent {
+    var wander: WanderArea?
+    var houseOutline: [Coordinate] = []
+    var bedroom: Coordinate?
+    var canDragCenter = false
+    var onDragCenter: (Coordinate) -> Void = { _ in }
+}
+
 struct LocationMap: View {
     let pin: MapPin?
     let phoneLocation: PhoneLocationMarker?
@@ -13,6 +22,7 @@ struct LocationMap: View {
     let usesCellTowerData: Bool
     let travelMode: TravelMode
     let previewPosition: Coordinate?
+    var ambient: AmbientMapContent? = nil
     let destination: MapDestination?
     let onDropPin: (MapPin) -> Void
 
@@ -45,6 +55,7 @@ struct LocationMap: View {
                         waypointBadge(index + 1, waypoint: waypoint, proxy: proxy)
                     }
                 }
+                if let ambient { ambientContent(ambient, proxy: proxy) }
                 if let pin {
                     Marker(pin.name, systemImage: "mappin", coordinate: pin.coordinate.mapCoordinate)
                         .tint(Color(.accent))
@@ -123,11 +134,84 @@ struct LocationMap: View {
             }
         }
         .onChange(of: destination, initial: true) { _, target in
-            if let target { center(on: target.pin) }
+            if let target { center(on: target.pin, meters: target.meters) }
         }
     }
 
     private enum MapSpace { case coordinates }
+
+    @MapContentBuilder
+    private func ambientContent(_ ambient: AmbientMapContent, proxy: MapProxy) -> some MapContent {
+        if let area = ambient.wander {
+            let color = area.mode.color
+            MapCircle(center: area.center.mapCoordinate, radius: area.radiusMeters)
+                .foregroundStyle(color.opacity(0.16))
+                .stroke(color, lineWidth: 2.5)
+            Annotation("Middle of the area", coordinate: area.center.mapCoordinate, anchor: .center) {
+                centerHandle(color: color, ambient: ambient, proxy: proxy)
+            }
+            ForEach(area.favorites) { spot in
+                Annotation(spot.name ?? "Favourite spot", coordinate: spot.coordinate.mapCoordinate, anchor: .center) {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 26, height: 26)
+                        .background(.yellow.gradient, in: Circle())
+                        .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+                        .shadow(radius: 2, y: 1)
+                        .accessibilityLabel("Favourite spot \(spot.name ?? "")")
+                }
+            }
+        }
+        if ambient.houseOutline.count >= 3 {
+            MapPolygon(coordinates: ambient.houseOutline.map(\.mapCoordinate))
+                .foregroundStyle(Color.orange.opacity(0.22))
+                .stroke(Color.orange, lineWidth: 2.5)
+        } else if ambient.houseOutline.count == 2 {
+            MapPolyline(coordinates: ambient.houseOutline.map(\.mapCoordinate))
+                .stroke(Color.orange, lineWidth: 2.5)
+        }
+        ForEach(Array(ambient.houseOutline.enumerated()), id: \.offset) { index, corner in
+            Annotation("Corner \(index + 1)", coordinate: corner.mapCoordinate, anchor: .center) {
+                Circle().fill(.white)
+                    .overlay { Circle().strokeBorder(.orange, lineWidth: 3) }
+                    .frame(width: 12, height: 12)
+                    .shadow(radius: 1.5, y: 1)
+            }
+        }
+        if let bedroom = ambient.bedroom {
+            Annotation("Bedroom", coordinate: bedroom.mapCoordinate, anchor: .center) {
+                Image(systemName: "bed.double.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(.purple.gradient, in: Circle())
+                    .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+                    .shadow(radius: 2, y: 1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func centerHandle(color: Color, ambient: AmbientMapContent, proxy: MapProxy) -> some View {
+        let handle = Image(systemName: "scope")
+            .font(.system(size: 14, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 26, height: 26)
+            .background(color, in: Circle())
+            .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+            .shadow(radius: 2, y: 1)
+            .contentShape(Circle())
+        if ambient.canDragCenter {
+            handle.highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(MapSpace.coordinates))
+                .onChanged { value in
+                    guard let location = proxy.convert(value.location, from: .named(MapSpace.coordinates)) else { return }
+                    ambient.onDragCenter(Coordinate(latitude: location.latitude, longitude: location.longitude))
+                })
+        } else {
+            handle
+        }
+    }
 
     @ViewBuilder
     private func waypointBadge(_ number: Int, waypoint: RouteWaypoint, proxy: MapProxy) -> some View {
@@ -168,11 +252,11 @@ struct LocationMap: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
     }
 
-    private func center(on pin: MapPin) {
+    private func center(on pin: MapPin, meters: Double) {
         withAnimation {
             camera = .region(MKCoordinateRegion(center: pin.coordinate.mapCoordinate,
-                                                 latitudinalMeters: 7_000,
-                                                 longitudinalMeters: 7_000))
+                                                 latitudinalMeters: meters,
+                                                 longitudinalMeters: meters))
         }
     }
 

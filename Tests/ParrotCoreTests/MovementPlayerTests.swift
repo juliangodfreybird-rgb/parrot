@@ -364,7 +364,7 @@ struct MovementPlayerTests {
     }
 }
 
-private actor MovementLocationFake: RouteWriteReconciling, RevocableRouteWriting {
+actor MovementLocationFake: RouteWriteReconciling, RevocableRouteWriting {
     struct Call: Sendable {
         let coordinate: Coordinate
         let udid: String

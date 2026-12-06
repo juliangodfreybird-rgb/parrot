@@ -51,6 +51,7 @@ final class RouteModel {
     private var stateTask: Task<Void, Never>?
     private var sampleTask: Task<Void, Never>?
     private var fixTask: Task<Void, Never>?
+    private var ambientTask: Task<Void, Never>?
     private var onPhoneWriteUncertain: ((ParrotError) -> Void)?
     private var onPhoneFix: ((AcknowledgedRouteFix) -> Void)?
     private var forwardedFix: LocationSessionID?
@@ -97,6 +98,8 @@ final class RouteModel {
     private(set) var phoneFixIsUncertain = false
     private(set) var failedPhoneRoute = false
     private(set) var playingRoute: PlannedRoute?
+    private(set) var playingAmbient: AmbientPlan?
+    private(set) var ambientActivity: AmbientActivity?
     private(set) var target: PlaybackTarget?
     private(set) var sample: MovementSample?
     private var hudContext: MovementHUDContext?
@@ -155,7 +158,7 @@ final class RouteModel {
     }
 
     private func updatePlaybackSettings() {
-        guard let player, playingRoute != nil else { return }
+        guard let player, isActive else { return }
         pendingSettings = effectiveSettings
         guard settingsTask == nil else { return }
         settingsTask = Task { [weak self] in
@@ -163,7 +166,7 @@ final class RouteModel {
             defer { settingsTask = nil }
             while pendingSettings != nil {
                 await commandTask?.value
-                guard let latest = pendingSettings, playingRoute != nil else { return }
+                guard let latest = pendingSettings, isActive else { return }
                 pendingSettings = nil
                 await player.update(settings: latest)
             }
@@ -182,8 +185,13 @@ final class RouteModel {
         return sample?.reported
     }
 
-    var canEdit: Bool { playingRoute == nil && !commandInProgress }
+    var canEdit: Bool { playingRoute == nil && playingAmbient == nil && !commandInProgress }
     var canStart: Bool { plannedRoute != nil && player != nil && canEdit }
+    var canStartAmbient: Bool { player != nil && canEdit }
+    /// Start is allowed even while something else is playing; AppModel stops that first.
+    var canBeginAmbient: Bool { player != nil && !commandInProgress }
+    /// A route, Wander or House session is running (or paused/finished).
+    var isActive: Bool { playingRoute != nil || playingAmbient != nil }
 
     var canPauseOrResume: Bool {
         guard !commandInProgress else { return false }
@@ -286,6 +294,12 @@ final class RouteModel {
                 self.sample = sample
             }
         }
+        ambientTask = Task { [weak self] in
+            for await activity in player.ambientActivity {
+                guard let self else { return }
+                ambientActivity = playingAmbient == nil ? nil : activity
+            }
+        }
         fixTask = Task { [weak self] in
             for await _ in player.acknowledgedFixes {
                 guard let self else { return }
@@ -308,6 +322,19 @@ final class RouteModel {
         hudContext = MovementHUDContext(route: plannedRoute, repeatMode: settings.repeatMode)
         await perform { player in
             await player.start(route: plannedRoute, settings: settings, target: target)
+        }
+    }
+
+    func startAmbient(_ plan: AmbientPlan, target: PlaybackTarget) async {
+        guard canStartAmbient else { return }
+        playingAmbient = plan
+        ambientActivity = nil
+        self.target = target
+        sample = nil
+        hudContext = nil
+        let settings = effectiveSettings
+        await perform { player in
+            await player.startAmbient(plan, settings: settings, target: target)
         }
     }
 
@@ -336,6 +363,7 @@ final class RouteModel {
         stateTask?.cancel()
         sampleTask?.cancel()
         fixTask?.cancel()
+        ambientTask?.cancel()
     }
 
     private func acceptPhoneFix(_ fix: AcknowledgedRouteFix) {
@@ -378,6 +406,8 @@ final class RouteModel {
         case .idle, .failed:
             pendingSettings = nil
             playingRoute = nil
+            playingAmbient = nil
+            ambientActivity = nil
             hudContext = nil
             target = nil
             sample = nil

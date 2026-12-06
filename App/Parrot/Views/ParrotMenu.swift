@@ -19,7 +19,7 @@ struct ParrotMenu: View {
             .disabled(model.startingConnection)
         }
         if model.showsRouteStop {
-            Button("Stop route") {
+            Button(model.stopTitle) {
                 Task { await model.stopRoute() }
             }
             .disabled(!model.canStopRoute)
@@ -54,7 +54,7 @@ struct ParrotCommands: Commands {
             .disabled(focusSearch == nil || model.teleportUnavailable != nil)
 
             if model.showsRouteStop {
-                Button("Stop route") {
+                Button(model.stopTitle) {
                     Task { await model.stopRoute() }
                 }
                 .disabled(!model.canStopRoute)

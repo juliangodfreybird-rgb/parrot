@@ -349,6 +349,15 @@ private enum RouteDisplay {
 
 extension AppModel {
     var routeActivityDescription: String? {
+        if let plan = route.playingAmbient, route.target != nil {
+            let name: String = if case .wander = plan { "Wander" } else { "House" }
+            let title = if case .preview? = route.target { "\(name) preview" } else { name }
+            switch route.playbackState {
+            case .paused: return "\(title) paused"
+            case .failed: return nil
+            default: return route.ambientActivity.map { "\(title) — \($0.description)" } ?? "\(title) starting…"
+            }
+        }
         guard let planned = route.playingRoute, let target = route.target else { return nil }
         let name = planned.mode.routeName
         let title = if case .preview = target { "\(name) preview" } else { name }
@@ -358,6 +367,17 @@ extension AppModel {
         case .finished: "\(title) finished"
         case .idle: "Starting route…"
         case .failed: nil
+        }
+    }
+}
+
+extension AppModel {
+    /// "Stop route", "Stop Wander" or "Stop House" for buttons and menus.
+    var stopTitle: String {
+        switch route.playingAmbient {
+        case .wander?: "Stop Wander"
+        case .house?: "Stop House"
+        case nil: "Stop route"
         }
     }
 }

@@ -132,28 +132,33 @@ enum StopSignMatching {
     private static func matchingWayDirections(for match: Match, on path: PathDistances,
                                               roadSpan: ClosedRange<Double>,
                                               traceEdges: [ValhallaTraceAttributes.MatchedEdge]) -> Set<Bool> {
-        let first = firstIndex(in: traceEdges) { $0.end >= match.position - tolerance }
-        let nearby = traceEdges[first...].prefix { $0.start <= match.position + tolerance }
-        let identified = nearby.filter { ($0.wayID ?? 0) > 0 }
-        if !identified.isEmpty {
-            var directions: Set<Bool> = []
-            for way in match.node.ways {
-                for edge in identified where edge.wayID == way.id {
-                    let local = localWayDirections(at: min(edge.end, max(edge.start, match.position)),
-                                                   on: path, span: edge.start...edge.end, way: way)
-                    directions.formUnion(local.isEmpty ? [true, false] : local)
-                }
-            }
-            return directions
-        }
+        // Only a shared endpoint (within rounding error) can belong to adjacent edges.
+        let first = firstIndex(in: traceEdges) { $0.end >= match.position - 1e-6 }
+        let covering = traceEdges[first...].prefix { $0.start <= match.position + 1e-6 }
+        let unidentified = covering.filter { ($0.wayID ?? 0) <= 0 }
 
         var directions: Set<Bool> = []
         for way in match.node.ways {
+            for edge in covering where edge.wayID == way.id {
+                let local = localWayDirections(at: match.position, on: path, span: edge.start...edge.end, way: way)
+                directions.formUnion(local.isEmpty ? [true, false] : local)
+            }
+
+            guard covering.isEmpty || !unidentified.isEmpty else { continue }
             let required = min(minimumWayOverlap, way.path.length)
             guard required > 0 else { continue }
-            let candidates: Set<Bool> = required < minimumWayOverlap
-                ? localWayDirections(at: match.position, on: path, span: roadSpan, way: way)
-                : [true, false]
+            let candidates: Set<Bool>
+            if unidentified.count < covering.count {
+                // At a shared endpoint, anchor the fallback on the side without a way ID.
+                candidates = unidentified.reduce(into: []) { directions, edge in
+                    directions.formUnion(localWayDirections(at: match.position, on: path,
+                                                            span: edge.start...edge.end, way: way))
+                }
+            } else if required < minimumWayOverlap {
+                candidates = localWayDirections(at: match.position, on: path, span: roadSpan, way: way)
+            } else {
+                candidates = [true, false]
+            }
             for forward in candidates where !directions.contains(forward) {
                 let orientation = forward ? 1.0 : -1.0
                 func overlap(_ direction: Double) -> Double {
@@ -181,8 +186,9 @@ enum StopSignMatching {
         return directions
     }
 
-    private static func localWayDirections(at position: Double, on path: PathDistances, span: ClosedRange<Double>,
+    private static func localWayDirections(at distance: Double, on path: PathDistances, span: ClosedRange<Double>,
                                            way: OverpassStopSigns.WayPosition) -> Set<Bool> {
+        let position = min(span.upperBound, max(span.lowerBound, distance))
         let routePoint = path.coordinate(at: position)
         let wayPoint = way.path.coordinate(at: way.position)
         var directions: Set<Bool> = []
