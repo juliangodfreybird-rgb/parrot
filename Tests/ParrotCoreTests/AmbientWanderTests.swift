@@ -132,6 +132,38 @@ struct AmbientWanderTests {
         Issue.record("The town walk didn't detour to the café.")
     }
 
+    @Test func townStartingOnADeadEndRetracesAndNeverLeavesTheGraph() throws {
+        var builder = StreetGraph.Builder()
+        let d = builder.node(wanderCenter), j = builder.node(wanderPoint(100, 0))
+        let n = builder.node(wanderPoint(100, 100)), s = builder.node(wanderPoint(100, -100))
+        let x = builder.node(wanderPoint(-250, 250)), y = builder.node(wanderPoint(-200, 250))
+        builder.connect(d, j); builder.connect(j, n); builder.connect(j, s); builder.connect(x, y)
+        let main = [(wanderCenter, wanderPoint(100, 0)), (wanderPoint(100, 0), wanderPoint(100, 100)),
+                    (wanderPoint(100, 0), wanderPoint(100, -100))]
+        let island = FavoriteSpot(coordinate: wanderPoint(-225, 250), name: "Island", weight: 5)
+        let source = try town(seed: 9, favorites: [island])
+        source.useStreets(builder.build())
+        var maxOff = 0.0, sawNorth = false, sawSouth = false
+        for _ in 0..<3_000 {
+            let p = source.advance(by: 1).onPath
+            maxOff = max(maxOff, main.map { distance(p, from: $0.0, to: $0.1).0 }.min()!)
+            if MovementGeodesy.distance(from: p, to: wanderPoint(100, 100)) < 3 { sawNorth = true }
+            if MovementGeodesy.distance(from: p, to: wanderPoint(100, -100)) < 3 { sawSouth = true }
+        }
+        #expect(maxOff < 1.5)
+        #expect(sawNorth && sawSouth)
+    }
+
+    @Test func farStartSnapsDirectlyOntoTheStreet() throws {
+        var builder = StreetGraph.Builder()
+        let a = builder.node(wanderPoint(250, 0)), b = builder.node(wanderPoint(250, 100))
+        builder.connect(a, b)
+        let source = try town(seed: 2)
+        source.useStreets(builder.build())
+        let first = source.advance(by: 1).onPath
+        #expect(MovementGeodesy.distance(from: first, to: wanderPoint(250, 0)) < 5)
+    }
+
     @Test func parkSplitsCrossingsAndJoinsNearbyEndpoints() throws {
         let trails = [
             [wanderPoint(-100, 0), wanderPoint(100, 0)],
@@ -149,6 +181,15 @@ struct AmbientWanderTests {
         #expect(MovementGeodesy.distance(from: graph.nodes[snap], to: wanderPoint(54, 0)) < 0.01)
         #expect(graph.adjacent[snap].count == 3)
         #expect(graph.edges.allSatisfy { $0.drawn })
+    }
+
+    @Test func parkSplitsASelfCrossingIntoAJunction() throws {
+        let loop = [wanderPoint(-60, 0), wanderPoint(60, 0), wanderPoint(60, 80),
+                    wanderPoint(0, 80), wanderPoint(0, -60)]
+        let graph = try ParkStreetGraph.build(paths: [loop], near: wanderCenter)
+        let junction = try #require(graph.nearestNode(to: wanderCenter))
+        #expect(MovementGeodesy.distance(from: graph.nodes[junction], to: wanderCenter) < 0.05)
+        #expect(graph.adjacent[junction].count == 4)
     }
 
     @Test func parallelParkTrailsStayDisconnected() throws {

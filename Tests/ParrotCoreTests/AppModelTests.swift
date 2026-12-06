@@ -674,16 +674,39 @@ import Testing
         #expect(!ambient.canFinishParkPath)
     }
 
-    @Test func parkPathCannotCrossAnotherPath() {
+    @Test func parkPathMayCrossAnotherPathOnce() {
         let ambient = AmbientModel(defaults: MemoryDefaults())
         ambient.wanderStyle = .park
         drawFinishedParkPath([parkPin(-40, 0), parkPin(40, 0)], in: ambient)
 
         let start = parkPin(0, -30)
         #expect(ambient.wanderClick(start))
-        #expect(!ambient.wanderClick(parkPin(0, 30)))
-        #expect(ambient.parkPaths.last == [start.coordinate])
-        #expect(ambient.wanderEditMessage == "Paths must stay at least 15 m apart and can't cross.")
+        #expect(ambient.wanderClick(parkPin(0, 30)))
+        #expect(ambient.parkPaths.last?.count == 2)
+        #expect(ambient.wanderEditMessage == nil)
+    }
+
+    @Test func parkCrossingsMustBeFortyMetresApartAlongAPath() {
+        let message = "Too many crossings here — keep crossings at least 40 m apart."
+        for (gap, accepted) in [(25.0, false), (50.0, true)] {
+            let ambient = AmbientModel(defaults: MemoryDefaults())
+            ambient.wanderStyle = .park
+            drawFinishedParkPath([parkPin(-100, 0), parkPin(100, 0)], in: ambient)
+            drawFinishedParkPath([parkPin(-100, gap), parkPin(100, gap)], in: ambient)
+            #expect(ambient.wanderClick(parkPin(0, -50)))
+            #expect(ambient.wanderClick(parkPin(0, gap + 50)) == accepted)
+            #expect(ambient.wanderEditMessage == (accepted ? nil : message))
+        }
+    }
+
+    @Test func parkPathMayCrossItselfUnderTheSameSpacingRule() {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderStyle = .park
+        for point in [parkPin(-60, 0), parkPin(60, 0), parkPin(60, 80), parkPin(0, 80)] {
+            #expect(ambient.wanderClick(point))
+        }
+        #expect(ambient.wanderClick(parkPin(0, -60)))
+        #expect(ambient.parkPaths.last?.count == 5)
     }
 
     @Test func parkPathRejectsTenMetreParallelSegmentsAndAcceptsTwentyMetres() {
@@ -738,7 +761,7 @@ import Testing
         #expect(reloaded.parkPaths.last == [otherStart.coordinate, replacement.coordinate])
     }
 
-    @Test func parkPathCannotCrossOrApproachItsOwnNonAdjacentSegment() {
+    @Test func parkPathCannotBacktrackOrApproachItsOwnNonAdjacentSegment() {
         let ambient = AmbientModel(defaults: MemoryDefaults())
         ambient.wanderStyle = .park
         let start = parkPin(-40, 0)
@@ -748,8 +771,7 @@ import Testing
         #expect(ambient.wanderClick(corner))
         #expect(!ambient.wanderClick(parkPin(-20, 0))) // Backtracks over the adjacent segment.
         #expect(ambient.wanderClick(next))
-        #expect(!ambient.wanderClick(parkPin(0, -25)))
-        #expect(!ambient.wanderClick(parkPin(-40, 10)))
+        #expect(!ambient.wanderClick(parkPin(-40, 10))) // Runs 10 m from the first segment.
         #expect(ambient.parkPaths == [[start.coordinate, corner.coordinate, next.coordinate]])
         ambient.undoParkPoint()
         #expect(ambient.parkPaths == [[start.coordinate, corner.coordinate]])
@@ -760,14 +782,14 @@ import Testing
     @Test func legacyParkPathsStayLoadedAndBlockPlaybackUntilRepaired() throws {
         let defaults = MemoryDefaults()
         let paths = [[parkPin(-50, 0).coordinate, parkPin(50, 0).coordinate],
-                     [parkPin(0, -30).coordinate, parkPin(0, 30).coordinate]]
+                     [parkPin(-50, 10).coordinate, parkPin(50, 10).coordinate]]
         let legacy = WanderArea(center: paths[0][0], radiusMeters: 500, favorites: [],
                                 mode: .walk, style: .park(paths: paths))
         defaults.set(try JSONEncoder().encode(legacy), forKey: "ambient.wander.v1")
 
         let ambient = AmbientModel(defaults: defaults)
         #expect(ambient.parkPaths == paths)
-        #expect(ambient.parkPathWarning == "Some paths are too close or cross — redraw them")
+        #expect(ambient.parkPathWarning == "Some paths are too close or have crossings too near each other — redraw them")
         #expect(ambient.wanderStartHint == ambient.parkPathWarning)
         #expect(ambient.plan(for: .wander) == nil)
 

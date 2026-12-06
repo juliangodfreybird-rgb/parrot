@@ -43,7 +43,8 @@ final class AmbientModel {
 
     static let maxParkPaths = 20
     static let maxParkPathPoints = 200
-    private static let parkPathSpacingMessage = "Paths must stay at least 15 m apart and can't cross."
+    private static let parkPathSpacingMessage = "Paths must stay at least 15 m apart (except at crossings)."
+    private static let parkCrossingMessage = "Too many crossings here — keep crossings at least 40 m apart."
 
     static let presets: [(name: String, meters: Double)] = [
         ("Park", 250), ("Neighbourhood", 1_000), ("Town", 5_000),
@@ -73,7 +74,7 @@ final class AmbientModel {
     private var parkPathIsOpen = false
     private var parkPathsNeedRedrawing = false
     var parkPathWarning: String? {
-        parkPathsNeedRedrawing ? "Some paths are too close or cross — redraw them" : nil
+        parkPathsNeedRedrawing ? "Some paths are too close or have crossings too near each other — redraw them" : nil
     }
     private(set) var favorites: [FavoriteSpot] = [] { didSet { saveWander() } }
     var wanderTool: WanderTool = .setCenter {
@@ -257,8 +258,15 @@ final class AmbientModel {
         }
 
         let savedPoint = geometry.snapped(coordinate, to: existing) ?? coordinate
-        if let current, !current.canAppend(geometry.projection.point(savedPoint), past: existing) {
-            wanderEditMessage = Self.parkPathSpacingMessage
+        var candidate = parkPaths
+        if parkPathIsOpen {
+            guard let last = candidate.last, last.last != savedPoint else { return false }
+            candidate[candidate.count - 1].append(savedPoint)
+        } else {
+            candidate.append([savedPoint])
+        }
+        if let failure = ParkPathGeometry(paths: candidate).failure {
+            wanderEditMessage = failure == .crossings ? Self.parkCrossingMessage : Self.parkPathSpacingMessage
             return false
         }
 
@@ -449,7 +457,10 @@ enum AmbientGeometry {
 
 private struct ParkPathGeometry {
     typealias Point = SIMD2<Double>
+    enum Failure { case spacing, crossings }
+
     private static let spacing = 15.0
+    private static let junctionSpacing = 40.0
     private static let tolerance = 1e-5
     private static let contactSquared = tolerance * tolerance
     private static let spacingSquared = (spacing - tolerance) * (spacing - tolerance)
@@ -463,18 +474,90 @@ private struct ParkPathGeometry {
         self.paths = paths.map { Path(coordinates: $0, projection: projection) }
     }
 
-    var isValid: Bool {
-        for (pathIndex, path) in paths.enumerated() {
-            for (index, segment) in path.segments.enumerated() {
-                var endpoints: [Point] = []
-                if index == 0 { endpoints.append(segment.start) }
-                if index == path.segments.count - 1 { endpoints.append(segment.end) }
-                if !path.allows(segment, at: index, endpoints: endpoints, past: paths.prefix(pathIndex)) {
-                    return false
+    var isValid: Bool { failure == nil }
+
+    /// Crossings and endpoint snaps are junctions. Junctions must be 40 m apart along every
+    /// path, and paths must stay 15 m apart except within 15 m of a junction.
+    var failure: Failure? {
+        var along = Array(repeating: [Double](), count: paths.count)
+        var junctions: [Point] = []
+        var failure: Failure?
+
+        func record(_ point: Point, _ a: Int, _ aArc: Double, _ b: Int, _ bArc: Double) {
+            junctions.append(point)
+            for (path, arc) in [(a, aArc), (b, bArc)] where !along[path].contains(where: { abs($0 - arc) < 0.01 }) {
+                along[path].append(arc)
+            }
+        }
+
+        for (ai, a) in paths.enumerated() {
+            for (bi, b) in paths.enumerated() where bi >= ai {
+                for (i, s) in a.segments.enumerated() {
+                    for (j, o) in b.segments.enumerated() {
+                        if ai == bi && j <= i { continue }
+                        guard s.boundsOverlap(o, margin: Self.tolerance) else { continue }
+                        let u = s.end - s.start, v = o.end - o.start
+                        let denominator = u.x * v.y - u.y * v.x
+                        let lengths = simd_length(u) * simd_length(v)
+                        guard lengths > 0 else { continue }
+                        let adjacent = ai == bi && j == i + 1
+                        if abs(denominator) <= 1e-9 * lengths {
+                            if adjacent {
+                                if simd_dot(u, v) < 0 { failure = failure ?? .spacing }
+                            } else if s.overlaps(o) {
+                                failure = failure ?? .spacing
+                            } else if let touch = s.touch(o) {
+                                // End-to-end contact of collinear segments.
+                                if !a.isEndpoint(i + touch.vertexA) && !b.isEndpoint(j + touch.vertexB) {
+                                    failure = failure ?? .spacing
+                                } else {
+                                    record(touch.point, ai, a.arc(at: i, fraction: touch.fractionA),
+                                           bi, b.arc(at: j, fraction: touch.fractionB))
+                                }
+                            }
+                            continue
+                        }
+                        if adjacent { continue }
+                        let delta = o.start - s.start
+                        let t = (delta.x * v.y - delta.y * v.x) / denominator
+                        let r = (delta.x * u.y - delta.y * u.x) / denominator
+                        let tEps = Self.tolerance / simd_length(u), rEps = Self.tolerance / simd_length(v)
+                        guard t >= -tEps, t <= 1 + tEps, r >= -rEps, r <= 1 + rEps else { continue }
+                        let atStart = t <= tEps, atEnd = t >= 1 - tEps
+                        let otherStart = r <= rEps, otherEnd = r >= 1 - rEps
+                        let point = s.point(at: min(1, max(0, t)))
+                        if (atStart || atEnd) || (otherStart || otherEnd) {
+                            // A touch: allowed only as a snap of a path endpoint.
+                            let sEnd = (atStart && a.isEndpoint(i)) || (atEnd && a.isEndpoint(i + 1))
+                            let oEnd = (otherStart && b.isEndpoint(j)) || (otherEnd && b.isEndpoint(j + 1))
+                            if !(sEnd || oEnd) { failure = failure ?? .spacing; continue }
+                        }
+                        record(point, ai, a.arc(at: i, fraction: min(1, max(0, t))),
+                               bi, b.arc(at: j, fraction: min(1, max(0, r))))
+                    }
                 }
             }
         }
-        return true
+
+        for arcs in along where arcs.count > 1 {
+            let sorted = arcs.sorted()
+            for (previous, next) in zip(sorted, sorted.dropFirst()) where next - previous < Self.junctionSpacing - 1e-6 {
+                return .crossings
+            }
+        }
+        if let failure { return failure }
+
+        for (ai, a) in paths.enumerated() {
+            for (bi, b) in paths.enumerated() where bi >= ai {
+                for (i, s) in a.segments.enumerated() {
+                    for (j, o) in b.segments.enumerated() {
+                        if ai == bi && j <= i + 1 { continue }
+                        if s.conflicts(with: o, junctions: junctions) { return .spacing }
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     func snapped(_ coordinate: Coordinate, to paths: ArraySlice<Path>) -> Coordinate? {
@@ -506,41 +589,34 @@ private struct ParkPathGeometry {
         let coordinates: [Coordinate]
         let points: [Point]
         let segments: [Segment]
+        private let cumulative: [Double]
 
         init(coordinates: [Coordinate], projection: Projection) {
             self.coordinates = coordinates
             let points = coordinates.map(projection.point)
             self.points = points
             segments = zip(points, points.dropFirst()).map { Segment(start: $0, end: $1) }
+            var total = 0.0
+            var offsets: [Double] = []
+            for segment in segments {
+                offsets.append(total)
+                total += simd_length(segment.end - segment.start)
+            }
+            cumulative = offsets
         }
 
         func contains(_ point: Point) -> Bool {
             segments.contains { $0.distanceSquared(to: point) <= contactSquared }
         }
 
-        func canAppend(_ point: Point, past paths: ArraySlice<Path>) -> Bool {
-            guard let previous = points.last else { return true }
-            guard simd_distance_squared(point, previous) > contactSquared else { return false }
-            let segment = Segment(start: previous, end: point)
-            let endpoints = segments.isEmpty ? [previous, point] : [point]
-            return allows(segment, at: segments.count, endpoints: endpoints, past: paths)
+        /// Distance along the path to a point on segment `index`.
+        func arc(at index: Int, fraction: Double) -> Double {
+            cumulative[index] + fraction * simd_length(segments[index].end - segments[index].start)
         }
 
-        func allows(_ segment: Segment, at index: Int, endpoints: [Point], past paths: ArraySlice<Path>) -> Bool {
-            if index > 0, segment.hasForbiddenContact(with: segments[index - 1], allowing: [segment.start]) {
-                return false
-            }
-            for other in segments.prefix(max(0, index - 1)) where segment.conflicts(with: other, junctions: []) {
-                return false
-            }
-            for path in paths {
-                // Only an endpoint of this path may create a junction with an earlier path.
-                let junctions = endpoints.filter(path.contains)
-                for other in path.segments where segment.conflicts(with: other, junctions: junctions) {
-                    return false
-                }
-            }
-            return true
+        /// True when vertex `vertex` is the first or last point of the path.
+        func isEndpoint(_ vertex: Int) -> Bool {
+            vertex == 0 || vertex == points.count - 1
         }
     }
 
@@ -569,50 +645,49 @@ private struct ParkPathGeometry {
                 other.distanceSquared(to: start), other.distanceSquared(to: end))
         }
 
-        func hasForbiddenContact(with other: Segment, allowing contacts: [Point]) -> Bool {
-            func side(of point: Point, on segment: Segment) -> Double {
-                let offset = point - segment.start
-                let direction = segment.direction
-                return direction.x * offset.y - direction.y * offset.x
-            }
-            let startSide = side(of: start, on: other)
-            let endSide = side(of: end, on: other)
-            if startSide * endSide < 0,
-               side(of: other.start, on: self) * side(of: other.end, on: self) < 0 {
-                // Round-tripping a snapped coordinate can put it infinitesimally
-                // past the target line. Treat that intersection as an endpoint touch.
-                let intersection = point(at: startSide / (startSide - endSide))
-                let crossingNearContact = contacts.contains { simd_distance_squared(intersection, $0) <= contactSquared }
-                if !crossingNearContact { return true }
-            }
+        func boundsOverlap(_ other: Segment, margin: Double) -> Bool {
+            max(start.x, end.x) + margin >= min(other.start.x, other.end.x)
+                && max(other.start.x, other.end.x) + margin >= min(start.x, end.x)
+                && max(start.y, end.y) + margin >= min(other.start.y, other.end.y)
+                && max(other.start.y, other.end.y) + margin >= min(start.y, end.y)
+        }
 
-            var touch: Point?
-            for point in [start, end] where other.distanceSquared(to: point) <= contactSquared {
-                if let touch, simd_distance_squared(touch, point) > contactSquared { return true }
-                touch = point
+        /// Collinear segments that share more than a single point.
+        func overlaps(_ other: Segment) -> Bool {
+            let length = simd_length(direction)
+            guard length > 0 else { return false }
+            let unit = direction / length
+            let offsets = [other.start, other.end].map { simd_dot($0 - start, unit) }
+            let perpendicular = [other.start, other.end].map { abs((($0 - start).x * unit.y) - (($0 - start).y * unit.x)) }
+            guard perpendicular.allSatisfy({ $0 <= tolerance }) else { return false }
+            return min(length, offsets.max() ?? 0) - max(0, offsets.min() ?? 0) > tolerance
+        }
+
+        /// A shared end vertex of two collinear, non-overlapping segments.
+        func touch(_ other: Segment)
+            -> (point: Point, vertexA: Int, vertexB: Int, fractionA: Double, fractionB: Double)? {
+            for (a, p) in [start, end].enumerated() {
+                for (b, q) in [other.start, other.end].enumerated()
+                where simd_distance_squared(p, q) <= contactSquared {
+                    return (p, a, b, Double(a), Double(b))
+                }
             }
-            for point in [other.start, other.end] where distanceSquared(to: point) <= contactSquared {
-                if let touch, simd_distance_squared(touch, point) > contactSquared { return true }
-                touch = point
-            }
-            guard let touch else { return false }
-            return !contacts.contains { simd_distance_squared(touch, $0) <= contactSquared }
+            return nil
         }
 
         func conflicts(with other: Segment, junctions: [Point]) -> Bool {
-            guard max(start.x, end.x) + spacing >= min(other.start.x, other.end.x),
-                  max(other.start.x, other.end.x) + spacing >= min(start.x, end.x),
-                  max(start.y, end.y) + spacing >= min(other.start.y, other.end.y),
-                  max(other.start.y, other.end.y) + spacing >= min(start.y, end.y) else { return false }
-
-            if hasForbiddenContact(with: other, allowing: junctions) { return true }
-            if junctions.isEmpty { return endpointDistanceSquared(to: other) < spacingSquared }
+            guard boundsOverlap(other, margin: spacing) else { return false }
+            let nearby = junctions.filter {
+                distanceSquared(to: $0) <= spacing * spacing || other.distanceSquared(to: $0) <= spacing * spacing
+            }.prefix(60)
+            if nearby.isEmpty { return endpointDistanceSquared(to: other) < spacingSquared }
 
             // Compare every pair of portions unless both are inside the same
-            // junction's 15 m circle. Contact was checked on the full segments.
-            let otherPortions = other.portions(in: junctions)
-            for (segment, circles) in portions(in: junctions) {
-                for (otherSegment, otherCircles) in otherPortions where circles & otherCircles == 0 {
+            // junction's 15 m circle.
+            let circles = Array(nearby)
+            let otherPortions = other.portions(in: circles)
+            for (segment, mask) in portions(in: circles) {
+                for (otherSegment, otherMask) in otherPortions where mask & otherMask == 0 {
                     if segment.endpointDistanceSquared(to: otherSegment) < spacingSquared { return true }
                 }
             }

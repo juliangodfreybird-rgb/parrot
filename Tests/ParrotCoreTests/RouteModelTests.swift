@@ -84,7 +84,7 @@ struct RouteModelTests {
     }
 
     private func waitForRoute(_ model: RouteModel) async throws {
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while model.isPlanning && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }

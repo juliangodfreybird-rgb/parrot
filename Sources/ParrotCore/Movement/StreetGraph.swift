@@ -92,29 +92,73 @@ struct StreetGraph: Sendable {
         return StreetGraph(nodes: nodes, edges: edges.enumerated().compactMap { best.contains($0.offset) ? $0.element : nil })
     }
 
-    /// Hop distance finds the nearest unexplored street through streets already covered.
+    /// Shortest walk (both directions, U-turns allowed) to the nearest node touching an
+    /// unvisited edge, followed by that edge. Empty when nothing is left in this component.
     func pathToUnvisited(from start: Int, visited: Set<Int>, previous: Int?) -> [Int] {
-        var parent = [start: -1]
-        var queue = [start]
-        var head = 0
-        while head < queue.count {
-            let node = queue[head]
-            head += 1
-            if let edge = adjacent[node].first(where: { !visited.contains($0) }) {
-                return path(to: node, from: start, parent: parent) + [edge]
+        var parent: [Int: Int] = [:]
+        var distance = [start: 0.0]
+        var queue = DistanceQueue()
+        queue.push((node: start, distance: 0))
+        while let entry = queue.pop() {
+            guard entry.distance == distance[entry.node] else { continue }
+            if let edge = adjacent[entry.node].first(where: { !visited.contains($0) }) {
+                return path(to: entry.node, from: start, parent: parent) + [edge]
             }
-            // Queue the reverse direction last when equally short approaches are available.
-            let options = node == start
-                ? adjacent[node].filter { $0 != previous } + adjacent[node].filter { $0 == previous }
-                : adjacent[node]
-            for id in options {
-                let next = edges[id].other(than: node)
-                guard parent[next] == nil else { continue }
+            for id in adjacent[entry.node] {
+                let next = edges[id].other(than: entry.node)
+                let candidate = entry.distance + edges[id].length
+                guard candidate < distance[next, default: .infinity] else { continue }
+                distance[next] = candidate
                 parent[next] = id
-                queue.append(next)
+                queue.push((node: next, distance: candidate))
             }
         }
         return []
+    }
+
+    /// Every node reachable from `start` along edges.
+    func reachableNodes(from start: Int) -> Set<Int> {
+        var seen = Set([start])
+        var pending = [start]
+        while let current = pending.popLast() {
+            for id in adjacent[current] {
+                let next = edges[id].other(than: current)
+                if seen.insert(next).inserted { pending.append(next) }
+            }
+        }
+        return seen
+    }
+
+    struct Snap {
+        let point: Coordinate
+        let edge: Int
+        let distance: Double
+        /// The edge end closest to `point`.
+        let node: Int
+    }
+
+    /// Nearest point on any edge (optionally only edges touching `nodes`).
+    func snap(_ coordinate: Coordinate, within nodes: Set<Int>? = nil) -> Snap? {
+        let kx = 111_320 * cos(coordinate.latitude * .pi / 180)
+        let ky = 110_540.0
+        func plane(_ c: Coordinate) -> (Double, Double) {
+            ((c.longitude - coordinate.longitude) * kx, (c.latitude - coordinate.latitude) * ky)
+        }
+        var best: Snap?
+        for (id, edge) in edges.enumerated() {
+            if let nodes, !nodes.contains(edge.a) { continue }
+            let (ax, ay) = plane(self.nodes[edge.a]), (bx, by) = plane(self.nodes[edge.b])
+            let dx = bx - ax, dy = by - ay
+            let denominator = dx * dx + dy * dy
+            let t = denominator > 0 ? min(1, max(0, -(ax * dx + ay * dy) / denominator)) : 0
+            let distance = hypot(ax + t * dx, ay + t * dy)
+            guard distance < (best?.distance ?? .infinity) else { continue }
+            let point = t <= 0 ? self.nodes[edge.a] : t >= 1 ? self.nodes[edge.b]
+                : Coordinate(latitude: self.nodes[edge.a].latitude + t * (self.nodes[edge.b].latitude - self.nodes[edge.a].latitude),
+                             longitude: self.nodes[edge.a].longitude + t * (self.nodes[edge.b].longitude - self.nodes[edge.a].longitude))
+            best = Snap(point: point, edge: id, distance: distance, node: t < 0.5 ? edge.a : edge.b)
+        }
+        return best
     }
 
     func shortestPath(from start: Int, to destination: Int) -> [Int]? {

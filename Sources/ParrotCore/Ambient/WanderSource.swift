@@ -22,6 +22,14 @@ final class WanderSource: AmbientSource {
     private var favoriteNodes: [Int?]
     private var random: SplitMix64
     private var motion: AmbientMotion
+    private var settings: MovementSettings
+    private let motionSeed: UInt64
+    private let signal: SignalLevel?
+    /// Short walk from an off-graph start to the street; the only off-graph movement allowed.
+    private var connector: [Coordinate] = []
+    private var component: Set<Int> = []
+    private var componentEdgeCount = 0
+    private static let maxSnapDistance = 150.0
     private var clock = 0.0
 
     private var visited: Set<Int> = []
@@ -49,6 +57,7 @@ final class WanderSource: AmbientSource {
             throw ParrotError(code: "wander_bad_area", message: "Pick a valid spot on the map to wander around.")
         }
         var area = area
+        let origin: Coordinate
         let radii = WanderArea.radiusRange
         area.radiusMeters = area.radiusMeters.isFinite
             ? min(radii.upperBound, max(radii.lowerBound, area.radiusMeters)) : radii.lowerBound
@@ -63,8 +72,14 @@ final class WanderSource: AmbientSource {
             let streets = StreetGraph.synthetic(center: area.center, radius: area.radiusMeters, mode: area.mode)
             graph = streets
             synthetic = streets
-            node = streets.nearestNode(to: area.center)!
-            favoriteNodes = area.favorites.map { streets.nearestNode(to: $0.coordinate) }
+            let placed = Self.place(on: streets, from: area.center)!
+            node = placed.node
+            connector = placed.connector
+            origin = placed.origin
+            let reach = streets.reachableNodes(from: node)
+            component = reach
+            componentEdgeCount = streets.edges.filter { reach.contains($0.a) }.count
+            favoriteNodes = Self.favoriteNodes(area.favorites, in: streets, component: reach)
         case let .park(paths):
             isPark = true
             synthetic = nil
@@ -75,6 +90,7 @@ final class WanderSource: AmbientSource {
             let snapped = ParkStreetGraph.snapping([area.center] + area.favorites.map(\.coordinate), onto: drawn)
             graph = snapped.graph
             node = snapped.nodes[0]
+            origin = snapped.graph.nodes[node]
             let reachable = Self.reachable(from: node, in: graph)
             favoriteNodes = snapped.nodes.dropFirst().map { reachable.contains($0) ? $0 : nil }
         }
@@ -82,8 +98,11 @@ final class WanderSource: AmbientSource {
         var rng = SplitMix64(state: seed ^ 0x57414E4445520001)
         checkFavoritesAt = rng.uniform(in: 45...90)
         random = rng
-        motion = AmbientMotion(mode: area.mode, at: graph.nodes[node], settings: settings,
-                               seed: seed ^ 0x1234_5678, signal: signal)
+        self.settings = settings
+        self.signal = signal
+        motionSeed = seed ^ 0x1234_5678
+        motion = AmbientMotion(mode: area.mode, at: origin, settings: settings,
+                               seed: motionSeed, signal: signal)
     }
 
     var request: StreetRequest? {
@@ -104,7 +123,25 @@ final class WanderSource: AmbientSource {
         return AmbientActivity(kind: .moving, description: "Exploring \(name ?? "the streets")")
     }
 
-    func update(settings: MovementSettings) { motion.update(settings: settings) }
+    func update(settings: MovementSettings) {
+        self.settings = settings
+        motion.update(settings: settings)
+    }
+
+    /// One short connector from `point` to the nearest street, or a direct start on the
+    /// street when it is too far to walk across property.
+    private static func place(on graph: StreetGraph, from point: Coordinate)
+        -> (node: Int, connector: [Coordinate], origin: Coordinate)? {
+        guard let snap = graph.snap(point) else { return nil }
+        let end = graph.nodes[snap.node]
+        if snap.distance > maxSnapDistance { return (snap.node, [end], snap.point) }
+        return (snap.node, [snap.point, end], point)
+    }
+
+    private static func favoriteNodes(_ favorites: [FavoriteSpot], in graph: StreetGraph,
+                                      component: Set<Int>) -> [Int?] {
+        favorites.map { graph.snap($0.coordinate, within: component)?.node }
+    }
 
     func useStreets(_ graph: StreetGraph) {
         guard !isPark, !graph.edges.isEmpty else { return }
@@ -156,11 +193,22 @@ final class WanderSource: AmbientSource {
     }
 
     private func switchGraph(to next: StreetGraph) {
-        guard let closest = next.nearestNode(to: motion.position) else { return }
         nextGraph = nil
+        let fresh = clock == 0 && !moving
+        guard let placed = Self.place(on: next, from: fresh ? area.center : motion.position) else { return }
+        // Mid-walk, a street network that isn't close by is ignored rather than crossed.
+        guard fresh || MovementGeodesy.distance(from: motion.position, to: placed.origin) <= Self.maxSnapDistance
+        else { return }
+        if fresh {
+            motion = AmbientMotion(mode: area.mode, at: placed.origin, settings: settings,
+                                   seed: motionSeed, signal: signal)
+        }
         graph = next
-        node = closest
-        favoriteNodes = area.favorites.map { next.nearestNode(to: $0.coordinate) }
+        node = placed.node
+        connector = placed.connector
+        component = next.reachableNodes(from: node)
+        componentEdgeCount = next.edges.filter { component.contains($0.a) }.count
+        favoriteNodes = Self.favoriteNodes(area.favorites, in: next, component: component)
         previousEdge = nil
         visited.removeAll()
         coveragePath = []
@@ -170,9 +218,7 @@ final class WanderSource: AmbientSource {
     }
 
     private func startStretch() {
-        let junction = graph.nodes[node]
-        let connectorLength = MovementGeodesy.distance(from: motion.position, to: junction)
-        if headingTo == nil && connectorLength < 0.05 { considerFavorite() }
+        if headingTo == nil && connector.isEmpty { considerFavorite() }
         if let headingTo, detourPath.isEmpty {
             arrive(at: headingTo)
             return
@@ -192,9 +238,10 @@ final class WanderSource: AmbientSource {
             points.append(coordinate)
             streetSpans.append(StreetSpan(end: length, name: name))
         }
-        if connectorLength >= 0.05 {
-            append(junction, kind: .footpath, name: nil)
+        for point in connector where MovementGeodesy.distance(from: points[points.count - 1], to: point) >= 0.05 {
+            append(point, kind: .footpath, name: nil)
         }
+        connector = []
         // Batch nearby junctions to carry speed and GPS wobble through ordinary turns.
         while length < area.mode.defaultSpeedMps * 70 || points.count < 2 {
             let id: Int
@@ -209,7 +256,7 @@ final class WanderSource: AmbientSource {
             append(graph.nodes[node], kind: edge.kind, name: edge.name)
             if !isPark {
                 visited.insert(id)
-                if visited.count == graph.edges.count {
+                if visited.count >= componentEdgeCount {
                     visited.removeAll(keepingCapacity: true)
                     coveragePath = []
                 }
@@ -233,8 +280,12 @@ final class WanderSource: AmbientSource {
         let unvisited = options.filter { !visited.contains($0) }
         if !unvisited.isEmpty { return chooseTurn(from: unvisited) }
         coveragePath = graph.pathToUnvisited(from: node, visited: visited, previous: previousEdge)[...]
-        // Only the connected component in use is explored, so a target is always reachable.
-        return coveragePath.popFirst() ?? chooseTurn(from: options)
+        if coveragePath.isEmpty {
+            // Component fully covered: begin a new pass. Still only ever walks graph edges.
+            visited.removeAll(keepingCapacity: true)
+            return chooseTurn(from: options)
+        }
+        return coveragePath.popFirst()!
     }
 
     private func chooseTurn(from options: [Int]) -> Int {
