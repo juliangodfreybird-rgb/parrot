@@ -158,11 +158,11 @@ struct RouteTab: View {
             .disabled(!canEdit)
             Toggle("Realistic GPS wobble", isOn: $draft.movement.gpsWobble)
                 .disabled(!canEdit)
-            if session.settings.advancedControls {
-                if canChangePlayingSpeed {
-                    speedRow(percent: session.movement.speedPercent, change: changePlayingSpeedPercent)
-                } else if canEdit {
-                    speedRow(percent: draft.speedPercent, change: changeDraftSpeedPercent)
+            if session.settings.advancedControls, canEdit {
+                HStack {
+                    Text("Speed")
+                    Spacer()
+                    PhoneSpeedPercentControl(percent: draft.speedPercent, changePercent: changeDraftSpeedPercent)
                 }
             }
         } header: {
@@ -175,20 +175,8 @@ struct RouteTab: View {
         .listRowBackground(Color.phoneSheetCard)
     }
 
-    private var canChangePlayingSpeed: Bool {
-        session.playingRoute != nil && session.canAdjustPlaybackMovement
-    }
-
-    private func speedRow(percent: Int, change: @escaping (Int) -> Void) -> some View {
-        HStack {
-            Text("Speed")
-            Spacer()
-            PhoneSpeedPercentControl(percent: percent, changePercent: change)
-        }
-    }
-
     private func changePlayingSpeedPercent(_ delta: Int) {
-        guard canChangePlayingSpeed else { return }
+        guard session.playingRoute != nil, session.canAdjustPlaybackMovement else { return }
         session.setSpeedPercent(session.movement.speedPercent + delta)
     }
 

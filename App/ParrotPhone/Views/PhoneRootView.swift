@@ -439,6 +439,15 @@ struct PhoneRootView: View {
         )
     }
 
+    private var tabShowsPlayback: Bool {
+        guard !searchShowingResults else { return false }
+        switch tab {
+        case .route: return session.playingRoute != nil
+        case .wander, .house: return session.playingAmbient != nil
+        case .teleport: return false
+        }
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 10) {
@@ -451,17 +460,19 @@ struct PhoneRootView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(session.isConnected ? "This iPhone is ready" : "No iPhone connected")
                         .font(.subheadline.weight(.semibold))
-                    Text(activityDescription)
-                        .font(.caption)
-                        .foregroundStyle(session.isConnected && !session.isLocationUncertain
-                                         ? ParrotPalette.accent : Color.secondary)
+                    if let description = tabShowsPlayback ? overridingActivityDescription : activityDescription {
+                        Text(description)
+                            .font(.caption)
+                            .foregroundStyle(session.isConnected && !session.isLocationUncertain
+                                             ? ParrotPalette.accent : Color.secondary)
+                    }
                 }
                 Spacer(minLength: 0)
                 if !session.isConnected {
                     Button("Setup") { modal = .setup }
                         .font(.subheadline.weight(.semibold))
                 }
-                if session.hasPlayback { playbackButtons }
+                if session.hasPlayback, !tabShowsPlayback { playbackButtons }
             }
             if let message = session.message {
                 HStack(alignment: .firstTextBaseline) {
@@ -493,13 +504,18 @@ struct PhoneRootView: View {
         .buttonStyle(ParrotPrimaryButtonStyle(iconOnly: true))
     }
 
-    private var activityDescription: String {
+    private var overridingActivityDescription: String? {
         if session.isRestoring { return "Restoring real location…" }
         if let destination = session.teleportDestination { return "Moving to \(destination)…" }
         if session.goHomePhase == .driving { return "Driving home…" }
         if session.isLocationUncertain {
             return "This iPhone may still be using a simulated location"
         }
+        return nil
+    }
+
+    private var activityDescription: String {
+        if let overridingActivityDescription { return overridingActivityDescription }
         if session.hasPlayback, let plan = session.playingAmbient {
             let title = if case .wander = plan { "Wander" } else { "House" }
             if case .paused = session.state { return "\(title) paused" }
