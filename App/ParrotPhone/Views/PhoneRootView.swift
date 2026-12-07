@@ -122,6 +122,7 @@ struct PhoneRootView: View {
                 session.setJoystickActive(visible && scenePhase != .background)
             }
             .onChange(of: scenePhase, initial: true) { _, phase in
+                ParrotLog.write(.ui, "Scene phase: \(phase)")
                 session.setBackgrounded(phase == .background)
                 session.setJoystickActive(showsJoystick && phase != .background)
             }

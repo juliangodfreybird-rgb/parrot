@@ -14,6 +14,8 @@ struct SetupView: View {
     @State private var isTesting = false
     @State private var testResult: PhoneConnectionStatus?
 
+    private static let connectionFailure = "Parrot couldn’t connect. Check LocalDevVPN, your pairing file, and Developer Mode, then try again."
+
     private var developerModeOn: Bool {
         model.control.developerModeEnabled ?? developerModeConfirmed
     }
@@ -59,7 +61,7 @@ struct SetupView: View {
                 } else if let message = model.control.setupMessage, testResult != nil {
                     Text(message)
                 } else if testResult == .notConnected {
-                    Text("Parrot couldn’t connect. Check LocalDevVPN, your pairing file, and Developer Mode, then try again.")
+                    Text(Self.connectionFailure)
                 } else {
                     Text("Check that Parrot can connect to this iPhone.")
                         .foregroundStyle(.secondary)
@@ -69,6 +71,14 @@ struct SetupView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(isTesting)
+                if !isTesting, testResult == .notConnected {
+                    ShareLink(item: DiagnosticsExport(header: DiagnosticsExport.deviceHeader),
+                              preview: SharePreview("Parrot diagnostics log")) {
+                        Label("Share diagnostics", systemImage: "square.and.arrow.up")
+                    }
+                    .font(.footnote)
+                    .buttonStyle(.borderless)
+                }
             }
         }
         .listSectionSpacing(20)
@@ -82,10 +92,19 @@ struct SetupView: View {
         }
         .task(id: isTesting) {
             guard isTesting else { return }
+            ParrotLog.write(.ui, "Setup connection test started")
             let revision = store.revision
             let result = await model.control.testConnection()
             guard !Task.isCancelled else { return }
-            if revision == store.revision { testResult = result }
+            if revision == store.revision {
+                testResult = result
+                if result == .ready {
+                    ParrotLog.write(.ui, "Setup connection test succeeded")
+                } else {
+                    ParrotLog.write(.ui, "Setup connection test failed: \(model.control.setupMessage ?? Self.connectionFailure)",
+                                    level: .error)
+                }
+            }
             isTesting = false
         }
         .onChange(of: store.revision) { testResult = nil }

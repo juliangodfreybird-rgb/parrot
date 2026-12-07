@@ -22,18 +22,30 @@ enum LoopbackEndpoint {
     }
 
     static func canConnect(port: UInt16) -> Bool {
+        func report(_ detail: String, reachable: Bool = false) -> Bool {
+            ParrotLog.write(.connection, "VPN TCP \(address):\(port): \(detail)",
+                            level: reachable ? .info : .error)
+            return reachable
+        }
+
         let socket = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard socket >= 0 else { return false }
+        guard socket >= 0 else { return report("socket failed, errno \(errno)") }
         defer { Darwin.close(socket) }
-        guard fcntl(socket, F_SETFL, O_NONBLOCK) == 0 else { return false }
+        guard fcntl(socket, F_SETFL, O_NONBLOCK) == 0 else { return report("fcntl failed, errno \(errno)") }
         let result = withAddress(port: port) { Darwin.connect(socket, $0, $1) }
-        if result == 0 { return true }
-        guard errno == EINPROGRESS else { return false }
+        if result == 0 { return report("reachable", reachable: true) }
+        guard errno == EINPROGRESS else { return report("connect failed, errno \(errno)") }
         var descriptor = pollfd(fd: socket, events: Int16(POLLOUT), revents: 0)
-        guard poll(&descriptor, 1, 2_000) > 0 else { return false }
+        let polled = poll(&descriptor, 1, 2_000)
+        guard polled > 0 else {
+            return report(polled == 0 ? "timed out after 2 seconds" : "poll failed, errno \(errno)")
+        }
         var error: Int32 = 0
         var length = socklen_t(MemoryLayout<Int32>.size)
-        return getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0
+        guard getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &length) == 0 else {
+            return report("getsockopt failed, errno \(errno)")
+        }
+        return error == 0 ? report("reachable", reachable: true) : report("connect failed, SO_ERROR \(error)")
     }
 }
 
@@ -51,13 +63,18 @@ final class RemotePairingDiscovery: NSObject, NetServiceBrowserDelegate, NetServ
 
     func port() throws(DeviceLinkError) -> UInt16 {
         if let value = ProcessInfo.processInfo.environment["PARROT_REMOTE_PAIRING_PORT"],
-           let port = UInt16(value), port > 0 { return port }
+           let port = UInt16(value), port > 0 {
+            ParrotLog.write(.discovery, "Using configured remote pairing port \(port)")
+            return port
+        }
 
         ownAddresses = Self.localAddresses()
+        ParrotLog.write(.discovery, "Browsing Bonjour; local addresses \(ownAddresses.sorted())")
         let browser = NetServiceBrowser()
         browser.delegate = self
         browser.searchForServices(ofType: "_remotepairing._tcp.", inDomain: "local.")
         defer {
+            ParrotLog.write(.discovery, "Bonjour browse ended with \(services.count) services")
             browser.stop()
             for service in services { service.stop() }
         }
@@ -68,7 +85,13 @@ final class RemotePairingDiscovery: NSObject, NetServiceBrowserDelegate, NetServ
         }
         if let matchingPort { return matchingPort }
         let resolved = services.compactMap { UInt16(exactly: $0.port) }.filter { $0 > 0 }
-        if !browseFailed, resolved.count == 1 { return resolved[0] }
+        if !browseFailed {
+            ParrotLog.write(.discovery, "Bonjour match timed out after 6 seconds; \(resolved.count) resolved services", level: .warning)
+            if resolved.count == 1 {
+                ParrotLog.write(.discovery, "Using port \(resolved[0]) from the sole resolved service")
+                return resolved[0]
+            }
+        }
         let detail = browseFailed
             ? "Local Network search was blocked"
             : "found \(services.count) pairing service\(services.count == 1 ? "" : "s"), none on this iPhone"
@@ -79,7 +102,11 @@ final class RemotePairingDiscovery: NSObject, NetServiceBrowserDelegate, NetServ
     private static func localAddresses() -> Set<String> {
         var result: Set<String> = []
         var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let first = list else { return result }
+        guard getifaddrs(&list) == 0 else {
+            ParrotLog.write(.discovery, "getifaddrs failed, errno \(errno)", level: .error)
+            return result
+        }
+        guard let first = list else { return result }
         defer { freeifaddrs(list) }
         for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
             guard let address = entry.pointee.ifa_addr else { continue }
@@ -99,33 +126,56 @@ final class RemotePairingDiscovery: NSObject, NetServiceBrowserDelegate, NetServ
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
+        ParrotLog.write(.discovery, "Bonjour browse failed: \(errorDict)", level: .error)
         browseFailed = true
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         services.append(service)
+        ParrotLog.write(.discovery, "Found Bonjour service \(service.name); \(services.count) currently found")
         service.delegate = self
         service.resolve(withTimeout: 3)
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+        ParrotLog.write(.discovery, "Bonjour service removed: \(service.name)")
         services.removeAll { $0 == service }
     }
 
+    func netService(_ service: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        ParrotLog.write(.discovery, "Bonjour service \(service.name) failed to resolve (3-second timeout): \(errorDict)", level: .error)
+    }
+
     func netServiceDidResolveAddress(_ service: NetService) {
-        guard let port = UInt16(exactly: service.port), port > 0 else { return }
         // Best match: the service is hosted at one of this iPhone's own addresses.
         let hosts = (service.addresses ?? []).compactMap { data in
             data.withUnsafeBytes { raw in
                 raw.baseAddress.flatMap { Self.numericHost($0.assumingMemoryBound(to: sockaddr.self)) }
             }
         }
-        if hosts.contains(where: ownAddresses.contains) { matchingPort = port; return }
+        ParrotLog.write(.discovery, "Resolved Bonjour service \(service.name): addresses \(hosts), port \(service.port)")
+        guard let port = UInt16(exactly: service.port), port > 0 else {
+            ParrotLog.write(.discovery, "Bonjour service \(service.name) returned an invalid port", level: .error)
+            return
+        }
+        if let host = hosts.first(where: ownAddresses.contains) {
+            ParrotLog.write(.discovery, "Matched Bonjour service \(service.name) on local address \(host)")
+            matchingPort = port
+            return
+        }
         // Also accept a service that names this device's ID.
-        guard !deviceID.isEmpty else { return }
+        guard !deviceID.isEmpty else {
+            ParrotLog.write(.discovery, "Bonjour service \(service.name) had no local address match and no device ID was available")
+            return
+        }
         let txt = service.txtRecordData().map(NetService.dictionary(fromTXTRecord:)) ?? [:]
         let fields = [service.name] + txt.values.compactMap { String(data: $0, encoding: .utf8) }
-        if fields.contains(where: { $0.lowercased() == deviceID }) { matchingPort = port }
+        if fields.contains(where: { $0.lowercased() == deviceID }) {
+            ParrotLog.write(.discovery, "Matched Bonjour service \(service.name) by device ID")
+            matchingPort = port
+        } else {
+            ParrotLog.write(.discovery, "Bonjour service \(service.name) matched neither local addresses nor device ID")
+        }
     }
 }
 #endif

@@ -49,6 +49,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     private let session: URLSession
     private let usesMPH: Bool
     private let stopSigns: OverpassStopSigns
+    private let reportDiagnostic: (@Sendable (String) -> Void)?
     private let consent: RoutePlanningConsent
 
     private static let routingSession: URLSession = {
@@ -61,12 +62,13 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     public init(baseURL: URL = URL(string: "https://valhalla1.openstreetmap.de")!,
                 session: URLSession? = nil, locale: Locale = .current,
                 overpassURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!,
-                consent: RoutePlanningConsent) {
+                consent: RoutePlanningConsent, reportDiagnostic: (@Sendable (String) -> Void)? = nil) {
         self.baseURL = baseURL
         self.session = session ?? Self.routingSession
         usesMPH = locale.measurementSystem != .metric
         stopSigns = OverpassStopSigns(url: overpassURL, session: session)
         self.consent = consent
+        self.reportDiagnostic = reportDiagnostic
     }
 
     public func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
@@ -91,6 +93,13 @@ public struct ValhallaRoutePlanner: RoutePlanner {
                 }
             }
         }
+        let reason: String
+        if let ticket {
+            reason = ticket.check() ? "Valhalla returned no usable road route" : "road routing permission changed"
+        } else {
+            reason = "real roads disabled"
+        }
+        reportDiagnostic?("Straight-line fallback: \(reason)")
         return try makeRoute(mode: mode, waypoints: points, shape: points, segments: [], source: .straightLine)
     }
 
@@ -129,9 +138,16 @@ public struct ValhallaRoutePlanner: RoutePlanner {
             request.setValue("Parrot/0.2 (open-source location simulator)", forHTTPHeaderField: "User-Agent")
             request.httpBody = try JSONEncoder().encode(body)
             let (data, response) = try await session.roadData(for: request, ticket: ticket)
-            guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            guard !Task.isCancelled else { return nil }
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                let status = (response as? HTTPURLResponse).map { String($0.statusCode) } ?? "non-HTTP response"
+                reportDiagnostic?("Valhalla \(endpoint) failed: \(status)")
+                return nil
+            }
             return try JSONDecoder().decode(Response.self, from: data)
         } catch {
+            let error = error as NSError
+            reportDiagnostic?("Valhalla \(endpoint) failed: \(error.domain)/\(error.code)")
             return nil
         }
     }

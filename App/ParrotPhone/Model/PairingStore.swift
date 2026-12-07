@@ -84,6 +84,7 @@ final class PairingStore {
 
     private let keychain: PairingKeychain
     private(set) var identity: Identity?
+    private var kind: PairingFile.Kind?
     private(set) var revision = 0
     var errorMessage: String?
 
@@ -91,7 +92,9 @@ final class PairingStore {
         self.keychain = keychain
         do {
             if let item = try keychain.read() {
-                identity = try Self.parse(item.data, filenameID: item.filenameID).identity
+                let parsed = try Self.parse(item.data, filenameID: item.filenameID)
+                identity = parsed.identity
+                kind = parsed.file.kind
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -104,6 +107,10 @@ final class PairingStore {
     }
 
     func importFile(at url: URL) {
+        var attemptedImport = false
+        defer {
+            if !attemptedImport { Self.logChange("Import", kind: nil, succeeded: false) }
+        }
         guard url.isFileURL else {
             errorMessage = PairingStoreError.unreadable.localizedDescription
             return
@@ -143,6 +150,7 @@ final class PairingStore {
             guard coordinationError == nil, let data = try? readResult?.get() else {
                 throw PairingStoreError.unreadable
             }
+            attemptedImport = true
             try importData(data, filename: url.lastPathComponent)
         } catch {
             errorMessage = error.localizedDescription
@@ -150,19 +158,36 @@ final class PairingStore {
     }
 
     func importData(_ data: Data, filename: String? = nil) throws {
+        var importedKind: PairingFile.Kind?
+        var succeeded = false
+        defer { Self.logChange("Import", kind: importedKind, succeeded: succeeded) }
         let filenameID = filename.flatMap(Self.deviceID(from:))
         let parsed = try Self.parse(data, filenameID: filenameID)
+        importedKind = parsed.file.kind
         try keychain.save(data, filenameID: filenameID)
+        kind = importedKind
+        succeeded = true
         identity = parsed.identity
         revision += 1
         errorMessage = nil
     }
 
     func forget() throws {
+        let previousKind = kind
+        var succeeded = false
+        defer { Self.logChange("Forget", kind: previousKind, succeeded: succeeded) }
         try keychain.remove()
+        kind = nil
+        succeeded = true
         identity = nil
         revision += 1
         errorMessage = nil
+    }
+
+    private static func logChange(_ action: String, kind: PairingFile.Kind?, succeeded: Bool) {
+        let name = kind.map { String(describing: $0) } ?? "unknown"
+        ParrotLog.write(.pairing, "\(action) pairing (\(name)): \(succeeded ? "succeeded" : "failed")",
+                        level: succeeded ? .info : .error)
     }
 
     private static func deviceID(from filename: String) -> String? {

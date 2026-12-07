@@ -235,9 +235,11 @@ final class PhoneLocationService: LocationService {
         do {
             try await command.value
         } catch {
+            let failure = Self.presentable(error)
+            ParrotLog.write(.location, "Location command failed (\(failure.code)): \(failure.message)", level: .error)
             allowsResend = false
             didFailWrite?()
-            throw Self.presentable(error)
+            throw failure
         }
         allowsResend = true
         heldSession = session
@@ -310,7 +312,22 @@ final class PhoneSession {
     private let commands = PhoneCommandQueue()
     private let target = PlaybackTarget.phone(udid: PhoneLocationService.udid)
 
-    private(set) var state: PlaybackState = .idle
+    private(set) var state: PlaybackState = .idle {
+        didSet {
+            guard state != oldValue else { return }
+            let description: String
+            switch state {
+            case .idle: description = "idle"
+            case .playing: description = "playing"
+            case .paused: description = "paused"
+            case .finished: description = "finished"
+            case .failed(let error):
+                ParrotLog.write(.playback, "Playback failed (\(error.code)): \(error.message)", level: .error)
+                return
+            }
+            ParrotLog.write(.playback, "Playback state: \(description)")
+        }
+    }
     private(set) var sample: MovementSample?
     private var hudContext: MovementHUDContext?
     var speedLimitSource: SpeedLimitSource? {
@@ -344,11 +361,23 @@ final class PhoneSession {
     private(set) var isFaking = false
     private(set) var isLocationUncertain = false
     private(set) var isRestoring = false
-    private(set) var message: String?
+    private(set) var message: String? {
+        didSet {
+            if let message, message != oldValue { ParrotLog.write(.ui, "Session message: \(message)") }
+        }
+    }
 
-    private(set) var goHomePhase: GoHomePhase = .idle
+    private(set) var goHomePhase: GoHomePhase = .idle {
+        didSet {
+            if goHomePhase != oldValue { ParrotLog.write(.playback, "Go home phase: \(goHomePhase)") }
+        }
+    }
     private(set) var pendingRoute: PlannedRoute?
-    private(set) var homePlanNote: String?
+    private(set) var homePlanNote: String? {
+        didSet {
+            if let homePlanNote { ParrotLog.write(.ui, "Go home message: \(homePlanNote)") }
+        }
+    }
 
     var mode: TravelMode = .walk
     var sliderFraction = 0.5
@@ -374,7 +403,9 @@ final class PhoneSession {
         self.startSpots = startSpots
         self.settings = settings
         self.keepAlive = keepAlive
-        let planner = planner ?? ValhallaRoutePlanner(consent: settings.consent)
+        let planner = LoggedRoutePlanner(base: planner ?? ValhallaRoutePlanner(consent: settings.consent) { detail in
+            ParrotLog.write(.planner, detail, level: .warning)
+        })
         self.planner = planner
         let service = PhoneLocationService(control: control)
         self.service = service
@@ -465,14 +496,18 @@ final class PhoneSession {
     /// Plan a route with the same consent setting that governs Town street lookups.
     func planRoute(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
         if settings.followRealRoads {
-            do {
+            do throws(ParrotError) {
                 let planned = try await planner.plan(mode: mode, waypoints: waypoints)
                 if settings.followRealRoads { return planned }
+                ParrotLog.write(.planner, "Using straight lines because road routing permission changed", level: .warning)
             } catch {
                 if Task.isCancelled { throw error }
+                ParrotLog.write(.planner, "Using straight lines after planner error \(error.code)", level: .warning)
             }
+        } else {
+            ParrotLog.write(.planner, "Using straight lines because real roads are disabled")
         }
-        return try await StraightLineRoutePlanner().plan(mode: mode, waypoints: waypoints)
+        return try await LoggedRoutePlanner(base: StraightLineRoutePlanner()).plan(mode: mode, waypoints: waypoints)
     }
 
     func start(route: PlannedRoute, settings: MovementSettings) async {
@@ -498,6 +533,7 @@ final class PhoneSession {
             playbackID = UUID()
             requestedMovement = Self.clampedMovement(settings)
             hudContext = MovementHUDContext(route: route, repeatMode: movement.repeatMode)
+            ParrotLog.write(.playback, drivingHome ? "Start Go home playback" : "Start route playback")
             await player.start(route: route, settings: movement, target: target)
             await syncState()
         }
@@ -515,6 +551,7 @@ final class PhoneSession {
             playingAmbient = plan
             playbackID = UUID()
             requestedMovement = Self.clampedMovement(settings)
+            ParrotLog.write(.playback, "Start ambient playback")
             await player.startAmbient(plan, settings: movement, target: target)
             await syncState()
         }
@@ -560,9 +597,16 @@ final class PhoneSession {
         }
     }
 
-    func pause() async { await withCommand { await player.pause(); await syncState() } }
+    func pause() async {
+        await withCommand {
+            ParrotLog.write(.playback, "Pause playback")
+            await player.pause()
+            await syncState()
+        }
+    }
     func resume() async {
         await withCommand {
+            ParrotLog.write(.playback, "Resume playback")
             if case .paused = state {
                 pendingMovementID = nil
                 await player.update(settings: movement)
@@ -574,6 +618,7 @@ final class PhoneSession {
 
     func stop() async {
         await withCommand {
+            ParrotLog.write(.playback, "Stop playback")
             resetGoHome()
             resetJoystick()
             await stopPlayback()
@@ -583,19 +628,25 @@ final class PhoneSession {
     @discardableResult
     func teleport(to coordinate: Coordinate, name: String? = nil) async -> Bool {
         await withCommand {
+            ParrotLog.write(.location, "Teleport requested")
             resetGoHome()
             resetJoystick()
             await stopPlayback()
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled else {
+                ParrotLog.write(.location, "Teleport cancelled", level: .warning)
+                return false
+            }
             let destination = name ?? "Custom spot"
             teleportDestination = destination
             defer { teleportDestination = nil }
-            do {
+            do throws(ParrotError) {
                 _ = try await service.setLocation(coordinate, udid: PhoneLocationService.udid)
+                ParrotLog.write(.location, "Teleport succeeded")
                 placeName = destination
                 message = nil
                 return true
             } catch {
+                ParrotLog.write(.location, "Teleport failed (\(error.code)): \(error.message)", level: .error)
                 if !Task.isCancelled { message = error.localizedDescription }
                 return false
             }
@@ -607,6 +658,7 @@ final class PhoneSession {
     }
 
     private func restoreLocation() async {
+        ParrotLog.write(.location, "Restore real location requested")
         resetGoHome()
         resetJoystick()
         isRestoring = true
@@ -615,10 +667,12 @@ final class PhoneSession {
             updateKeepAlive()
         }
         await stopPlayback()
-        do {
+        do throws(ParrotError) {
             try await service.clearLocation(udid: PhoneLocationService.udid)
+            ParrotLog.write(.location, "Restore real location succeeded")
             finishRestore()
         } catch {
+            ParrotLog.write(.location, "Restore failed (\(error.code)): \(error.message)", level: .error)
             isLocationUncertain = true
             message = "Couldn't restore your real location. Try Restore again."
         }
@@ -774,6 +828,7 @@ final class PhoneSession {
             await withCommand {
                 guard !Task.isCancelled, goHomePhase == .driving, case .finished = state else { return }
                 arrivalTask = nil
+                ParrotLog.write(.playback, "Go home destination acknowledged")
                 await restoreLocation()
             }
         }
@@ -830,10 +885,11 @@ final class PhoneSession {
         if actualSpeed < 0.05 && speed == 0 { actualSpeed = 0 }
         let position = current.moved(meters: (before + actualSpeed) / 2 * dt, heading: heading)
         await withCommand {
-            do {
+            do throws(ParrotError) {
                 _ = try await service.setLocation(position, udid: PhoneLocationService.udid)
                 placeName = nil
             } catch {
+                ParrotLog.write(.location, "Joystick command failed (\(error.code)): \(error.message)", level: .error)
                 if !Task.isCancelled { message = error.localizedDescription }
                 resetJoystick()
             }

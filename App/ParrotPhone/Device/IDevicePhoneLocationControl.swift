@@ -75,6 +75,8 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
         do {
             file = try loadPairing()
         } catch {
+            let code = (error as? PairingKeychainFailure).map { String($0.status) } ?? ParrotLog.errorCode(error)
+            ParrotLog.write(.pairing, "Could not load pairing record (\(code))", level: .error)
             // Keep an active connection intact if protected storage is temporarily unavailable.
             if !needsRestore {
                 resetSimulation()
@@ -211,6 +213,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
         do {
             try await command()
         } catch DeviceLinkError.connectionLost {
+            ParrotLog.write(.connection, "Location command lost connection; attempting to reconnect", level: .warning)
             guard let pairing else { throw DeviceLinkError.connectionLost }
             try await link.connect(pairing: pairing)
             try await command()
@@ -226,7 +229,10 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
                     try Task.checkCancellation()
                     try await self?.resendTick()
                 } catch {
-                    if !Task.isCancelled { self?.stopResending() }
+                    if !Task.isCancelled {
+                        ParrotLog.write(.keepalive, "Automatic resend failed: \(ParrotLog.errorCode(error))", level: .error)
+                        self?.stopResending()
+                    }
                     return
                 }
             }

@@ -42,6 +42,7 @@ final class KeepAlive {
     func start(resend: @escaping @MainActor () async throws -> Void, interrupted: @escaping @MainActor () -> Void) {
         guard session == nil else { return }
         let id = UUID()
+        ParrotLog.write(.keepalive, "Keep-alive started")
         session = id
         self.resend = resend
         self.interrupted = interrupted
@@ -68,6 +69,7 @@ final class KeepAlive {
 
     func stop() {
         guard session != nil else { return }
+        ParrotLog.write(.keepalive, "Keep-alive stopped")
         session = nil
         timer?.cancel()
         timer = nil
@@ -84,11 +86,13 @@ final class KeepAlive {
 
     func setBackgrounded(_ backgrounded: Bool) {
         guard isBackgrounded != backgrounded else { return }
+        ParrotLog.write(.keepalive, "Backgrounded: \(backgrounded)")
         isBackgrounded = backgrounded
         guard let session else { return }
         if backgrounded {
             refreshWatchdog()
         } else if let watchdogExpiry, now() >= watchdogExpiry {
+            ParrotLog.write(.keepalive, "Background watchdog expired before foregrounding", level: .warning)
             // The pending notification could already have fired while the process was suspended.
             interrupt(session: session, notify: false)
         } else {
@@ -101,10 +105,12 @@ final class KeepAlive {
         guard session == id else { return }
         let now = now()
         if let watchdogExpiry, now >= watchdogExpiry {
+            ParrotLog.write(.keepalive, "Background watchdog expired", level: .warning)
             interrupt(session: id, notify: false)
             return
         }
         if let resendDeadline, now >= resendDeadline {
+            ParrotLog.write(.keepalive, "Resend timed out", level: .error)
             interrupt(session: id)
             return
         }
@@ -116,7 +122,10 @@ final class KeepAlive {
             do {
                 try await resend()
             } catch {
-                if !Task.isCancelled { self?.interrupt(session: id) }
+                if !Task.isCancelled {
+                    ParrotLog.write(.keepalive, "Resend failed: \(ParrotLog.errorCode(error))", level: .error)
+                    self?.interrupt(session: id)
+                }
             }
             guard let self, session == id else { return }
             resendTask = nil
@@ -155,7 +164,13 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
 
     func requestNotifications() {
         notifications.delegate = self
-        notifications.requestAuthorization(options: [.alert]) { _, _ in }
+        notifications.requestAuthorization(options: [.alert]) { granted, error in
+            if let error {
+                ParrotLog.write(.keepalive, "Notification authorization failed: \(ParrotLog.errorCode(error))", level: .error)
+            } else {
+                ParrotLog.write(.keepalive, "Notification authorization granted: \(granted)")
+            }
+        }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
@@ -184,18 +199,22 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
             try audio.setActive(true)
             audioIsActive = true
             self.player = player
-            _ = player.play()
+            let playing = player.play()
+            ParrotLog.write(.keepalive, "Keep-alive audio playing: \(playing)", level: playing ? .info : .error)
         } catch {
-            // The location manager can still provide background execution.
+            ParrotLog.write(.keepalive, "Audio session start failed: \(ParrotLog.errorCode(error))", level: .error)
         }
 
         let center = NotificationCenter.default
         audioObservers = [
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: audio, queue: .main) { [weak self] event in
-                guard event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue else { return }
+                guard let type = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
+                ParrotLog.write(.keepalive, "Audio session interruption type \(type)", level: .warning)
+                guard type == AVAudioSession.InterruptionType.began.rawValue else { return }
                 MainActor.assumeIsolated { self?.interrupted?() }
             },
             center.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: audio, queue: .main) { [weak self] _ in
+                ParrotLog.write(.keepalive, "Audio media services lost", level: .warning)
                 MainActor.assumeIsolated { self?.interrupted?() }
             },
         ]
@@ -214,7 +233,11 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
         player?.stop()
         player = nil
         if audioIsActive {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            do {
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            } catch {
+                ParrotLog.write(.keepalive, "Audio session stop failed: \(ParrotLog.errorCode(error))", level: .error)
+            }
             audioIsActive = false
         }
     }
@@ -226,14 +249,22 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
         let id = UUID().uuidString
         let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
         guard seconds != nil else {
-            notifications.add(request, withCompletionHandler: nil)
+            ParrotLog.write(.ui, "Keep-alive notification: \(content.body)")
+            notifications.add(request) { error in
+                if let error {
+                    ParrotLog.write(.keepalive, "Interruption notification failed: \(ParrotLog.errorCode(error))", level: .error)
+                }
+            }
             return
         }
 
         cancelScheduledNotification()
         watchdogID = id
         notifications.add(request) { [weak self] error in
-            guard error == nil else { return }
+            if let error {
+                ParrotLog.write(.keepalive, "Watchdog notification failed: \(ParrotLog.errorCode(error))", level: .error)
+                return
+            }
             Task { @MainActor in
                 // An add can complete after Stop or after another heartbeat replaced it.
                 if self?.watchdogID != id {
@@ -258,6 +289,10 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
         }
     }
 
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: any Error) {
+        ParrotLog.write(.keepalive, "Background location update failed: \(ParrotLog.errorCode(error))", level: .error)
+    }
+
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let identifier = ObjectIdentifier(manager)
         Task { @MainActor [weak self] in
@@ -267,6 +302,7 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
     }
 
     private func updateLocationAuthorization(_ manager: CLLocationManager) {
+        ParrotLog.write(.keepalive, "Background location authorization: \(manager.authorizationStatus.rawValue)")
         switch manager.authorizationStatus {
         case .authorizedAlways, .authorizedWhenInUse:
             manager.startUpdatingLocation()

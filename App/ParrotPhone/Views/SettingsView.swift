@@ -6,6 +6,9 @@ struct SettingsView: View {
     @Bindable var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
 
+    @State private var logSize: Int?
+    @State private var diagnosticsError: String?
+
     private var version: String {
         let info = Bundle.main.infoDictionary
         let release = info?["CFBundleShortVersionString"] as? String ?? "dev"
@@ -40,6 +43,28 @@ struct SettingsView: View {
                         LabeledContent("Setup", value: model.isConnected ? "Ready" : "Not finished")
                     }
                 }
+                Section("Diagnostics") {
+                    ShareLink(item: DiagnosticsExport(header: DiagnosticsExport.deviceHeader),
+                              preview: SharePreview("Parrot diagnostics log")) {
+                        Label("Share diagnostics log", systemImage: "square.and.arrow.up")
+                    }
+                    Button("Clear log", role: .destructive) {
+                        do {
+                            try ParrotLog.file.clear()
+                            diagnosticsError = nil
+                        } catch {
+                            diagnosticsError = "Couldn’t clear the diagnostics log."
+                            ParrotLog.write(.ui, "Clear diagnostics failed (\(ParrotLog.errorCode(error)))", level: .error)
+                        }
+                        refreshLogSize()
+                    }
+                    LabeledContent("Log size", value: logSize.map {
+                        ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file)
+                    } ?? "Unavailable")
+                    if let diagnosticsError {
+                        Text(diagnosticsError).foregroundStyle(.secondary)
+                    }
+                }
                 Section("About & credits") {
                     LabeledContent("Parrot", value: "Version \(version)")
                     Text("Parrot is free software (MIT).")
@@ -49,9 +74,20 @@ struct SettingsView: View {
                     }
                 }
             }
+            .task {
+                while !Task.isCancelled {
+                    refreshLogSize()
+                    do { try await Task.sleep(for: .seconds(2)) }
+                    catch { return }
+                }
+            }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
+    }
+
+    private func refreshLogSize() {
+        logSize = try? ParrotLog.file.size()
     }
 }

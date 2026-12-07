@@ -6,6 +6,7 @@ struct ParrotPhoneApp: App {
     @State private var session: PhoneSession
 
     init() {
+        ParrotLog.write(.ui, "Launch: \(DiagnosticsExport.deviceHeader)")
         let environment = ProcessInfo.processInfo.environment
         let demo = environment["PARROT_DEMO"] == "1"
         _session = State(initialValue: PhoneSession(
