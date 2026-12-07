@@ -33,7 +33,7 @@ struct HouseTab: View {
 
     var body: some View {
         @Bindable var ambient = ambient
-        VStack(spacing: 4) {
+        VStack(spacing: 8) {
             AmbientPlaybackBar(session: session, kind: .house, startHint: startHint) {
                 Task { await AmbientGlue.start(.house, ambient: self.ambient, session: session) }
             }
@@ -67,6 +67,7 @@ struct HouseTab: View {
                     }
                     .buttonStyle(.borderless)
                 }
+                .listRowBackground(Color.phoneSheetCard)
                 activitySection
                 bedroomSection
                 AmbientSavedSection(library: library, kind: .house, items: library.houses,
@@ -78,6 +79,7 @@ struct HouseTab: View {
             }
             .listStyle(.insetGrouped)
             .listSectionSpacing(13)
+            .contentMargins(.top, 0, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .disabled(locked)
         }
@@ -117,6 +119,7 @@ struct HouseTab: View {
         } header: {
             Label("Activity level", systemImage: "figure.walk")
         }
+        .listRowBackground(Color.phoneSheetCard)
     }
 
     private var bedroomSection: some View {
@@ -150,5 +153,6 @@ struct HouseTab: View {
         } header: {
             Label("Bedroom (optional)", systemImage: "bed.double")
         }
+        .listRowBackground(Color.phoneSheetCard)
     }
 }

@@ -16,7 +16,7 @@ struct WanderTab: View {
 
     var body: some View {
         @Bindable var ambient = ambient
-        VStack(spacing: 4) {
+        VStack(spacing: 8) {
             AmbientPlaybackBar(session: session, kind: .wander, startHint: startHint) {
                 Task { await AmbientGlue.start(.wander, ambient: self.ambient, session: session) }
             }
@@ -44,6 +44,7 @@ struct WanderTab: View {
                         Text("© OpenStreetMap contributors").font(.caption2).foregroundStyle(.secondary)
                     }
                 }
+                .listRowBackground(Color.phoneSheetCard)
                 radiusSection
                 if ambient.wanderStyle == .park { parkPathsSection }
                 favoritesSection
@@ -58,10 +59,12 @@ struct WanderTab: View {
                         Button("Clear area", role: .destructive) { ambient.clearWander() }
                             .buttonStyle(.borderless)
                     }
+                    .listRowBackground(Color.phoneSheetCard)
                 }
             }
             .listStyle(.insetGrouped)
             .listSectionSpacing(13)
+            .contentMargins(.top, 0, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .disabled(locked)
@@ -124,6 +127,7 @@ struct WanderTab: View {
                 }
             }
         }
+        .listRowBackground(Color.phoneSheetCard)
     }
 
     private var parkPathsSection: some View {
@@ -143,6 +147,7 @@ struct WanderTab: View {
         } header: {
             Label("Park paths", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
         }
+        .listRowBackground(Color.phoneSheetCard)
     }
 
     private var favoritesSection: some View {
@@ -163,5 +168,6 @@ struct WanderTab: View {
         } header: {
             Label("Favourite spots", systemImage: "star")
         }
+        .listRowBackground(Color.phoneSheetCard)
     }
 }

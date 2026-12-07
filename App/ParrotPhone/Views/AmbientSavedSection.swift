@@ -57,6 +57,7 @@ struct AmbientSavedSection: View {
         } footer: {
             if locked && !items.isEmpty { Text("Stop first to load a saved \(kind.noun).") }
         }
+        .listRowBackground(Color.phoneSheetCard)
         .alert("Save \(kind.noun)", isPresented: $namingNew) {
             TextField("Name", text: $newName)
             Button("Save") {

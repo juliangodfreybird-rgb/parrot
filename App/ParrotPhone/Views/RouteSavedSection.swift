@@ -47,6 +47,7 @@ struct RouteSavedSection: View {
         } header: {
             Label("Saved routes (\(library.routes.count))", systemImage: "tray.full")
         }
+        .listRowBackground(Color.phoneSheetCard)
         .alert("Save route", isPresented: $namingNew) {
             TextField("Name", text: $newName)
             Button("Save") {

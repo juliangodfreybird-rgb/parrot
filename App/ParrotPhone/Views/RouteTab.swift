@@ -28,13 +28,14 @@ struct RouteTab: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 8) {
             if !needsRoadsChoice {
                 header.padding(.horizontal, 18)
             }
             List {
                 if needsRoadsChoice {
                     Section { header }
+                        .listRowBackground(Color.phoneSheetCard)
                 }
                 modeSection
                 pointsSection
@@ -43,6 +44,7 @@ struct RouteTab: View {
             }
             .listStyle(.insetGrouped)
             .listSectionSpacing(13)
+            .contentMargins(.top, 0, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .environment(\.editMode, $editMode)
@@ -114,6 +116,7 @@ struct RouteTab: View {
                 }
             }
         }
+        .listRowBackground(Color.phoneSheetCard)
     }
 
     private func waypointRow(_ waypoint: PhoneRouteWaypoint, index: Int) -> some View {
@@ -168,6 +171,7 @@ struct RouteTab: View {
                 Text("Parrot sends your route points and travel mode to the Valhalla server at valhalla1.openstreetmap.de to follow real roads. Turn this off to keep route planning on this iPhone.")
             }
         }
+        .listRowBackground(Color.phoneSheetCard)
     }
 
     private var canChangePlayingSpeed: Bool {

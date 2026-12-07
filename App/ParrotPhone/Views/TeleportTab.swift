@@ -30,10 +30,11 @@ struct TeleportTab: View {
                 } header: {
                     Label("Recents", systemImage: "clock")
                 }
+                .listRowBackground(Color.phoneSheetCard)
             }
             .listStyle(.insetGrouped)
             .listSectionSpacing(13)
-            .contentMargins(.top, 10, for: .scrollContent)
+            .contentMargins(.top, 0, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .opacity(showsDetails ? 1 : 0)
@@ -66,6 +67,7 @@ struct TeleportTab: View {
         } header: {
             Label("Favorites", systemImage: "star")
         }
+        .listRowBackground(Color.phoneSheetCard)
     }
 
     private func favoriteRow(_ place: Place) -> some View {
@@ -121,6 +123,7 @@ struct TeleportTab: View {
             }
             .padding(.vertical, 5)
         }
+        .listRowBackground(Color.phoneSheetCard)
     }
 
     private func placeRow(_ place: Place) -> some View {
