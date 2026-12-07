@@ -30,12 +30,15 @@ struct PhoneRootView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage("joystickVisible") private var joystickVisible = false
+    @AppStorage("joystickExpanded") private var joystickExpanded = false
     @Namespace private var tabSelection
     @State private var tab = PhoneTab.teleport
     @State private var sheetSize = SheetSize.collapsed
     @State private var measuredCollapsedHeight: CGFloat?
     @State private var measuredPlaybackHeaderHeight: CGFloat?
     @State private var attributionCoverage: CGFloat?
+    @State private var measuredSheetHeight: CGFloat?
     @State private var showsSheetDetails = false
     @State private var showsCompactPlayback = true
     @State private var mapHeight: CGFloat = 800
@@ -162,9 +165,36 @@ struct PhoneRootView: View {
     }
     private var isCompact: Bool { sheetSize == .collapsed }
 
-    private var showsJoystick: Bool {
-        session.isFaking && !session.isLocationUncertain && isCompact
-            && !session.hasPlayback && session.goHomePhase == .idle && modal == nil
+    private var joystickInputActive: Bool {
+        joystickVisible && modal == nil && scenePhase != .background
+    }
+
+    private var joystickCoveredBottom: CGFloat {
+        guard panelPresented else { return 0 }
+        let coverage = max(liveCoveredBottom, measuredSheetHeight ?? settledCoveredBottom)
+        return sheetSize == .expanded ? max(coverage, settledCoveredBottom) : coverage
+    }
+
+    private var joystickOverlay: some View {
+        let topClearance: CGFloat = sheetSize == .expanded ? 58 : 0
+        let exposedHeight = mapHeight - rootInsets.top - joystickCoveredBottom - topClearance
+        let bottomMargin: CGFloat = exposedHeight >= 128 ? 14 : 6
+        let availableHeight = exposedHeight - bottomMargin
+        // Leave room beside the map controls when the pad reaches their vertical span.
+        let desiredDiameter = joystickExpanded ? FloatingJoystick.expandedDiameter : FloatingJoystick.regularDiameter
+        let desiredHeight = desiredDiameter + 16
+        let trailingMargin: CGFloat = sheetSize != .expanded
+            && exposedHeight - bottomMargin - desiredHeight < 324 ? 70 : 16
+        let availableWidth = mapWidth - rootInsets.leading - rootInsets.trailing - 16 - trailingMargin
+
+        return Group {
+            if joystickVisible && availableWidth > 0 && availableHeight >= 40 {
+                FloatingJoystick(session: session, expanded: $joystickExpanded,
+                                 availableWidth: availableWidth, availableHeight: availableHeight)
+                    .padding(.leading, 16)
+                    .padding(.bottom, max(0, joystickCoveredBottom - rootInsets.bottom) + bottomMargin)
+            }
+        }
     }
 
     private var map: some View {
@@ -190,13 +220,9 @@ struct PhoneRootView: View {
 
     var body: some View {
         map
-            .overlay(alignment: .topTrailing) { mapControls.padding(.top, 8).padding(.trailing, 16) }
-            .overlay(alignment: .bottomLeading) {
-                if showsJoystick {
-                    FloatingJoystick(session: session)
-                        .padding(.leading, 16)
-                        .padding(.bottom, max(0, liveCoveredBottom - rootInsets.bottom) + 14)
-                }
+            .overlay(alignment: .bottomLeading) { joystickOverlay }
+            .overlay(alignment: .topTrailing) {
+                mapControls.padding(.top, 8).padding(.trailing, sheetSize == .expanded ? 8 : 16)
             }
             .sensoryFeedback(.impact, trigger: pinHaptic)
             .sheet(isPresented: $panelPresented) {
@@ -216,13 +242,12 @@ struct PhoneRootView: View {
                         }
                     }
             }
-            .onChange(of: showsJoystick, initial: true) { _, visible in
-                session.setJoystickActive(visible && scenePhase != .background)
+            .onChange(of: joystickInputActive, initial: true) { _, active in
+                session.setJoystickActive(active)
             }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 ParrotLog.write(.ui, "Scene phase: \(phase)")
                 session.setBackgrounded(phase == .background)
-                session.setJoystickActive(showsJoystick && phase != .background)
             }
             .onChange(of: session.goHomePhase) { _, phase in
                 if phase == .planning || phase == .confirming {
@@ -368,6 +393,11 @@ struct PhoneRootView: View {
                 withTransaction(transaction) {
                     attributionCoverage = coverage
                 }
+            }
+            .onGeometryChange(for: CGFloat.self) { geometry in
+                geometry.size.height.rounded(.up)
+            } action: { height in
+                measuredSheetHeight = height
             }
             .ignoresSafeArea(.container, edges: .bottom)
     }
@@ -526,7 +556,7 @@ struct PhoneRootView: View {
 
     private var mapControls: some View {
         let layout = sheetSize == .expanded
-            ? AnyLayout(HStackLayout(spacing: 8))
+            ? AnyLayout(HStackLayout(spacing: 6))
             : AnyLayout(VStackLayout(spacing: 8))
         return layout {
             roundButton("Settings", icon: "gearshape") { modal = .settings }
@@ -539,16 +569,20 @@ struct PhoneRootView: View {
             roundButton("Center on current spot", icon: "location") {
                 center(on: session.current ?? pin?.coordinate ?? Self.initialCenter)
             }
+            roundButton("Joystick", icon: "gamecontroller", selected: joystickVisible) {
+                joystickVisible.toggle()
+            }
+            .accessibilityValue(joystickVisible ? "On" : "Off")
             connectionStatus
         }
     }
 
-    private func roundButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func roundButton(_ title: String, icon: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .modifier(PhoneMapControlAppearance())
+                .modifier(PhoneMapControlAppearance(fill: selected ? ParrotPalette.accent : nil))
         }
-        .buttonStyle(MapButtonStyle())
+        .buttonStyle(MapButtonStyle(selected: selected))
         .accessibilityLabel(title)
     }
 
@@ -805,10 +839,11 @@ struct ParrotPrimaryButtonStyle: ButtonStyle {
 
 private struct MapButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
+    var selected = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(isEnabled ? ParrotPalette.accent : Color.secondary)
+            .foregroundStyle(isEnabled ? (selected ? Color.white : ParrotPalette.accent) : Color.secondary)
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }

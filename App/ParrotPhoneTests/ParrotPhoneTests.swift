@@ -214,6 +214,17 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(JoystickMath.magnitude(dx: 300, dy: 400, radius: 100) == 1)
         #expect(abs(JoystickMath.magnitude(dx: 30, dy: 40, radius: 100) - 0.5) < 1e-9)
     }
+    @Test(arguments: [52.0, 64.0, 115.0])
+    func radiusScalesDeflectionAndSpeed(radius: Double) {
+        let half = JoystickMath.magnitude(dx: radius * 0.3, dy: radius * 0.4, radius: radius)
+        let full = JoystickMath.magnitude(dx: radius * 0.6, dy: radius * 0.8, radius: radius)
+        #expect(abs(half - 0.5) < 1e-9)
+        #expect(abs(full - 1) < 1e-9)
+        for mode in TravelMode.allCases {
+            #expect(abs(JoystickMath.speed(mode: mode, magnitude: full) - mode.speedRange.upperBound) < 1e-9)
+        }
+    }
+
     @Test func speedWithinModeRange() {
         for mode in TravelMode.allCases {
             #expect(JoystickMath.speed(mode: mode, magnitude: 0) == 0)
@@ -228,6 +239,42 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(JoystickMath.clamp(99, mode: .walk) == 1.6)
         #expect(JoystickMath.clamp(0, mode: .drive) == 5)
     }
+    @Test @MainActor func sessionTransitionsLeaveJoystickInactive() async throws {
+        let defaults = makeDefaults()
+        let (model, _, _) = makeSession(defaults: defaults)
+        #expect(!model.canMoveStick)
+
+        let destination = Coordinate(latitude: spot.latitude + 0.00001, longitude: spot.longitude)
+        #expect(await model.teleport(to: spot))
+        #expect(model.isFaking)
+        #expect(!model.canMoveStick)
+        model.setStick(heading: 0, magnitude: 1)
+        #expect(model.magnitude == 0)
+
+        await model.start(route: makeRoute(spot, destination), settings: .init(gpsWobble: false))
+        try #require(await waitUntil {
+            if case .finished = model.state { return true }
+            return false
+        })
+        #expect(!model.canMoveStick)
+        await model.stop()
+        #expect(!model.hasPlayback)
+        #expect(!model.canMoveStick)
+
+        await model.restore()
+        #expect(!model.isFaking)
+        #expect(await model.teleport(to: spot))
+        #expect(!model.canMoveStick)
+        let (relaunched, _, _) = makeSession(defaults: defaults)
+        #expect(await relaunched.teleport(to: spot))
+        #expect(!relaunched.canMoveStick)
+
+        model.setJoystickActive(true)
+        #expect(model.canMoveStick)
+        model.setJoystickActive(false)
+        #expect(!model.canMoveStick)
+    }
+
     @Test @MainActor func tickMovesNorth() async {
         let (m, _, control) = makeSession()
         await m.teleport(to: spot, name: "A")

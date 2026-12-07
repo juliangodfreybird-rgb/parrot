@@ -396,6 +396,7 @@ final class PhoneSession {
     private var pendingCommands = 0
     /// True while a start/stop/restore command is queued or running; Start buttons stay disabled.
     var isRunningCommand: Bool { pendingCommands > 0 }
+    // Input gate supplied by the view. Visibility belongs to the user's preference.
     private var joystickActive = false
 
     init(control: any PhoneLocationControl, startSpots: StartSpotStore, settings: AppSettings,
@@ -867,7 +868,7 @@ final class PhoneSession {
 
     // MARK: Joystick
 
-    private var canMoveStick: Bool {
+    var canMoveStick: Bool {
         joystickActive && isConnected && isFaking && !isLocationUncertain && !hasPlayback && goHomePhase == .idle && pendingCommands == 0
     }
 
