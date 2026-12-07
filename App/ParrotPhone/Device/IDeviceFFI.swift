@@ -84,11 +84,8 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
         var signature: UnsafeMutablePointer<UInt8>?
         var length = 0
         let error = takeError(image_mounter_lookup_image(imageMounter, "Personalized", &signature, &length),
-                              step: "Lookup personalized image", category: .ddi)
+                              step: "Lookup personalized image", category: .ddi, includeMessage: true)
         defer { if let signature { idevice_data_free(signature, UInt(length)) } }
-        if let error, !error.mentions(["imagenotmounted", "image not mounted", "missing imagesignature"]) {
-            throw error.mapped(otherwise: .failure("Parrot couldn’t check the developer disk image."))
-        }
         if error == nil, length > 0 {
             ParrotLog.write(.ddi, "Personalized developer disk image is mounted")
             return true
@@ -96,9 +93,13 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
 
         // Xcode can mount the image as a cryptex. In that case the RSD
         // developer service is a second way to recognize an existing mount.
+        return try developerServiceAvailable()
+    }
+
+    private func developerServiceAvailable() throws(DeviceLinkError) -> Bool {
         var hasInstruments = false
         try check(rsd_service_available(handshake, "com.apple.instruments.dtservicehub", &hasInstruments),
-                  step: "Check RSD developer service for cryptex mount", category: .ddi,
+                  step: "Check RSD developer service", category: .ddi,
                   otherwise: .failure("Parrot couldn’t check the developer disk image."))
         ParrotLog.write(.ddi, "RSD developer service available: \(hasInstruments)")
         return hasInstruments
@@ -128,12 +129,26 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
                 }
             }
         }
-        try check(error, step: "Mount personalized developer disk image", category: .ddi, otherwise: .imageUnavailable)
+        if let failure = takeError(error, step: "Mount personalized developer disk image",
+                                   category: .ddi, includeMessage: true) {
+            // An existing mount can race with this attempt. Check a fresh RSD snapshot.
+            do {
+                try refreshDeveloperTunnel(pairing: pairingForMount)
+                if try developerServiceAvailable() { return }
+            } catch {
+                // The refresh and service check log their failures. Report the original mount error.
+            }
+            throw failure.mapped(otherwise: .imageUnavailable)
+        }
+        ParrotLog.write(.ddi, "Mount personalized developer disk image succeeded")
+        try refreshDeveloperTunnel(pairing: pairingForMount)
+    }
 
+    private func refreshDeveloperTunnel(pairing: PairingFile) throws(DeviceLinkError) {
         // RSD advertises a snapshot of the services when the tunnel is opened.
         ParrotLog.write(.ddi, "Reopening tunnel to refresh RSD services after mount")
         disconnect()
-        try connect(pairing: pairingForMount)
+        try connect(pairing: pairing)
         guard try developerModeEnabled() else { throw .needsDeveloperMode }
     }
 

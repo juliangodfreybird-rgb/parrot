@@ -19,16 +19,18 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
     private var clearFaults: [DeviceLinkError]
     private let connectError: DeviceLinkError?
     private let mountError: DeviceLinkError?
+    private let mountBecomesVisible: Bool
     private let modeEnabled: Bool
     private var threads: [Thread] = []
 
     init(mounted: Bool = true, modeEnabled: Bool = true, connectError: DeviceLinkError? = nil,
          mountError: DeviceLinkError? = nil, faults: [DeviceLinkError?] = [],
-         clearFaults: [DeviceLinkError] = []) {
+         clearFaults: [DeviceLinkError] = [], mountBecomesVisible: Bool = true) {
         self.mounted = mounted
         self.modeEnabled = modeEnabled
         self.connectError = connectError
         self.mountError = mountError
+        self.mountBecomesVisible = mountBecomesVisible
         self.faults = faults
         self.clearFaults = clearFaults
     }
@@ -62,7 +64,7 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
     func mountDeveloperImage() throws(DeviceLinkError) {
         record(.mount)
         if let mountError { throw mountError }
-        mounted = true
+        mounted = mountBecomesVisible
     }
 
     func openLocationSimulation() throws(DeviceLinkError) { record(.open) }
@@ -123,6 +125,15 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
         #expect(await link.status == error.status)
         #expect(ffi.calls.last == .close)
         #expect(!ffi.calls.contains(.open))
+    }
+
+    @Test func reportsMountFailureWhenImageRemainsUnavailable() async {
+        let ffi = FakeDeviceFFI(mounted: false, mountBecomesVisible: false)
+        let link = DeviceLink(ffi: ffi)
+
+        await #expect(throws: DeviceLinkError.imageUnavailable) { try await link.connect(pairing: pairing) }
+        #expect(await link.status == DeviceLinkError.imageUnavailable.status)
+        #expect(ffi.calls == [.close, .connect(.rppairing), .developerMode, .lookup, .mount, .lookup, .close])
     }
 
     @Test func mapsNativeErrorsWithoutShowingRawDetails() {
