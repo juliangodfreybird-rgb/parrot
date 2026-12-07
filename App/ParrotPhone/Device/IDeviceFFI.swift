@@ -91,6 +91,8 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
             return true
         }
 
+        if let failure = error?.mappedError { throw failure }
+
         // Xcode can mount the image as a cryptex. In that case the RSD
         // developer service is a second way to recognize an existing mount.
         return try developerServiceAvailable()
@@ -108,9 +110,12 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
     func mountDeveloperImage() throws(DeviceLinkError) {
         ParrotLog.write(.ddi, "Loading local DDI files for personalized mount")
         let directory = DDIDownloader.directory
-        guard let image = read(DDIDownloader.imageName, in: directory),
-              let trustCache = read(DDIDownloader.trustCacheName, in: directory),
-              let manifest = read(DDIDownloader.manifestName, in: directory) else { throw .imageUnavailable }
+        let files = DDIDownloader.cacheFilesLock.withLock {
+            (read(DDIDownloader.imageName, in: directory),
+             read(DDIDownloader.trustCacheName, in: directory),
+             read(DDIDownloader.manifestName, in: directory))
+        }
+        guard case let (image?, trustCache?, manifest?) = files else { throw .imageUnavailable }
 
         guard let pairingForMount else { throw .imageUnavailable }
         let chipID = try uniqueChipID()
@@ -266,6 +271,10 @@ struct IDeviceFailure {
     }
 
     func mapped(otherwise fallback: DeviceLinkError) -> DeviceLinkError {
+        mappedError ?? fallback
+    }
+
+    var mappedError: DeviceLinkError? {
         if mentions(["developermodenotenabled", "developer mode is disabled", "developer mode is not enabled"]) {
             return .needsDeveloperMode
         }
@@ -280,6 +289,6 @@ struct IDeviceFailure {
                      "connection refused", "timed out", "timeout", "eof", "connection aborted", "channel canceled"]) {
             return .connectionLost
         }
-        return fallback
+        return nil
     }
 }

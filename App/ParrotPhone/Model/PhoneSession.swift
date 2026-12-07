@@ -303,6 +303,7 @@ final class PhoneSession {
     enum GoHomePhase: Equatable { case idle, planning, confirming, driving }
 
     let control: any PhoneLocationControl
+    @ObservationIgnored private var imageDownload: Task<Void, Error>?
     let settings: AppSettings
     let startSpots: StartSpotStore
     private let service: PhoneLocationService
@@ -462,6 +463,7 @@ final class PhoneSession {
     }
 
     isolated deinit {
+        imageDownload?.cancel()
         subscriptions.forEach { $0.cancel() }
         moveTask?.cancel()
         planTask?.cancel()
@@ -616,7 +618,24 @@ final class PhoneSession {
         }
     }
 
+    func redownloadDeveloperImage(progress: @escaping DDIDownloader.Progress) async throws {
+        guard imageDownload == nil else { throw DDIDownloader.Failure.busy }
+        let download = Task { try await control.redownloadDeveloperImage(progress: progress) }
+        imageDownload = download
+        defer { imageDownload = nil }
+        try await withTaskCancellationHandler {
+            try await download.value
+        } onCancel: {
+            download.cancel()
+        }
+    }
+
+    func cancelDeveloperImageDownload() {
+        imageDownload?.cancel()
+    }
+
     func stop() async {
+        cancelDeveloperImageDownload()
         await withCommand {
             ParrotLog.write(.playback, "Stop playback")
             resetGoHome()
@@ -654,10 +673,12 @@ final class PhoneSession {
     }
 
     func restore() async {
+        cancelDeveloperImageDownload()
         await withCommand { await restoreLocation() }
     }
 
     private func restoreLocation() async {
+        cancelDeveloperImageDownload()
         ParrotLog.write(.location, "Restore real location requested")
         resetGoHome()
         resetJoystick()

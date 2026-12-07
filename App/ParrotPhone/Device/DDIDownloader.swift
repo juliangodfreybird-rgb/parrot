@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -21,10 +22,16 @@ actor DDIDownloader {
     }
 
     static let directory = URL.documentsDirectory.appending(path: "DDI", directoryHint: .isDirectory)
-    static let shared = DDIDownloader(directory: directory)
+    static let shared = DDIDownloader(
+        directory: directory,
+        stagingDirectory: URL.cachesDirectory.appending(path: "DDI-Staging", directoryHint: .isDirectory)
+    )
     static let imageName = "DeveloperDiskImage.dmg"
     static let trustCacheName = "DeveloperDiskImage.dmg.trustcache"
     static let manifestName = "BuildManifest.plist"
+
+    // Keep the native mounter's three reads consistent with a concurrent cache swap.
+    static let cacheFilesLock = NSLock()
 
     private static let source = URL(string: "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/")!
     private static let files = [
@@ -34,25 +41,37 @@ actor DDIDownloader {
     ]
 
     private let directory: URL
+    private let stagingDirectory: URL
     private let transfer: Transfer
     private var downloading = false
+    private(set) var cacheRevision = 0
 
-    init(directory: URL, session: URLSession = .shared) {
-        self.init(directory: directory) { source, destination, progress in
+    init(directory: URL, stagingDirectory: URL, session: URLSession = .shared) {
+        self.init(directory: directory, stagingDirectory: stagingDirectory) { source, destination, progress in
             let (updates, continuation) = AsyncStream<Double>.makeStream(bufferingPolicy: .bufferingNewest(1))
             let delegate = DownloadProgress(continuation: continuation)
-            let request = URLRequest(url: source, cachePolicy: .reloadIgnoringLocalCacheData)
+            var request = URLRequest(url: source, cachePolicy: .reloadIgnoringLocalCacheData)
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            let downloadRequest = request
             async let download: (URL, URLResponse) = {
                 defer { continuation.finish() }
-                return try await session.download(for: request, delegate: delegate)
+                return try await session.download(for: downloadRequest, delegate: delegate)
             }()
             for await fraction in updates { await progress(fraction) }
             let (temporary, response) = try await download
             defer { try? FileManager.default.removeItem(at: temporary) }
-            let status = (response as? HTTPURLResponse)?.statusCode
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode
             guard status == 200 else {
                 ParrotLog.write(.ddi, "Unexpected DDI response (HTTP \(status ?? 0))", level: .error)
                 throw Failure.download
+            }
+            if let length = http?.value(forHTTPHeaderField: "Content-Length") {
+                let size = try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                guard let size, Int64(length.trimmingCharacters(in: .whitespaces)) == Int64(size) else {
+                    ParrotLog.write(.ddi, "DDI response size did not match Content-Length", level: .error)
+                    throw Failure.download
+                }
             }
             do {
                 try FileManager.default.moveItem(at: temporary, to: destination)
@@ -63,8 +82,9 @@ actor DDIDownloader {
         }
     }
 
-    init(directory: URL, transfer: @escaping Transfer) {
+    init(directory: URL, stagingDirectory: URL, transfer: @escaping Transfer) {
         self.directory = directory
+        self.stagingDirectory = stagingDirectory
         self.transfer = transfer
     }
 
@@ -75,14 +95,14 @@ actor DDIDownloader {
         defer { downloading = false }
 
         do {
-            if !force, Self.files.allSatisfy({ Self.isValid($0.local, in: directory) }) {
+            try cleanStaging()
+            if !force, try Self.isValid(in: directory) {
                 try excludeFromBackup(directory)
                 ParrotLog.write(.ddi, "Using cached developer disk image")
                 return
             }
 
-            let staging = directory.deletingLastPathComponent()
-                .appending(path: ".ddi-\(UUID().uuidString)", directoryHint: .isDirectory)
+            let staging = stagingDirectory
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: staging) }
             try excludeFromBackup(staging)
@@ -104,15 +124,16 @@ actor DDIDownloader {
                     ParrotLog.write(.ddi, "DDI transfer failed (\(ParrotLog.errorCode(error)))", level: .error)
                     throw Failure.download
                 }
-                guard Self.isValid(file.local, in: staging) else {
-                    ParrotLog.write(.ddi, "Downloaded DDI file failed validation: \(file.local)", level: .error)
-                    throw Failure.download
-                }
                 completed += file.weight
                 if index + 1 < Self.files.count { await progress(completed) }
             }
+            guard try Self.isValid(in: staging) else {
+                ParrotLog.write(.ddi, "Downloaded DDI files failed manifest validation", level: .error)
+                throw Failure.download
+            }
             try Task.checkCancellation()
-            try install(staging)
+            try Self.cacheFilesLock.withLock { try install(staging) }
+            cacheRevision += 1
             ParrotLog.write(.ddi, "Installed developer disk image")
             await progress(1)
         } catch let failure as Failure {
@@ -128,23 +149,91 @@ actor DDIDownloader {
     func delete() throws {
         guard !downloading else { throw Failure.busy }
         do {
-            try FileManager.default.removeItem(at: directory)
-            ParrotLog.write(.ddi, "Deleted cached developer disk image")
-        } catch let error as CocoaError where error.code == .fileNoSuchFile {
-            return
+            try cleanStaging()
+            try removeCache()
         } catch {
             ParrotLog.write(.ddi, "DDI deletion failed (\(ParrotLog.errorCode(error)))", level: .error)
             throw Failure.storage
         }
     }
 
-    private static func isValid(_ name: String, in directory: URL) -> Bool {
-        let file = directory.appending(path: name)
-        guard let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              info.isRegularFile == true, let size = info.fileSize, size > 0 else { return false }
-        guard name == manifestName else { return true }
-        guard let data = try? Data(contentsOf: file) else { return false }
-        return (try? PropertyListSerialization.propertyList(from: data, format: nil)) != nil
+    func invalidateCache(afterMountUsing revision: Int) {
+        guard revision == cacheRevision else { return }
+        do {
+            try removeCache()
+        } catch {
+            ParrotLog.write(.ddi, "DDI cache invalidation failed (\(ParrotLog.errorCode(error)))", level: .error)
+        }
+    }
+
+    private func removeCache() throws {
+        try Self.cacheFilesLock.withLock { try removeIfPresent(directory) }
+        cacheRevision += 1
+        ParrotLog.write(.ddi, "Deleted cached developer disk image")
+    }
+
+    private func cleanStaging() throws {
+        try removeIfPresent(stagingDirectory)
+        // Versions that staged beside the cache may have left interrupted downloads there.
+        let siblings: [URL]
+        do {
+            siblings = try FileManager.default.contentsOfDirectory(
+                at: directory.deletingLastPathComponent(), includingPropertiesForKeys: nil
+            )
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            return
+        }
+        for sibling in siblings where sibling.lastPathComponent.hasPrefix(".ddi-") {
+            if UUID(uuidString: String(sibling.lastPathComponent.dropFirst(5))) != nil {
+                try removeIfPresent(sibling)
+            }
+        }
+    }
+
+    private func removeIfPresent(_ url: URL) throws {
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            return
+        }
+    }
+
+    private static func isValid(in directory: URL) throws -> Bool {
+        do {
+            for file in files {
+                let info = try directory.appending(path: file.local)
+                    .resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard info.isRegularFile == true, let size = info.fileSize, size > 0 else { return false }
+            }
+
+            let data = try Data(contentsOf: directory.appending(path: manifestName))
+            let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
+            guard let manifest = plist as? [String: Any],
+                  let identities = manifest["BuildIdentities"] as? [[String: Any]] else { return false }
+            let image = try digest(of: directory.appending(path: imageName))
+            let trustCache = try digest(of: directory.appending(path: trustCacheName))
+            return identities.contains { identity in
+                guard let components = identity["Manifest"] as? [String: Any],
+                      let imageEntry = components["PersonalizedDMG"] as? [String: Any],
+                      imageEntry["Digest"] as? Data == image else { return false }
+                guard let trustCacheEntry = components["LoadableTrustCache"] else { return true }
+                return (trustCacheEntry as? [String: Any])?["Digest"] as? Data == trustCache
+            }
+        } catch {
+            try Task.checkCancellation()
+            return false
+        }
+    }
+
+    private static func digest(of url: URL) throws -> Data {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hash = SHA384()
+        while let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty {
+            try Task.checkCancellation()
+            hash.update(data: chunk)
+        }
+        return Data(hash.finalize())
     }
 
     private func excludeFromBackup(_ directory: URL) throws {
@@ -155,7 +244,7 @@ actor DDIDownloader {
     }
 
     private func install(_ staging: URL) throws {
-        // Both directories share a parent. Swap the entire set in a single
+        // Both directories are on the same app container volume. Swap the entire set in a single
         // rename so a failed refresh leaves the previous files in place.
         if FileManager.default.fileExists(atPath: directory.path) {
             let result = staging.path.withCString { source in
@@ -165,6 +254,9 @@ actor DDIDownloader {
             }
             guard result == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         } else {
+            try FileManager.default.createDirectory(
+                at: directory.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
             try FileManager.default.moveItem(at: staging, to: directory)
         }
     }

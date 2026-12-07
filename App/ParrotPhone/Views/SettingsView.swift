@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var logSize: Int?
     @State private var diagnosticsError: String?
     @State private var updatingImage = false
+    @State private var downloadingImage = false
     @State private var imageProgress = 0.0
     @State private var imageMessage: String?
 
@@ -51,6 +52,9 @@ struct SettingsView: View {
                         .disabled(updatingImage)
                     Button("Delete downloaded image", role: .destructive) { updateImage(redownload: false) }
                         .disabled(updatingImage)
+                    if downloadingImage {
+                        Button("Cancel download") { model.cancelDeveloperImageDownload() }
+                    }
                     if updatingImage {
                         ProgressView(value: imageProgress) {
                             Text(imageMessage ?? "Updating developer disk image…")
@@ -105,13 +109,17 @@ struct SettingsView: View {
 
     private func updateImage(redownload: Bool) {
         updatingImage = true
+        downloadingImage = redownload
         imageProgress = 0
         imageMessage = redownload ? "Downloading developer disk image…" : "Deleting downloaded image…"
         Task {
-            defer { updatingImage = false }
+            defer {
+                updatingImage = false
+                downloadingImage = false
+            }
             do {
                 if redownload {
-                    try await model.control.redownloadDeveloperImage { fraction in
+                    try await model.redownloadDeveloperImage { fraction in
                         await MainActor.run { imageProgress = fraction }
                     }
                     imageMessage = "Developer disk image downloaded."
@@ -119,6 +127,8 @@ struct SettingsView: View {
                     try await model.control.deleteDeveloperImage()
                     imageMessage = "Downloaded image deleted."
                 }
+            } catch is CancellationError {
+                imageMessage = "Developer disk image download canceled."
             } catch {
                 imageMessage = error.localizedDescription
             }

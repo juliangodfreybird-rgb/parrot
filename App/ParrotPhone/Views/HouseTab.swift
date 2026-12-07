@@ -6,7 +6,6 @@ struct HouseTab: View {
     let ambient: AmbientModel
     let library: LibraryModel
     @Binding var area: HouseArea?
-    let tabBar: PhoneTabBar
 
     static let tooBigMessage = "That outline is too big for a house. Outline just the building (up to about 200 m across)."
     static let activityCaptions = [
@@ -83,7 +82,7 @@ struct HouseTab: View {
             .contentMargins(.top, 0, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .disabled(locked)
-            .phoneTabBarInset(tabBar)
+            .phoneTabBarScrollClearance()
         }
         .onAppear {
             AmbientGlue.wireLoading(ambient: ambient, library: library, session: session)

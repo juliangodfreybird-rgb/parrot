@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ParrotCore
 import Testing
@@ -163,6 +164,29 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
         #expect(ffi.calls == [.close, .connect(.rppairing), .developerMode, .lookup, .mount, .lookup, .close])
     }
 
+    @Test func failedMountEvictsCacheWithoutRetryingInTheSameAttempt() async throws {
+        let parent = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let cache = parent.appending(path: "DDI")
+        let image = Data([1])
+        let manifest = try PropertyListSerialization.data(
+            fromPropertyList: ["BuildIdentities": [
+                ["Manifest": ["PersonalizedDMG": ["Digest": Data(SHA384.hash(data: image))]]]
+            ]], format: .xml, options: 0
+        )
+        let downloader = DDIDownloader(directory: cache, stagingDirectory: parent.appending(path: "Staging")) {
+            _, destination, _ in
+            try (destination.lastPathComponent == DDIDownloader.manifestName ? manifest : image).write(to: destination)
+        }
+        try await downloader.download { _ in }
+        let ffi = FakeDeviceFFI(mounted: false, mountError: .imageUnavailable)
+        let link = DeviceLink(ffi: ffi, imageDownloader: downloader)
+
+        await #expect(throws: DeviceLinkError.imageUnavailable) { try await link.connect(pairing: pairing) }
+        #expect(ffi.calls.filter { $0 == .mount }.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: cache.path))
+    }
+
     @Test func mapsNativeErrorsWithoutShowingRawDetails() {
         #expect(IDeviceFailure(message: "response: invalidhostid").mapped(otherwise: .connectionLost) == .needsPairing)
         #expect(IDeviceFailure(message: "developermodenotenabled").mapped(otherwise: .connectionLost) == .needsDeveloperMode)
@@ -170,6 +194,17 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
         #expect(IDeviceFailure(message: "opaque native diagnostic").mapped(otherwise: .imageUnavailable) == .imageUnavailable)
         #expect(DeviceLinkError.needsVPN.localizedDescription.contains("LocalDevVPN"))
         #expect(DeviceLinkError.imageUnavailable.localizedDescription.contains("Xcode"))
+    }
+
+    @Test(arguments: [
+        ("response: devicelocked", DeviceLinkError.failure("Unlock this iPhone and try again.")),
+        ("response: invalidhostid", DeviceLinkError.needsPairing),
+        ("response: developermodenotenabled", DeviceLinkError.needsDeveloperMode),
+        ("broken pipe", DeviceLinkError.connectionLost),
+        ("opaque lookup diagnostic", nil)
+    ] as [(String, DeviceLinkError?)])
+    func imageLookupSurfacesRecognizedFailures(message: String, expected: DeviceLinkError?) {
+        #expect(IDeviceFailure(message: message).mappedError == expected)
     }
 
     @Test func rejectsInvalidCoordinatesBeforeTheFFI() async throws {

@@ -69,12 +69,6 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
         }
     }
 
-    func redownloadDeveloperImage(progress: @escaping DDIDownloader.Progress) async throws {
-        try await withOperation {
-            try await DDIDownloader.shared.download(force: true, progress: progress)
-        }
-    }
-
     func deleteDeveloperImage() async throws {
         try await withOperation { try await DDIDownloader.shared.delete() }
     }

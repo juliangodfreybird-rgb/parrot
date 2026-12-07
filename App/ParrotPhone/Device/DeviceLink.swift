@@ -77,6 +77,7 @@ actor DeviceLink {
 
     private let ffi: any DeviceFFI
     private let prepareImage: @Sendable (@escaping DDIDownloader.Progress) async throws -> Void
+    private let imageDownloader: DDIDownloader?
     private var preparing = false
     private var listeners: [UUID: AsyncStream<DeviceLinkStatus>.Continuation] = [:]
     private var tunnelOpen = false
@@ -84,12 +85,12 @@ actor DeviceLink {
 
     init(
         ffi: any DeviceFFI,
-        prepareImage: @escaping @Sendable (@escaping DDIDownloader.Progress) async throws -> Void = {
-            try await DDIDownloader.shared.download(progress: $0)
-        }
+        imageDownloader: DDIDownloader = .shared,
+        prepareImage: (@Sendable (@escaping DDIDownloader.Progress) async throws -> Void)? = nil
     ) {
         self.ffi = ffi
-        self.prepareImage = prepareImage
+        self.imageDownloader = prepareImage == nil ? imageDownloader : nil
+        self.prepareImage = prepareImage ?? { try await imageDownloader.download(progress: $0) }
     }
 
     deinit {
@@ -148,11 +149,17 @@ actor DeviceLink {
             guard try ffi.developerModeEnabled() else { throw DeviceLinkError.needsDeveloperMode }
             if try !ffi.developerImageMounted() {
                 try await prepareImage { fraction in await self.publishDownloadProgress(fraction) }
+                let revision = await imageDownloader?.cacheRevision
                 try Task.checkCancellation()
                 guard tunnelOpen else { throw CancellationError() }
                 publish(.mountingImage)
-                try ffi.mountDeveloperImage()
-                guard try ffi.developerImageMounted() else { throw DeviceLinkError.imageUnavailable }
+                do {
+                    try ffi.mountDeveloperImage()
+                    guard try ffi.developerImageMounted() else { throw DeviceLinkError.imageUnavailable }
+                } catch {
+                    if let revision { await imageDownloader?.invalidateCache(afterMountUsing: revision) }
+                    throw error
+                }
             }
             try ffi.openLocationSimulation()
             publish(.ready)

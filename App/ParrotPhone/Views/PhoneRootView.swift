@@ -22,19 +22,17 @@ struct PhoneRootView: View {
     let session: PhoneSession
     let search: any PlaceSearching
 
-    // A custom height excludes the bottom safe area (typically 34 pt on iPhones).
     private static let compactHeaderTopPadding: CGFloat = 18
     private static let compactHeaderHeight: CGFloat = 48
-    private static let smallHeight = compactHeaderTopPadding + compactHeaderHeight
-        + PhoneTabBar.height + PhoneTabBar.bottomPadding
-    private static let small = PresentationDetent.height(smallHeight)
+    private static let compactCoverage = compactHeaderTopPadding + compactHeaderHeight
+        + PhoneTabBar.bottomClearance
     private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
     @Namespace private var tabSelection
     @State private var tab = PhoneTab.teleport
-    @State private var detent = Self.small
+    @State private var detent = PresentationDetent.height(Self.compactCoverage)
     @State private var mapHeight: CGFloat = 800
     @State private var mapBottomInset: CGFloat = 0
     @State private var searchShowingResults = false
@@ -84,8 +82,10 @@ struct PhoneRootView: View {
         if case let .house(area)? = session.playingAmbient { return area }
         return tab == .house ? draftHouse : nil
     }
-    private var isCompact: Bool { detent == Self.small && !typeSize.isAccessibilitySize }
-    private var compactCoverage: CGFloat { Self.smallHeight + mapBottomInset }
+    // SwiftUI adds the bottom safe area to the requested detent height.
+    private var smallHeight: CGFloat { Self.compactCoverage - mapBottomInset }
+    private var small: PresentationDetent { .height(smallHeight) }
+    private var isCompact: Bool { detent == small && !typeSize.isAccessibilitySize }
 
     private var showsJoystick: Bool {
         session.isFaking && !session.isLocationUncertain && isCompact
@@ -99,10 +99,17 @@ struct PhoneRootView: View {
                      confirmed: session.isConnected && !session.isLocationUncertain,
                      onDrop: dropPin, onFavorite: chooseFavorite, coveredBottom: coveredBottom)
                 .ignoresSafeArea()
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { mapHeight = $0 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
+                    if mapHeight != height { mapHeight = height }
+                }
         }
         // Measure the container while only the map extends under the safe area.
-        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { mapBottomInset = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom.rounded() } action: { inset in
+            guard mapBottomInset != inset else { return }
+            let wasAtSmallDetent = detent == small
+            mapBottomInset = inset
+            if wasAtSmallDetent { detent = small }
+        }
         .ignoresSafeArea(.keyboard, edges: .bottom)
     }
 
@@ -113,16 +120,16 @@ struct PhoneRootView: View {
                 if showsJoystick {
                     FloatingJoystick(session: session)
                         .padding(.leading, 16)
-                        .padding(.bottom, Self.smallHeight + 14)
+                        .padding(.bottom, smallHeight + 14)
                 }
             }
             .sensoryFeedback(.impact, trigger: pinHaptic)
             .sheet(isPresented: $panelPresented) {
                 sheetWithBackground
-                    .presentationDetents(typeSize.isAccessibilitySize ? [.medium, .large] : [Self.small, .medium, .large],
+                    .presentationDetents(typeSize.isAccessibilitySize ? [.medium, .large] : [small, .medium, .large],
                                          selection: $detent)
                     .presentationDragIndicator(.visible)
-                    .presentationContentInteraction(.resizes)
+                    .presentationContentInteraction(.scrolls)
                     .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                     .interactiveDismissDisabled()
                     .sheet(item: $modal, onDismiss: session.cancelGoHomeDialog) { modal in
@@ -161,7 +168,7 @@ struct PhoneRootView: View {
                 if !playing { library.reportLoad(nil) }
             }
             .onChange(of: typeSize) { _, size in
-                if size.isAccessibilitySize, detent == Self.small { detent = .medium }
+                if size.isAccessibilitySize, detent == small { detent = .medium }
             }
             .onOpenURL { url in
                 guard url.isFileURL else { return }
@@ -197,9 +204,7 @@ struct PhoneRootView: View {
                 compactHeader
                     .padding(.horizontal, 16)
                     .padding(.top, Self.compactHeaderTopPadding)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .safeAreaInset(edge: .bottom, spacing: 0) { tabBar.insetContent }
-                    .padding(.bottom, PhoneTabBar.bottomPadding)
+                    .padding(.bottom, PhoneTabBar.bottomClearance)
             } else {
                 header
                     .padding(.horizontal, 16)
@@ -207,8 +212,7 @@ struct PhoneRootView: View {
                     .padding(.bottom, 12)
 
                 PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
-                                 onFocus: expandDetails, isShowingResults: $searchShowingResults,
-                                 tabBar: tabBar)
+                                 onFocus: expandDetails, isShowingResults: $searchShowingResults)
                     .id("\(tab.rawValue)-\(searchReset)")
                     .padding(.bottom, searchShowingResults ? 0 : 14)
 
@@ -216,6 +220,22 @@ struct PhoneRootView: View {
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
+        .overlay(alignment: .bottom) {
+            PhoneTabBar(tab: $tab, selection: tabSelection)
+                .padding([.horizontal, .bottom], PhoneTabBar.edgeGap)
+                .background {
+                    if #unavailable(iOS 26), !isCompact {
+                        let background = Color(uiColor: .systemGroupedBackground)
+                        LinearGradient(stops: [
+                            .init(color: background.opacity(0), location: 0),
+                            .init(color: background, location: 0.25),
+                            .init(color: background, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                        .allowsHitTesting(false)
+                    }
+                }
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
     }
 
     private var compactHeader: some View {
@@ -233,13 +253,13 @@ struct PhoneRootView: View {
         switch tab {
         case .teleport:
             TeleportTab(session: session, places: places, pin: pin,
-                        showsDetails: true, onChoose: selectPlace, tabBar: tabBar)
+                        showsDetails: true, onChoose: selectPlace)
         case .route:
-            RouteTab(session: session, library: library, draft: routeDraft, tabBar: tabBar)
+            RouteTab(session: session, library: library, draft: routeDraft)
         case .wander:
-            WanderTab(session: session, ambient: ambient, library: library, area: $draftWander, tabBar: tabBar)
+            WanderTab(session: session, ambient: ambient, library: library, area: $draftWander)
         case .house:
-            HouseTab(session: session, ambient: ambient, library: library, area: $draftHouse, tabBar: tabBar)
+            HouseTab(session: session, ambient: ambient, library: library, area: $draftHouse)
         }
     }
 
@@ -272,10 +292,6 @@ struct PhoneRootView: View {
             break  // just show the place; the outline is drawn by touching and holding around it
         }
         center(on: place.coordinate, distance: tab == .house ? 600 : 2_100)
-    }
-
-    private var tabBar: PhoneTabBar {
-        PhoneTabBar(tab: $tab, selection: tabSelection)
     }
 
     private var connectionStatus: some View {
@@ -412,7 +428,7 @@ struct PhoneRootView: View {
     }
 
     private func expandDetails() {
-        if detent == Self.small { detent = .medium }
+        if detent == small { detent = .medium }
     }
 
     private func chooseFavorite(_ place: Place) {
@@ -430,9 +446,9 @@ struct PhoneRootView: View {
     /// Like Apple Maps, a searched place then lands in the middle of the visible map.
     private var coveredBottom: CGFloat {
         guard panelPresented else { return 0 }
-        if isCompact { return compactCoverage }
-        if detent == .medium { return mapHeight / 2 }
-        return mapHeight * 0.6  // large: the map is mostly hidden; keep the point in the strip that's left
+        if isCompact { return Self.compactCoverage }
+        if detent == .medium { return (mapHeight / 2).rounded() }
+        return (mapHeight * 0.6).rounded()  // large: the map is mostly hidden; keep the point in the strip that's left
     }
 
     private func center(on coordinate: Coordinate, distance: Double = 2_100) {
@@ -511,22 +527,21 @@ struct PhoneRootView: View {
     }
 }
 
-struct PhoneTabBar: View {
+private struct PhoneTabBar: View {
     private static let itemHeight: CGFloat = 48
     private static let padding: CGFloat = 5
-    static let height = itemHeight + 2 * padding
-    static let bottomPadding: CGFloat = 6
+    static let edgeGap: CGFloat = 16
+    static let bottomClearance = itemHeight + 2 * padding + edgeGap
 
     @Binding var tab: PhoneTab
     let selection: Namespace.ID
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var insetContent: some View { padding(.horizontal, 16) }
-
     var body: some View {
         HStack(spacing: 3) {
             ForEach(PhoneTab.allCases, id: \.self) { item in
                 Button {
+                    guard tab != item else { return }
                     withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84)) {
                         tab = item
                     }
@@ -537,22 +552,23 @@ struct PhoneTabBar: View {
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                    .frame(maxWidth: .infinity, minHeight: Self.itemHeight)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: Self.itemHeight)
                     .foregroundStyle(tab == item ? ParrotPalette.accent : Color.primary)
-                    .background {
-                        if tab == item {
-                            Capsule()
-                                .fill(Color.gray.opacity(0.23))
-                                .matchedGeometryEffect(id: "selection", in: selection)
-                                .transition(.identity)
-                        }
-                    }
+                    .matchedGeometryEffect(id: item, in: selection)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.rawValue)
                 .accessibilityAddTraits(tab == item ? .isSelected : [])
             }
+        }
+        .background {
+            Capsule()
+                .fill(Color.gray.opacity(0.23))
+                .matchedGeometryEffect(id: tab, in: selection, isSource: false)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
         .padding(Self.padding)
         .background {
@@ -578,25 +594,9 @@ struct PhoneTabBar: View {
 }
 
 extension View {
-    @ViewBuilder func phoneTabBarInset(_ tabBar: PhoneTabBar) -> some View {
+    func phoneTabBarScrollClearance() -> some View {
         tabBarScrollEdge
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                tabBar.insetContent
-                    .background {
-                        if #unavailable(iOS 26) {
-                            let background = Color(uiColor: .systemGroupedBackground)
-                            LinearGradient(stops: [
-                                .init(color: background.opacity(0), location: 0),
-                                .init(color: background, location: 0.25),
-                                .init(color: background, location: 1)
-                            ], startPoint: .top, endPoint: .bottom)
-                            .allowsHitTesting(false)
-                        }
-                    }
-            }
-            // The scroll view can extend under the inset, but stops above the bottom gap.
-            .clipped()
-            .padding(.bottom, PhoneTabBar.bottomPadding)
+            .contentMargins(.bottom, PhoneTabBar.bottomClearance, for: .scrollContent)
     }
 
     @ViewBuilder private var tabBarScrollEdge: some View {

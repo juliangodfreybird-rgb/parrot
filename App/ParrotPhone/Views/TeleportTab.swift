@@ -7,7 +7,6 @@ struct TeleportTab: View {
     let pin: PlaceResult?
     let showsDetails: Bool
     let onChoose: (PlaceResult) -> Void
-    let tabBar: PhoneTabBar
 
     @State private var editing: FavoriteEdit?
     @State private var name = ""
@@ -41,7 +40,7 @@ struct TeleportTab: View {
             .opacity(showsDetails ? 1 : 0)
             .allowsHitTesting(showsDetails)
             .accessibilityHidden(!showsDetails)
-            .phoneTabBarInset(tabBar)
+            .phoneTabBarScrollClearance()
         }
         .alert(editorTitle, isPresented: Binding(get: { editing != nil }, set: {
             if !$0 { editing = nil }

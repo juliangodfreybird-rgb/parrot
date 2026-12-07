@@ -9,7 +9,6 @@ struct PlaceSearchPanel: View {
     let onChoose: (PlaceResult) -> Void
     let onFocus: () -> Void
     @Binding var isShowingResults: Bool
-    let tabBar: PhoneTabBar
 
     @State private var query = ""
     @State private var results: [PlaceResult] = []
@@ -37,13 +36,18 @@ struct PlaceSearchPanel: View {
                 .contentMargins(.top, 6, for: .scrollContent)
                 .scrollContentBackground(.hidden)
                 .scrollDismissesKeyboard(.interactively)
-                .phoneTabBarInset(tabBar)
+                .phoneTabBarScrollClearance()
             }
         }
         .onChange(of: focused) { _, isFocused in if isFocused { onFocus() } }
         .onChange(of: query) { _, _ in clearResults() }
-        .onChange(of: results.isEmpty && message == nil, initial: true) { _, empty in isShowingResults = !empty }
-        .onDisappear { searchTask?.cancel(); isShowingResults = false }
+        .onChange(of: !results.isEmpty || message != nil, initial: true) { _, showingResults in
+            if isShowingResults != showingResults { isShowingResults = showingResults }
+        }
+        .onDisappear {
+            searchTask?.cancel()
+            if isShowingResults { isShowingResults = false }
+        }
     }
 
     private var field: some View {
