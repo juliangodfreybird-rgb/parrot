@@ -22,21 +22,24 @@ struct PhoneRootView: View {
     let session: PhoneSession
     let search: any PlaceSearching
 
-    private static let compactHeaderTopPadding: CGFloat = 18
-    private static let compactHeaderHeight: CGFloat = 50
+    private static let grabberClearance: CGFloat = 20
+    private static let playbackSpacing: CGFloat = 12
+    private static let playbackRowHeight: CGFloat = 50
     private static let expandedMapClearance: CGFloat = 110
     private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
-    @ScaledMetric(relativeTo: .subheadline) private var accessibleHeaderHeight = 50.0
+    @ScaledMetric(relativeTo: .subheadline) private var accessiblePlaybackRowHeight = 50.0
     @Namespace private var tabSelection
     @State private var tab = PhoneTab.teleport
-    @State private var detent = PresentationDetent.height(
-        Self.compactHeaderTopPadding + Self.compactHeaderHeight + PhoneTabBar.bottomClearance
-    )
+    @State private var sheetSize = SheetSize.collapsed
+    @State private var measuredCollapsedHeight: CGFloat?
+    @State private var sheetHeight: CGFloat?
     @State private var mapHeight: CGFloat = 800
-    @State private var mapInsets = EdgeInsets()
+    @State private var mapWidth: CGFloat = 0
+    @State private var mapScalePerCameraMeter: Double?
+    @State private var rootInsets = EdgeInsets()
     @State private var searchShowingResults = false
     @State private var searchReset = 0
     @State private var panelPresented = false
@@ -55,6 +58,10 @@ struct PhoneRootView: View {
     @State private var library = LibraryModel(gpx: GPX())
     @State private var ambient = AmbientModel()
     @State private var routeDraft: PhoneRouteDraft
+
+    private enum SheetSize {
+        case collapsed, medium, expanded
+    }
 
     private enum Modal: String, Identifiable {
         case settings, setup, goHome
@@ -84,20 +91,73 @@ struct PhoneRootView: View {
         if case let .house(area)? = session.playingAmbient { return area }
         return tab == .house ? draftHouse : nil
     }
-    // SwiftUI adds the bottom safe area to the requested detent height.
-    private var compactHeaderHeight: CGFloat {
-        typeSize.isAccessibilitySize ? max(Self.compactHeaderHeight, accessibleHeaderHeight) : Self.compactHeaderHeight
+    private var playbackRowHeight: CGFloat {
+        typeSize.isAccessibilitySize
+            ? max(Self.playbackRowHeight, accessiblePlaybackRowHeight)
+            : Self.playbackRowHeight
     }
-    private var compactCoverage: CGFloat {
-        Self.compactHeaderTopPadding + compactHeaderHeight + PhoneTabBar.bottomClearance
+    private var collapsedTopPadding: CGFloat {
+        Self.grabberClearance + (session.hasPlayback ? Self.playbackSpacing : PhoneTabBar.edgeGap)
     }
-    private var smallHeight: CGFloat { compactCoverage - mapInsets.bottom }
+    private var collapsedContentHeight: CGFloat {
+        if let measuredCollapsedHeight { return measuredCollapsedHeight }
+        let playbackHeight = session.hasPlayback ? playbackRowHeight + Self.playbackSpacing : 0
+        return collapsedTopPadding + PhoneTabBar.bottomClearance + playbackHeight
+    }
+    #if DEBUG
+    private static let debugCollapsedAdjust: CGFloat = {
+        guard let rawValue = ProcessInfo.processInfo.environment["PARROT_DEBUG_COLLAPSED_ADJUST"],
+              let points = Double(rawValue), points.isFinite else { return 0 }
+        return CGFloat(points)
+    }()
+    #endif
+
+    private var smallHeight: CGFloat {
+        var height = collapsedContentHeight - rootInsets.bottom
+        if #available(iOS 26, *), !session.hasPlayback {
+            // Calibrated in the iPhone 17 simulator: +20 keeps iOS 26 floating card style with even
+            // gaps around the capsule (about +30 flips to full width). Playback uses standard sizing.
+            height += 20
+        }
+        #if DEBUG
+        height += Self.debugCollapsedAdjust
+        #endif
+        return max(1, height)
+    }
     private var small: PresentationDetent { .height(smallHeight) }
+    private var mediumHeight: CGFloat {
+        max(smallHeight + 1, (mapHeight / 2).rounded() - rootInsets.bottom)
+    }
     private var expandedHeight: CGFloat {
-        max(smallHeight, mapHeight - mapInsets.top - mapInsets.bottom - Self.expandedMapClearance)
+        max(mediumHeight + 1, mapHeight - rootInsets.top - rootInsets.bottom - Self.expandedMapClearance)
     }
     private var expanded: PresentationDetent { .height(expandedHeight) }
-    private var isCompact: Bool { detent == small }
+    private var sheetContentProgress: Double {
+        guard !isCompact else { return 0 }
+        guard let sheetHeight else { return 1 }
+        // The measured sheet extends through the bottom safe area.
+        let renderedCollapsedHeight = smallHeight + rootInsets.bottom
+        let fadeStart = renderedCollapsedHeight + 4
+        let fadeDistance = max(1, attributionLimit - fadeStart)
+        return Double(min(1, max(0, (sheetHeight - fadeStart) / fadeDistance)))
+    }
+    private var selectedDetent: Binding<PresentationDetent> {
+        Binding {
+            switch sheetSize {
+            case .collapsed: small
+            case .medium: .medium
+            case .expanded: expanded
+            }
+        } set: { detent in
+            switch detent {
+            case small: sheetSize = .collapsed
+            case .medium: sheetSize = .medium
+            case expanded: sheetSize = .expanded
+            default: break
+            }
+        }
+    }
+    private var isCompact: Bool { sheetSize == .collapsed }
 
     private var showsJoystick: Bool {
         session.isFaking && !session.isLocationUncertain && isCompact
@@ -109,17 +169,20 @@ struct PhoneRootView: View {
             PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
                      favorites: places.favorites, current: session.current,
                      confirmed: session.isConnected && !session.isLocationUncertain,
-                     onDrop: dropPin, onFavorite: chooseFavorite, coveredBottom: coveredBottom)
+                     onDrop: dropPin, onFavorite: chooseFavorite, coveredBottom: liveCoveredBottom)
+                .onMapCameraChange { context in
+                    guard mapWidth > 0, context.camera.distance > 0 else { return }
+                    let metersPerMapPoint = MKMetersPerMapPointAtLatitude(context.camera.centerCoordinate.latitude)
+                    mapScalePerCameraMeter = context.rect.width * metersPerMapPoint / (mapWidth * context.camera.distance)
+                }
                 .ignoresSafeArea()
-                .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
-                    if mapHeight != height { mapHeight = height }
+                .onGeometryChange(for: CGSize.self) { geometry in
+                    CGSize(width: geometry.size.width.rounded(), height: geometry.size.height.rounded())
+                } action: { size in
+                    mapWidth = size.width
+                    mapHeight = size.height
                 }
         }
-        // Measure the container while only the map extends under the safe area.
-        .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets in
-            mapInsets = insets
-        }
-        .ignoresSafeArea(.keyboard, edges: .bottom)
     }
 
     var body: some View {
@@ -129,13 +192,13 @@ struct PhoneRootView: View {
                 if showsJoystick {
                     FloatingJoystick(session: session)
                         .padding(.leading, 16)
-                        .padding(.bottom, smallHeight + 14)
+                        .padding(.bottom, max(0, liveCoveredBottom - rootInsets.bottom) + 14)
                 }
             }
             .sensoryFeedback(.impact, trigger: pinHaptic)
             .sheet(isPresented: $panelPresented) {
                 sheetWithBackground
-                    .presentationDetents([small, .medium, expanded], selection: $detent)
+                    .presentationDetents([small, .medium, expanded], selection: selectedDetent)
                     .presentationDragIndicator(.visible)
                     .presentationContentInteraction(.scrolls)
                     .presentationBackgroundInteraction(.enabled(upThrough: expanded))
@@ -175,12 +238,6 @@ struct PhoneRootView: View {
             .onChange(of: session.hasPlayback) { _, playing in
                 if !playing { library.reportLoad(nil) }
             }
-            .onChange(of: small) { previous, current in
-                if detent == previous { detent = current }
-            }
-            .onChange(of: expanded) { previous, current in
-                if detent == previous { detent = current }
-            }
             .onOpenURL { url in
                 guard url.isFileURL else { return }
                 PairingStore.shared.importFile(at: url)
@@ -194,6 +251,11 @@ struct PhoneRootView: View {
                 if typeSize.isAccessibilitySize { expandDetails() }
                 panelPresented = true
             }
+            // Observe the root proposal outside the map's coverage padding.
+            .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets in
+                rootInsets = insets
+            }
+            .ignoresSafeArea(.keyboard, edges: .bottom)
     }
 
     @ViewBuilder private var sheetWithBackground: some View {
@@ -202,64 +264,87 @@ struct PhoneRootView: View {
             sheet.presentationBackground {
                 Color.clear
                     .glassEffect(.regular, in: Rectangle())
+                    .opacity(0.83)
                     .ignoresSafeArea()
             }
         } else {
-            sheet.presentationBackground(.regularMaterial)
+            sheet.presentationBackground(.thinMaterial)
         }
     }
 
     private var sheet: some View {
-        VStack(spacing: 0) {
-            if isCompact {
-                compactHeader
-                    .padding(.horizontal, 16)
-                    .padding(.top, Self.compactHeaderTopPadding)
-                    .padding(.bottom, PhoneTabBar.bottomClearance)
-            } else {
-                header
-                    .padding(.horizontal, 16)
-                    .padding(.top, 22)
-                    .padding(.bottom, 12)
+        let progress = sheetContentProgress
+        let showsDetails = progress > 0.01
+        let showsCompactPlayback = progress < 0.5
 
-                PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
-                                 onFocus: expandDetails, isShowingResults: $searchShowingResults)
-                    .id("\(tab.rawValue)-\(searchReset)")
-                    .padding(.bottom, searchShowingResults ? 0 : 14)
+        return Color.clear
+            .overlay(alignment: .top) {
+                VStack(spacing: 0) {
+                    header
+                        .padding(.horizontal, 16)
+                        .padding(.top, 22)
+                        .padding(.bottom, 12)
 
-                if !searchShowingResults { tabContent }
-            }
-        }
-        .frame(maxHeight: .infinity, alignment: .top)
-        .overlay(alignment: .bottom) {
-            PhoneTabBar(tab: $tab, selection: tabSelection)
-                .padding([.horizontal, .bottom], PhoneTabBar.edgeGap)
-                .background {
-                    if #unavailable(iOS 26), !isCompact {
-                        let background = Color(uiColor: .systemGroupedBackground)
-                        LinearGradient(stops: [
-                            .init(color: background.opacity(0), location: 0),
-                            .init(color: background, location: 0.25),
-                            .init(color: background, location: 1)
-                        ], startPoint: .top, endPoint: .bottom)
-                        .allowsHitTesting(false)
-                    }
+                    PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
+                                     onFocus: expandDetails, isShowingResults: $searchShowingResults)
+                        .id("\(tab.rawValue)-\(searchReset)")
+                        .padding(.bottom, searchShowingResults ? 0 : 14)
+
+                    if !searchShowingResults { tabContent }
                 }
-        }
-        .ignoresSafeArea(.container, edges: .bottom)
+                .opacity(progress)
+                .allowsHitTesting(showsDetails)
+                .accessibilityHidden(!showsDetails)
+            }
+            .clipped()
+            .overlay(alignment: .bottom) {
+                VStack(spacing: Self.playbackSpacing) {
+                    if session.hasPlayback {
+                        compactPlaybackRow
+                            .padding(.horizontal, PhoneTabBar.edgeGap)
+                            .opacity(max(0, 1 - 2 * progress))
+                            .allowsHitTesting(showsCompactPlayback)
+                            .accessibilityHidden(!showsCompactPlayback)
+                    }
+
+                    PhoneTabBar(tab: $tab, selection: tabSelection)
+                        .padding([.horizontal, .bottom], PhoneTabBar.edgeGap)
+                        .background {
+                            if #unavailable(iOS 26) {
+                                let background = Color(uiColor: .systemGroupedBackground).opacity(0.83)
+                                LinearGradient(stops: [
+                                    .init(color: background.opacity(0), location: 0),
+                                    .init(color: background, location: 0.25),
+                                    .init(color: background, location: 1)
+                                ], startPoint: .top, endPoint: .bottom)
+                                .opacity(progress)
+                                .allowsHitTesting(false)
+                            }
+                        }
+                }
+                .padding(.top, collapsedTopPadding)
+                .fixedSize(horizontal: false, vertical: true)
+                // The fixed-size stack measures its content independently of the current detent.
+                .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
+                    if measuredCollapsedHeight != height { measuredCollapsedHeight = height }
+                }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
+                if sheetHeight != height { sheetHeight = height }
+            }
+            .ignoresSafeArea(.container, edges: .bottom)
     }
 
-    private var compactHeader: some View {
+    private var compactPlaybackRow: some View {
         HStack(spacing: 8) {
-            Text(session.isConnected ? activityDescription : "No iPhone connected")
+            Text(activityDescription)
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(session.isConnected && !session.isLocationUncertain && !session.hasPlayback
-                                 ? ParrotPalette.accent : Color.primary)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if session.hasPlayback { playbackButtons }
+            playbackButtons
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
-        .frame(height: compactHeaderHeight)
+        .frame(minHeight: playbackRowHeight)
     }
 
     @ViewBuilder private var tabContent: some View {
@@ -397,7 +482,7 @@ struct PhoneRootView: View {
     }
 
     private var mapControls: some View {
-        let layout = detent == expanded
+        let layout = sheetSize == .expanded
             ? AnyLayout(HStackLayout(spacing: 8))
             : AnyLayout(VStackLayout(spacing: 8))
         return layout {
@@ -443,7 +528,7 @@ struct PhoneRootView: View {
     }
 
     private func expandDetails() {
-        if detent == small { detent = .medium }
+        if isCompact { sheetSize = .medium }
     }
 
     private func chooseFavorite(_ place: Place) {
@@ -457,18 +542,32 @@ struct PhoneRootView: View {
         center(on: place.coordinate)
     }
 
-    /// How much of the map the sheet hides, per resting size (not while dragging, so the map doesn't jitter).
-    /// Like Apple Maps, a searched place then lands in the middle of the visible map.
-    private var coveredBottom: CGFloat {
+    private var attributionLimit: CGFloat { mediumHeight + rootInsets.bottom }
+
+    private var liveCoveredBottom: CGFloat {
         guard panelPresented else { return 0 }
-        if isCompact { return compactCoverage }
-        if detent == .medium { return (mapHeight / 2).rounded() }
-        return expandedHeight + mapInsets.bottom
+        return min(sheetHeight ?? settledCoveredBottom, attributionLimit)
+    }
+
+    private var settledCoveredBottom: CGFloat {
+        guard panelPresented else { return 0 }
+        if isCompact { return smallHeight + rootInsets.bottom }
+        // SwiftUI adds the bottom safe area outside the requested detent height.
+        if sheetSize == .medium { return mediumHeight + rootInsets.bottom }
+        return expandedHeight + rootInsets.bottom
     }
 
     private func center(on coordinate: Coordinate, distance: Double = 2_100) {
+        var target = MKMapPoint(coordinate.mapCoordinate)
+        // Above the attribution limit, move the search target to the center of the
+        // visible map using the resting detent and the map's current projection scale.
+        let extraCoverage = max(0, settledCoveredBottom - attributionLimit)
+        if extraCoverage > 0, let mapScalePerCameraMeter {
+            let meters = extraCoverage / 2 * mapScalePerCameraMeter * distance
+            target.y += meters * MKMapPointsPerMeterAtLatitude(coordinate.latitude)
+        }
         withAnimation(.easeInOut(duration: 0.3)) {
-            camera = .camera(MapCamera(centerCoordinate: coordinate.mapCoordinate, distance: distance))
+            camera = .camera(MapCamera(centerCoordinate: target.coordinate, distance: distance))
         }
     }
 
@@ -493,10 +592,10 @@ struct PhoneRootView: View {
         pin = palace
         center(on: Coordinate(latitude: 37.7992, longitude: -122.4568), distance: 6_900)
         switch environment["PARROT_DEMO_SCREEN"] {
-        case "medium": detent = .medium
-        case "large": detent = expanded
+        case "medium": sheetSize = .medium
+        case "large": sheetSize = .expanded
         case "settings":
-            detent = .medium
+            sheetSize = .medium
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1))
                 modal = .settings
@@ -707,6 +806,6 @@ private struct GoHomeConfirmation: View {
 
 extension Color {
     static var phoneSheetCard: Color {
-        Color(uiColor: .secondarySystemGroupedBackground).opacity(0.45)
+        Color(uiColor: .secondarySystemGroupedBackground).opacity(0.38)
     }
 }
