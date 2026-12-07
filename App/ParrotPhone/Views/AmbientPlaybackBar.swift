@@ -60,7 +60,7 @@ struct AmbientPlaybackBar: View {
                     Label(kind == .wander ? "Start wandering" : "Start house", systemImage: "play.fill")
                         .frame(maxWidth: .infinity, minHeight: 25)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ParrotPrimaryButtonStyle())
                 .disabled(!canStart)
                 if let hint {
                     Text(hint).font(.caption).foregroundStyle(.secondary)

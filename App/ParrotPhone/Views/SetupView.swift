@@ -72,7 +72,7 @@ struct SetupView: View {
                 Button("Test connection") {
                     isTesting = true
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ParrotPrimaryButtonStyle())
                 .disabled(isTesting)
                 if !isTesting, testResult == .notConnected {
                     ShareLink(item: DiagnosticsExport(header: DiagnosticsExport.deviceHeader),

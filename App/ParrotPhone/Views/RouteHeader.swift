@@ -38,7 +38,7 @@ struct RouteHeader: View {
     @ViewBuilder
     private var roadsChoiceButtons: some View {
         Button("Use real roads") { session.settings.followRealRoads = true }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(ParrotPrimaryButtonStyle())
         Button("Straight lines") { session.settings.followRealRoads = false }
             .buttonStyle(.bordered)
     }
@@ -95,7 +95,7 @@ struct RouteHeader: View {
                 Label("Start route", systemImage: "play.fill")
                     .frame(maxWidth: .infinity, minHeight: 25)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(ParrotPrimaryButtonStyle())
             .disabled(!canStart)
             if !session.isConnected, draft.plannedRoute != nil {
                 Text("Finish setup to start a route on this iPhone.")

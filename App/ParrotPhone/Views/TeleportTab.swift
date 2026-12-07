@@ -119,7 +119,7 @@ struct TeleportTab: View {
                     Label("Teleport here", systemImage: "location.fill")
                         .frame(maxWidth: .infinity, minHeight: 25)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ParrotPrimaryButtonStyle())
                 .disabled(!session.isConnected || session.isRestoring || session.teleportDestination != nil)
             }
             .padding(.vertical, 5)

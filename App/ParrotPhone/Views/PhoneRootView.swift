@@ -23,18 +23,20 @@ struct PhoneRootView: View {
     let search: any PlaceSearching
 
     private static let compactHeaderTopPadding: CGFloat = 18
-    private static let compactHeaderHeight: CGFloat = 48
-    private static let compactCoverage = compactHeaderTopPadding + compactHeaderHeight
-        + PhoneTabBar.bottomClearance
+    private static let compactHeaderHeight: CGFloat = 50
+    private static let expandedMapClearance: CGFloat = 110
     private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .subheadline) private var accessibleHeaderHeight = 50.0
     @Namespace private var tabSelection
     @State private var tab = PhoneTab.teleport
-    @State private var detent = PresentationDetent.height(Self.compactCoverage)
+    @State private var detent = PresentationDetent.height(
+        Self.compactHeaderTopPadding + Self.compactHeaderHeight + PhoneTabBar.bottomClearance
+    )
     @State private var mapHeight: CGFloat = 800
-    @State private var mapBottomInset: CGFloat = 0
+    @State private var mapInsets = EdgeInsets()
     @State private var searchShowingResults = false
     @State private var searchReset = 0
     @State private var panelPresented = false
@@ -83,9 +85,19 @@ struct PhoneRootView: View {
         return tab == .house ? draftHouse : nil
     }
     // SwiftUI adds the bottom safe area to the requested detent height.
-    private var smallHeight: CGFloat { Self.compactCoverage - mapBottomInset }
+    private var compactHeaderHeight: CGFloat {
+        typeSize.isAccessibilitySize ? max(Self.compactHeaderHeight, accessibleHeaderHeight) : Self.compactHeaderHeight
+    }
+    private var compactCoverage: CGFloat {
+        Self.compactHeaderTopPadding + compactHeaderHeight + PhoneTabBar.bottomClearance
+    }
+    private var smallHeight: CGFloat { compactCoverage - mapInsets.bottom }
     private var small: PresentationDetent { .height(smallHeight) }
-    private var isCompact: Bool { detent == small && !typeSize.isAccessibilitySize }
+    private var expandedHeight: CGFloat {
+        max(smallHeight, mapHeight - mapInsets.top - mapInsets.bottom - Self.expandedMapClearance)
+    }
+    private var expanded: PresentationDetent { .height(expandedHeight) }
+    private var isCompact: Bool { detent == small }
 
     private var showsJoystick: Bool {
         session.isFaking && !session.isLocationUncertain && isCompact
@@ -104,11 +116,8 @@ struct PhoneRootView: View {
                 }
         }
         // Measure the container while only the map extends under the safe area.
-        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom.rounded() } action: { inset in
-            guard mapBottomInset != inset else { return }
-            let wasAtSmallDetent = detent == small
-            mapBottomInset = inset
-            if wasAtSmallDetent { detent = small }
+        .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets in
+            mapInsets = insets
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
     }
@@ -126,11 +135,10 @@ struct PhoneRootView: View {
             .sensoryFeedback(.impact, trigger: pinHaptic)
             .sheet(isPresented: $panelPresented) {
                 sheetWithBackground
-                    .presentationDetents(typeSize.isAccessibilitySize ? [.medium, .large] : [small, .medium, .large],
-                                         selection: $detent)
+                    .presentationDetents([small, .medium, expanded], selection: $detent)
                     .presentationDragIndicator(.visible)
                     .presentationContentInteraction(.scrolls)
-                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                    .presentationBackgroundInteraction(.enabled(upThrough: expanded))
                     .interactiveDismissDisabled()
                     .sheet(item: $modal, onDismiss: session.cancelGoHomeDialog) { modal in
                         switch modal {
@@ -167,8 +175,11 @@ struct PhoneRootView: View {
             .onChange(of: session.hasPlayback) { _, playing in
                 if !playing { library.reportLoad(nil) }
             }
-            .onChange(of: typeSize) { _, size in
-                if size.isAccessibilitySize, detent == small { detent = .medium }
+            .onChange(of: small) { previous, current in
+                if detent == previous { detent = current }
+            }
+            .onChange(of: expanded) { previous, current in
+                if detent == previous { detent = current }
             }
             .onOpenURL { url in
                 guard url.isFileURL else { return }
@@ -242,11 +253,13 @@ struct PhoneRootView: View {
         HStack(spacing: 8) {
             Text(session.isConnected ? activityDescription : "No iPhone connected")
                 .font(.subheadline.weight(.semibold))
+                .foregroundStyle(session.isConnected && !session.isLocationUncertain && !session.hasPlayback
+                                 ? ParrotPalette.accent : Color.primary)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if session.hasPlayback { playbackButtons }
         }
-        .frame(height: Self.compactHeaderHeight)
+        .frame(height: compactHeaderHeight)
     }
 
     @ViewBuilder private var tabContent: some View {
@@ -319,7 +332,8 @@ struct PhoneRootView: View {
                         .font(.subheadline.weight(.semibold))
                     Text(activityDescription)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(session.isConnected && !session.isLocationUncertain
+                                         ? ParrotPalette.accent : Color.secondary)
                 }
                 Spacer(minLength: 0)
                 if !session.isConnected {
@@ -355,9 +369,7 @@ struct PhoneRootView: View {
             Button("Stop", systemImage: "stop.fill") { Task { await session.stop() } }
         }
         .labelStyle(.iconOnly)
-        .buttonStyle(.borderedProminent)
-        .buttonBorderShape(.circle)
-        .controlSize(.large)
+        .buttonStyle(ParrotPrimaryButtonStyle(iconOnly: true))
     }
 
     private var activityDescription: String {
@@ -385,7 +397,10 @@ struct PhoneRootView: View {
     }
 
     private var mapControls: some View {
-        VStack(spacing: 8) {
+        let layout = detent == expanded
+            ? AnyLayout(HStackLayout(spacing: 8))
+            : AnyLayout(VStackLayout(spacing: 8))
+        return layout {
             roundButton("Settings", icon: "gearshape") { modal = .settings }
             roundButton("Go home", icon: "house") { session.requestGoHome() }
                 .disabled(!session.canGoHome)
@@ -446,9 +461,9 @@ struct PhoneRootView: View {
     /// Like Apple Maps, a searched place then lands in the middle of the visible map.
     private var coveredBottom: CGFloat {
         guard panelPresented else { return 0 }
-        if isCompact { return Self.compactCoverage }
+        if isCompact { return compactCoverage }
         if detent == .medium { return (mapHeight / 2).rounded() }
-        return (mapHeight * 0.6).rounded()  // large: the map is mostly hidden; keep the point in the strip that's left
+        return expandedHeight + mapInsets.bottom
     }
 
     private func center(on coordinate: Coordinate, distance: Double = 2_100) {
@@ -479,7 +494,7 @@ struct PhoneRootView: View {
         center(on: Coordinate(latitude: 37.7992, longitude: -122.4568), distance: 6_900)
         switch environment["PARROT_DEMO_SCREEN"] {
         case "medium": detent = .medium
-        case "large": detent = .large
+        case "large": detent = expanded
         case "settings":
             detent = .medium
             Task { @MainActor in
@@ -628,6 +643,24 @@ struct PhoneMapControlAppearance: ViewModifier {
     }
 }
 
+struct ParrotPrimaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    var iconOnly = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .foregroundStyle(isEnabled ? Color.white : Color.secondary)
+            .padding(.horizontal, iconOnly ? 0 : 16)
+            .padding(.vertical, 8)
+            .frame(minWidth: iconOnly ? 50 : nil, minHeight: 50)
+            .background(isEnabled ? ParrotPalette.accent : Color.primary.opacity(0.08), in: Capsule())
+            .contentShape(Capsule())
+            .opacity(configuration.isPressed && isEnabled ? 0.85 : 1)
+    }
+}
+
 private struct MapButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
@@ -656,7 +689,7 @@ private struct GoHomeConfirmation: View {
                 Button { Task { await session.confirmGoHome() } } label: {
                     Text("Drive home").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ParrotPrimaryButtonStyle())
                 .disabled(session.goHomePhase != .confirming)
                 Button(role: .destructive) { Task { await session.restore() } } label: {
                     Text("Restore now").frame(maxWidth: .infinity)
