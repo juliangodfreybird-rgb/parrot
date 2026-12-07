@@ -24,17 +24,17 @@ struct PhoneRootView: View {
 
     private static let grabberClearance: CGFloat = 20
     private static let playbackSpacing: CGFloat = 12
-    private static let playbackRowHeight: CGFloat = 50
+    private static let estimatedPlaybackHeaderHeight: CGFloat = 50
     private static let expandedMapClearance: CGFloat = 110
     private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
-    @ScaledMetric(relativeTo: .subheadline) private var accessiblePlaybackRowHeight = 50.0
     @Namespace private var tabSelection
     @State private var tab = PhoneTab.teleport
     @State private var sheetSize = SheetSize.collapsed
     @State private var measuredCollapsedHeight: CGFloat?
+    @State private var measuredPlaybackHeaderHeight: CGFloat?
     @State private var attributionCoverage: CGFloat?
     @State private var showsSheetDetails = false
     @State private var showsCompactPlayback = true
@@ -93,18 +93,16 @@ struct PhoneRootView: View {
         if case let .house(area)? = session.playingAmbient { return area }
         return tab == .house ? draftHouse : nil
     }
-    private var playbackRowHeight: CGFloat {
-        typeSize.isAccessibilitySize
-            ? max(Self.playbackRowHeight, accessiblePlaybackRowHeight)
-            : Self.playbackRowHeight
-    }
     private var collapsedTopPadding: CGFloat {
         Self.grabberClearance + (session.hasPlayback ? Self.playbackSpacing : PhoneTabBar.edgeGap)
     }
     private var collapsedContentHeight: CGFloat {
-        if let measuredCollapsedHeight { return measuredCollapsedHeight }
-        let playbackHeight = session.hasPlayback ? playbackRowHeight + Self.playbackSpacing : 0
-        return collapsedTopPadding + PhoneTabBar.bottomClearance + playbackHeight
+        let baseHeight = collapsedTopPadding + PhoneTabBar.bottomClearance
+        if session.hasPlayback {
+            let headerHeight = measuredPlaybackHeaderHeight ?? Self.estimatedPlaybackHeaderHeight
+            return baseHeight + headerHeight + Self.playbackSpacing
+        }
+        return measuredCollapsedHeight ?? baseHeight
     }
     #if DEBUG
     private static let debugCollapsedAdjust: CGFloat = {
@@ -308,7 +306,10 @@ struct PhoneRootView: View {
             .overlay(alignment: .bottom) {
                 VStack(spacing: Self.playbackSpacing) {
                     if session.hasPlayback {
-                        compactPlaybackRow
+                        statusHeader(showsPlaybackButtons: true)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                measuredPlaybackHeaderHeight = height
+                            }
                             .padding(.horizontal, PhoneTabBar.edgeGap)
                             .visualEffect { content, geometry in
                                 let height = geometry.bounds(of: .named(sheetSpace))?.height ?? collapsed
@@ -340,7 +341,7 @@ struct PhoneRootView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 // The fixed-size stack measures its content independently of the current detent.
                 .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
-                    if measuredCollapsedHeight != height { measuredCollapsedHeight = height }
+                    if !session.hasPlayback { measuredCollapsedHeight = height }
                 }
             }
             .coordinateSpace(.named(sheetSpace))
@@ -369,18 +370,6 @@ struct PhoneRootView: View {
                 }
             }
             .ignoresSafeArea(.container, edges: .bottom)
-    }
-
-    private var compactPlaybackRow: some View {
-        HStack(spacing: 8) {
-            Text(activityDescription)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            playbackButtons
-                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-        }
-        .frame(minHeight: playbackRowHeight)
     }
 
     @ViewBuilder private var tabContent: some View {
@@ -450,30 +439,7 @@ struct PhoneRootView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 10) {
-                Image(systemName: "iphone.gen3")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 35, height: 35)
-                    .foregroundStyle(session.isConnected ? ParrotPalette.accent : ParrotPalette.warning)
-                    .background(.quaternary, in: Circle())
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(session.isConnected ? "This iPhone is ready" : "No iPhone connected")
-                        .font(.subheadline.weight(.semibold))
-                    if let description = tabShowsPlayback ? overridingActivityDescription : activityDescription {
-                        Text(description)
-                            .font(.caption)
-                            .foregroundStyle(session.isConnected && !session.isLocationUncertain
-                                             ? ParrotPalette.accent : Color.secondary)
-                    }
-                }
-                Spacer(minLength: 0)
-                if !session.isConnected {
-                    Button("Setup") { modal = .setup }
-                        .font(.subheadline.weight(.semibold))
-                }
-                if session.hasPlayback, !tabShowsPlayback { playbackButtons }
-            }
+            statusHeader(showsPlaybackButtons: session.hasPlayback && !tabShowsPlayback)
             if let message = session.message {
                 HStack(alignment: .firstTextBaseline) {
                     Label(message, systemImage: "exclamationmark.circle.fill")
@@ -485,6 +451,31 @@ struct PhoneRootView: View {
                 }
                 .foregroundStyle(ParrotPalette.warning)
             }
+        }
+    }
+
+    private func statusHeader(showsPlaybackButtons: Bool) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "iphone.gen3")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 35, height: 35)
+                .foregroundStyle(session.isConnected ? ParrotPalette.accent : ParrotPalette.warning)
+                .background(.quaternary, in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.isConnected ? "This iPhone is ready" : "No iPhone connected")
+                    .font(.subheadline.weight(.semibold))
+                Text(activityDescription)
+                    .font(.caption)
+                    .foregroundStyle(session.isConnected && !session.isLocationUncertain
+                                     ? ParrotPalette.accent : Color.secondary)
+            }
+            Spacer(minLength: 0)
+            if !session.isConnected {
+                Button("Setup") { modal = .setup }
+                    .font(.subheadline.weight(.semibold))
+            }
+            if showsPlaybackButtons { playbackButtons }
         }
     }
 
