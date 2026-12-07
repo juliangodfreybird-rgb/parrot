@@ -8,6 +8,8 @@ struct PlaceSearchPanel: View {
     let prompt: String
     let onChoose: (PlaceResult) -> Void
     let onFocus: () -> Void
+    let isCompact: Bool
+    let showsSheetDetails: Bool
     @Binding var isShowingResults: Bool
 
     @State private var query = ""
@@ -40,6 +42,8 @@ struct PlaceSearchPanel: View {
             }
         }
         .onChange(of: focused) { _, isFocused in if isFocused { onFocus() } }
+        .onChange(of: isCompact) { _, compact in if compact { focused = false } }
+        .onChange(of: showsSheetDetails) { _, visible in if !visible { focused = false } }
         .onChange(of: query) { _, _ in clearResults() }
         .onChange(of: !results.isEmpty || message != nil, initial: true) { _, showingResults in
             if isShowingResults != showingResults { isShowingResults = showingResults }

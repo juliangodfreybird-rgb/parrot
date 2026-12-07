@@ -307,6 +307,43 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(control.setCount == 2)
     }
 
+    @Test @MainActor func padSizingPreservesCompactStickAndDropsSliderWhenNeeded() throws {
+        let compact = try #require(FloatingJoystick.Sizing(width: 180, height: 40, expanded: false, advanced: true))
+        #expect(compact.diameter == 36)
+        #expect(!compact.showsSpeedSlider)
+
+        let narrow = try #require(FloatingJoystick.Sizing(width: 180, height: 180, expanded: false, advanced: true))
+        #expect(narrow.diameter >= 96)
+        #expect(!narrow.showsSpeedSlider)
+        #expect(JoystickMath.magnitude(dx: 1, dy: 1, radius: 0) == 0)
+        #expect(JoystickMath.magnitude(dx: 1, dy: 1, radius: -1) == 0)
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor func losingPadSpaceClearsLockedMovement(losesHeight: Bool) async throws {
+        let (model, _, control) = makeSession()
+        await model.teleport(to: spot)
+        let mounted = FloatingJoystick.Sizing(width: 320, height: 180, expanded: false, advanced: true)
+        try #require(mounted != nil)
+        model.setJoystickActive(mounted != nil)
+        model.setStick(heading: 0, magnitude: 1)
+        model.setLocked(true)
+        model.releaseStick()
+        #expect(model.magnitude == 1)
+        let loop = try #require(model.moveTask)
+
+        let resized = FloatingJoystick.Sizing(width: losesHeight ? 320 : 100,
+                                              height: losesHeight ? 39 : 180, expanded: false, advanced: true)
+        #expect(resized == nil)
+        model.setJoystickActive(resized != nil)
+        #expect(loop.isCancelled)
+        await loop.value
+        await model.tick()
+        #expect(control.setCount == 1)
+        #expect(!model.canMoveStick && !model.isLocked)
+        #expect(model.magnitude == 0 && model.actualSpeed == 0 && model.moveTask == nil)
+    }
+
     @Test @MainActor func tickLoopIsCancelledWhenSessionIsReleased() async throws {
         let loop: Task<Void, Never>
         do {

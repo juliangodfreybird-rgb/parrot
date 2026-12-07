@@ -29,11 +29,13 @@ struct RouteTab: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if !needsRoadsChoice {
+            if !needsRoadsChoice && session.playingRoute == nil {
                 header.padding(.horizontal, 18)
             }
             List {
-                if needsRoadsChoice {
+                if session.playingRoute != nil {
+                    Section { header.phonePlaybackListRow() }
+                } else if needsRoadsChoice {
                     Section { header }
                         .listRowBackground(Color.phoneSheetCard)
                 }

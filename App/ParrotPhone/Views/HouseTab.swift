@@ -31,57 +31,67 @@ struct HouseTab: View {
                          activityLevel: ambient.houseActivityLevel)
     }
 
+    private var playbackBar: some View {
+        AmbientPlaybackBar(session: session, kind: .house, startHint: startHint) {
+            Task { await AmbientGlue.start(.house, ambient: self.ambient, session: session) }
+        }
+    }
+
     var body: some View {
         @Bindable var ambient = ambient
         VStack(spacing: 8) {
-            AmbientPlaybackBar(session: session, kind: .house, startHint: startHint) {
-                Task { await AmbientGlue.start(.house, ambient: self.ambient, session: session) }
+            if session.playingAmbient == nil {
+                playbackBar.padding(.horizontal, 18)
             }
-            .padding(.horizontal, 18)
             List {
-                Section {
-                    Picker("Tool", selection: $ambient.houseTool) {
-                        Text("Outline").tag(HouseTool.outline)
-                        Text("Bedroom").tag(HouseTool.bedroom)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    Text(ambient.houseTool == .bedroom ? "Touch and hold inside the house to place the bedroom"
-                         : "Touch and hold around the house to outline it")
-                        .font(.headline)
-                    Text(outlineHelp).font(.callout).foregroundStyle(.secondary)
-                    if ambient.houseOutlineIsTooBig {
-                        Label(Self.tooBigMessage, systemImage: "exclamationmark.triangle.fill")
-                            .font(.callout).foregroundStyle(ParrotPalette.warning)
-                    }
-                    HStack {
-                        Button {
-                            ambient.undoCorner()
-                        } label: {
-                            Label("Undo last corner", systemImage: "arrow.uturn.backward")
+                if session.playingAmbient != nil {
+                    Section { playbackBar.phonePlaybackListRow() }
+                }
+                Group {
+                    Section {
+                        Picker("Tool", selection: $ambient.houseTool) {
+                            Text("Outline").tag(HouseTool.outline)
+                            Text("Bedroom").tag(HouseTool.bedroom)
                         }
-                        .disabled(ambient.houseOutline.isEmpty)
-                        Spacer()
-                        Button("Clear", role: .destructive) { ambient.clearHouse() }
-                            .disabled(ambient.houseOutline.isEmpty && ambient.bedroom == nil)
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Text(ambient.houseTool == .bedroom ? "Touch and hold inside the house to place the bedroom"
+                             : "Touch and hold around the house to outline it")
+                            .font(.headline)
+                        Text(outlineHelp).font(.callout).foregroundStyle(.secondary)
+                        if ambient.houseOutlineIsTooBig {
+                            Label(Self.tooBigMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout).foregroundStyle(ParrotPalette.warning)
+                        }
+                        HStack {
+                            Button {
+                                ambient.undoCorner()
+                            } label: {
+                                Label("Undo last corner", systemImage: "arrow.uturn.backward")
+                            }
+                            .disabled(ambient.houseOutline.isEmpty)
+                            Spacer()
+                            Button("Clear", role: .destructive) { ambient.clearHouse() }
+                                .disabled(ambient.houseOutline.isEmpty && ambient.bedroom == nil)
+                        }
+                        .buttonStyle(.borderless)
                     }
-                    .buttonStyle(.borderless)
+                    .listRowBackground(Color.phoneSheetCard)
+                    activitySection
+                    bedroomSection
+                    AmbientSavedSection(library: library, kind: .house, items: library.houses,
+                                        current: ambient.houseArea.map(SavedItem.Content.house),
+                                        defaultName: "House, \(Date.now.formatted(date: .abbreviated, time: .omitted))",
+                                        locked: locked) { item in
+                        if case let .house(loaded) = item.content { ambient.load(loaded) }
+                    }
                 }
-                .listRowBackground(Color.phoneSheetCard)
-                activitySection
-                bedroomSection
-                AmbientSavedSection(library: library, kind: .house, items: library.houses,
-                                    current: ambient.houseArea.map(SavedItem.Content.house),
-                                    defaultName: "House, \(Date.now.formatted(date: .abbreviated, time: .omitted))",
-                                    locked: locked) { item in
-                    if case let .house(loaded) = item.content { ambient.load(loaded) }
-                }
+                .disabled(locked)
             }
             .listStyle(.insetGrouped)
             .listSectionSpacing(13)
             .contentMargins(.top, 0, for: .scrollContent)
             .scrollContentBackground(.hidden)
-            .disabled(locked)
             .phoneTabBarScrollClearance()
         }
         .onAppear {

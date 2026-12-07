@@ -4,26 +4,47 @@ import SwiftUI
 struct FloatingJoystick: View {
     @Bindable var session: PhoneSession
     @Binding var expanded: Bool
-    let availableWidth: CGFloat
-    let availableHeight: CGFloat
+    let sizing: Sizing
     @State private var thumb = CGSize.zero
 
-    static let regularDiameter: CGFloat = 128
-    static let expandedDiameter: CGFloat = 230
+    nonisolated static let regularDiameter: CGFloat = 128
+    nonisolated static let expandedDiameter: CGFloat = 230
+
+    struct Sizing {
+        let compact: Bool
+        let padding: CGFloat
+        let controlSize: CGFloat
+        let showsSpeedSlider: Bool
+        let diameter: CGFloat
+
+        init?(width: CGFloat, height: CGFloat, expanded: Bool, advanced: Bool) {
+            guard height >= 40 else { return nil }
+            let compact = height < 109
+            let padding: CGFloat = compact ? 0 : 8
+            let controlSize: CGFloat = compact ? min(44, height) : 44
+            let controlWidth = compact ? 2 * controlSize + 40 : controlSize + 10
+            let desiredDiameter = expanded ? expandedDiameter : (compact ? 36 : regularDiameter)
+            let maxDiameter = min(desiredDiameter, height - 2 * padding)
+            // Preserve the existing compact pad and keep the lock control reachable.
+            let minimumDiameter: CGFloat = compact ? 36 : min(96, maxDiameter)
+            let stickWidth = width - 2 * padding - controlWidth
+            guard stickWidth >= minimumDiameter else { return nil }
+            let showsSpeedSlider = advanced && stickWidth - 96 >= minimumDiameter
+            self.compact = compact
+            self.padding = padding
+            self.controlSize = controlSize
+            self.showsSpeedSlider = showsSpeedSlider
+            diameter = min(maxDiameter, stickWidth - (showsSpeedSlider ? 96 : 0))
+        }
+    }
 
     var body: some View {
-        let compact = availableHeight < 109
-        let padding: CGFloat = compact ? 0 : 8
-        let controlSize = compact ? min(44, availableHeight) : 44
-        let controlWidth = compact ? 2 * controlSize + 40 : controlSize + 10
-        let sliderWidth: CGFloat = session.settings.advancedControls ? 96 : 0
-        let regularDiameter = compact ? 36 : Self.regularDiameter
-        let diameter = min(expanded ? Self.expandedDiameter : regularDiameter, availableHeight - 2 * padding,
-                           availableWidth - 2 * padding - controlWidth - sliderWidth)
+        let compact = sizing.compact
+        let controlSize = sizing.controlSize
         let layout = compact ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 5))
 
         HStack(spacing: compact ? 4 : 10) {
-            stick(diameter: diameter)
+            stick(diameter: sizing.diameter)
                 .overlay(alignment: .topTrailing) {
                     if !compact { expandButton }
                 }
@@ -52,7 +73,7 @@ struct FloatingJoystick: View {
             .font(.body.weight(.semibold))
             .buttonStyle(.plain)
             .foregroundStyle(ParrotPalette.accent)
-            if session.settings.advancedControls {
+            if sizing.showsSpeedSlider {
                 VStack(alignment: .leading, spacing: 4) {
                     if !compact {
                         Text(session.settings.unit.format(metersPerSecond: session.currentSpeed))
@@ -64,7 +85,7 @@ struct FloatingJoystick: View {
                 .frame(width: 86)
             }
         }
-        .padding(padding)
+        .padding(sizing.padding)
         .background {
             RoundedRectangle(cornerRadius: 26)
                 .fill(.regularMaterial)
@@ -97,6 +118,7 @@ struct FloatingJoystick: View {
         .contentShape(Circle())
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { value in
+                guard radius > 0 else { return }
                 let dx = value.location.x - radius
                 let dy = value.location.y - radius
                 let magnitude = JoystickMath.magnitude(dx: dx, dy: dy, radius: radius)

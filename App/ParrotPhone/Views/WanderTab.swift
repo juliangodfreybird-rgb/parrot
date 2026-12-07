@@ -14,60 +14,70 @@ struct WanderTab: View {
         return ambient.wanderStartHint
     }
 
+    private var playbackBar: some View {
+        AmbientPlaybackBar(session: session, kind: .wander, startHint: startHint) {
+            Task { await AmbientGlue.start(.wander, ambient: self.ambient, session: session) }
+        }
+    }
+
     var body: some View {
         @Bindable var ambient = ambient
         VStack(spacing: 8) {
-            AmbientPlaybackBar(session: session, kind: .wander, startHint: startHint) {
-                Task { await AmbientGlue.start(.wander, ambient: self.ambient, session: session) }
+            if session.playingAmbient == nil {
+                playbackBar.padding(.horizontal, 18)
             }
-            .padding(.horizontal, 18)
             List {
-                Section {
-                    Picker("Wander style", selection: $ambient.wanderStyle) {
-                        ForEach(WanderStyleChoice.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    Text(ambient.wanderStyle == .town
-                         ? "Explores the streets like someone out for a walk — uses real roads when allowed."
-                         : "Touch and hold the map to draw a path. Drop a point near another path to join it at either end, then use Finish path to start another.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Picker("How they get around", selection: $ambient.wanderMode) {
-                        ForEach([TravelMode.walk, .bike], id: \.self) { mode in
-                            Label(mode.title, systemImage: mode.icon).tag(mode)
+                if session.playingAmbient != nil {
+                    Section { playbackBar.phonePlaybackListRow() }
+                }
+                Group {
+                    Section {
+                        Picker("Wander style", selection: $ambient.wanderStyle) {
+                            ForEach(WanderStyleChoice.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Text(ambient.wanderStyle == .town
+                             ? "Explores the streets like someone out for a walk — uses real roads when allowed."
+                             : "Touch and hold the map to draw a path. Drop a point near another path to join it at either end, then use Finish path to start another.")
+                            .font(.callout).foregroundStyle(.secondary)
+                        Picker("How they get around", selection: $ambient.wanderMode) {
+                            ForEach([TravelMode.walk, .bike], id: \.self) { mode in
+                                Label(mode.title, systemImage: mode.icon).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        toolSection
+                        if ambient.wanderStyle == .town, ambient.wanderCenter != nil {
+                            Text("© OpenStreetMap contributors").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    toolSection
-                    if ambient.wanderStyle == .town, ambient.wanderCenter != nil {
-                        Text("© OpenStreetMap contributors").font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-                .listRowBackground(Color.phoneSheetCard)
-                radiusSection
-                if ambient.wanderStyle == .park { parkPathsSection }
-                favoritesSection
-                AmbientSavedSection(library: library, kind: .wander, items: library.wanders,
-                                    current: ambient.wanderArea.map(SavedItem.Content.wander),
-                                    defaultName: "Wander, \(Date.now.formatted(date: .abbreviated, time: .omitted))",
-                                    locked: locked) { item in
-                    if case let .wander(loaded) = item.content { ambient.load(loaded) }
-                }
-                if ambient.wanderCenter != nil {
-                    Section {
-                        Button("Clear area", role: .destructive) { ambient.clearWander() }
-                            .buttonStyle(.borderless)
-                    }
                     .listRowBackground(Color.phoneSheetCard)
+                    radiusSection
+                    if ambient.wanderStyle == .park { parkPathsSection }
+                    favoritesSection
+                    AmbientSavedSection(library: library, kind: .wander, items: library.wanders,
+                                        current: ambient.wanderArea.map(SavedItem.Content.wander),
+                                        defaultName: "Wander, \(Date.now.formatted(date: .abbreviated, time: .omitted))",
+                                        locked: locked) { item in
+                        if case let .wander(loaded) = item.content { ambient.load(loaded) }
+                    }
+                    if ambient.wanderCenter != nil {
+                        Section {
+                            Button("Clear area", role: .destructive) { ambient.clearWander() }
+                                .buttonStyle(.borderless)
+                        }
+                        .listRowBackground(Color.phoneSheetCard)
+                    }
                 }
+                .disabled(locked)
             }
             .listStyle(.insetGrouped)
             .listSectionSpacing(13)
             .contentMargins(.top, 0, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
-            .disabled(locked)
             .phoneTabBarScrollClearance()
         }
         .onAppear {

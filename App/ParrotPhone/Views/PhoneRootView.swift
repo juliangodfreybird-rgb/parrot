@@ -166,7 +166,7 @@ struct PhoneRootView: View {
     private var isCompact: Bool { sheetSize == .collapsed }
 
     private var joystickInputActive: Bool {
-        joystickVisible && modal == nil && scenePhase != .background
+        joystickRendered && modal == nil && scenePhase != .background
     }
 
     private var joystickCoveredBottom: CGFloat {
@@ -175,25 +175,34 @@ struct PhoneRootView: View {
         return sheetSize == .expanded ? max(coverage, settledCoveredBottom) : coverage
     }
 
-    private var joystickOverlay: some View {
+    private var joystickExposedHeight: CGFloat {
         let topClearance: CGFloat = sheetSize == .expanded ? 58 : 0
-        let exposedHeight = mapHeight - rootInsets.top - joystickCoveredBottom - topClearance
-        let bottomMargin: CGFloat = exposedHeight >= 128 ? 14 : 6
-        let availableHeight = exposedHeight - bottomMargin
+        return mapHeight - rootInsets.top - joystickCoveredBottom - topClearance
+    }
+
+    private var joystickBottomMargin: CGFloat { joystickExposedHeight >= 128 ? 14 : 6 }
+
+    private var joystickSizing: FloatingJoystick.Sizing? {
+        guard joystickVisible else { return nil }
+        let availableHeight = joystickExposedHeight - joystickBottomMargin
         // Leave room beside the map controls when the pad reaches their vertical span.
         let desiredDiameter = joystickExpanded ? FloatingJoystick.expandedDiameter : FloatingJoystick.regularDiameter
         let desiredHeight = desiredDiameter + 16
         let trailingMargin: CGFloat = sheetSize != .expanded
-            && exposedHeight - bottomMargin - desiredHeight < 324 ? 70 : 16
+            && availableHeight - desiredHeight < 324 ? 70 : 16
         let availableWidth = mapWidth - rootInsets.leading - rootInsets.trailing - 16 - trailingMargin
 
-        return Group {
-            if joystickVisible && availableWidth > 0 && availableHeight >= 40 {
-                FloatingJoystick(session: session, expanded: $joystickExpanded,
-                                 availableWidth: availableWidth, availableHeight: availableHeight)
-                    .padding(.leading, 16)
-                    .padding(.bottom, max(0, joystickCoveredBottom - rootInsets.bottom) + bottomMargin)
-            }
+        return FloatingJoystick.Sizing(width: availableWidth, height: availableHeight,
+                                       expanded: joystickExpanded, advanced: session.settings.advancedControls)
+    }
+
+    private var joystickRendered: Bool { joystickSizing != nil }
+
+    @ViewBuilder private var joystickOverlay: some View {
+        if let sizing = joystickSizing {
+            FloatingJoystick(session: session, expanded: $joystickExpanded, sizing: sizing)
+                .padding(.leading, 16)
+                .padding(.bottom, max(0, joystickCoveredBottom - rootInsets.bottom) + joystickBottomMargin)
         }
     }
 
@@ -245,6 +254,7 @@ struct PhoneRootView: View {
             .onChange(of: joystickInputActive, initial: true) { _, active in
                 session.setJoystickActive(active)
             }
+            .onDisappear { session.setJoystickActive(false) }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 ParrotLog.write(.ui, "Scene phase: \(phase)")
                 session.setBackgrounded(phase == .background)
@@ -304,6 +314,8 @@ struct PhoneRootView: View {
         // This layout includes the bottom safe area outside the detent height.
         let collapsed = smallHeight + rootInsets.bottom
         let medium = attributionLimit
+        let settled = settledCoveredBottom
+        let tracksJoystick = joystickVisible
         let sheetSpace = "PhoneRootView.sheet"
 
         return Color.clear
@@ -315,7 +327,8 @@ struct PhoneRootView: View {
                         .padding(.bottom, 12)
 
                     PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
-                                     onFocus: expandDetails, isShowingResults: $searchShowingResults)
+                                     onFocus: expandDetails, isCompact: isCompact,
+                                     showsSheetDetails: showsSheetDetails, isShowingResults: $searchShowingResults)
                         .id("\(tab.rawValue)-\(searchReset)")
                         .padding(.bottom, searchShowingResults ? 0 : 14)
 
@@ -394,10 +407,14 @@ struct PhoneRootView: View {
                     attributionCoverage = coverage
                 }
             }
-            .onGeometryChange(for: CGFloat.self) { geometry in
-                geometry.size.height.rounded(.up)
+            .onGeometryChange(for: CGFloat?.self) { geometry in
+                guard tracksJoystick else { return nil }
+                // Anchor the steps at the selected detent for exact placement when it settles.
+                let step: CGFloat = 8
+                let steps = ((geometry.size.height - settled) / step).rounded()
+                return settled + steps * step
             } action: { height in
-                measuredSheetHeight = height
+                if measuredSheetHeight != height { measuredSheetHeight = height }
             }
             .ignoresSafeArea(.container, edges: .bottom)
     }
@@ -785,6 +802,14 @@ private struct PhoneTabBar: View {
 }
 
 extension View {
+    func phonePlaybackListRow() -> some View {
+        // Clear the inset-grouped section's rounded top corners while preserving leading alignment.
+        padding(.top, 16)
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+    }
+
     func phoneTabBarScrollClearance() -> some View {
         tabBarScrollEdge
             .contentMargins(.bottom, PhoneTabBar.bottomClearance, for: .scrollContent)
