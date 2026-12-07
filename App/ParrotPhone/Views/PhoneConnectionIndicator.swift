@@ -3,12 +3,12 @@ import SwiftUI
 enum PhoneConnectionIndicatorStatus: Equatable {
     case disconnected, ready, uncertain, active
 
-    init(isConnected: Bool, isLocationUncertain: Bool, isFaking: Bool, hasPlayback: Bool) {
+    init(isConnected: Bool, isLocationUncertain: Bool, isFaking: Bool) {
         if !isConnected {
             self = .disconnected
         } else if isLocationUncertain {
             self = .uncertain
-        } else if isFaking || hasPlayback {
+        } else if isFaking {
             self = .active
         } else {
             self = .ready

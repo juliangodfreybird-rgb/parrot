@@ -69,7 +69,7 @@ final class RemotePairingDiscovery: NSObject, NetServiceBrowserDelegate, NetServ
         }
 
         ownAddresses = Self.localAddresses()
-        ParrotLog.write(.discovery, "Browsing Bonjour; local addresses \(ownAddresses.sorted())")
+        ParrotLog.write(.discovery, "Browsing Bonjour; \(ownAddresses.count) local addresses")
         let browser = NetServiceBrowser()
         browser.delegate = self
         browser.searchForServices(ofType: "_remotepairing._tcp.", inDomain: "local.")
@@ -132,18 +132,18 @@ final class RemotePairingDiscovery: NSObject, NetServiceBrowserDelegate, NetServ
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         services.append(service)
-        ParrotLog.write(.discovery, "Found Bonjour service \(service.name); \(services.count) currently found")
+        ParrotLog.write(.discovery, "Found Bonjour service; \(services.count) currently found")
         service.delegate = self
         service.resolve(withTimeout: 3)
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
-        ParrotLog.write(.discovery, "Bonjour service removed: \(service.name)")
         services.removeAll { $0 == service }
+        ParrotLog.write(.discovery, "Bonjour service removed; \(services.count) remaining")
     }
 
     func netService(_ service: NetService, didNotResolve errorDict: [String: NSNumber]) {
-        ParrotLog.write(.discovery, "Bonjour service \(service.name) failed to resolve (3-second timeout): \(errorDict)", level: .error)
+        ParrotLog.write(.discovery, "Bonjour service failed to resolve (3-second timeout): \(errorDict)", level: .error)
     }
 
     func netServiceDidResolveAddress(_ service: NetService) {
@@ -153,28 +153,28 @@ final class RemotePairingDiscovery: NSObject, NetServiceBrowserDelegate, NetServ
                 raw.baseAddress.flatMap { Self.numericHost($0.assumingMemoryBound(to: sockaddr.self)) }
             }
         }
-        ParrotLog.write(.discovery, "Resolved Bonjour service \(service.name): addresses \(hosts), port \(service.port)")
+        ParrotLog.write(.discovery, "Resolved Bonjour service: \(hosts.count) addresses, port \(service.port)")
         guard let port = UInt16(exactly: service.port), port > 0 else {
-            ParrotLog.write(.discovery, "Bonjour service \(service.name) returned an invalid port", level: .error)
+            ParrotLog.write(.discovery, "Bonjour service returned an invalid port", level: .error)
             return
         }
-        if let host = hosts.first(where: ownAddresses.contains) {
-            ParrotLog.write(.discovery, "Matched Bonjour service \(service.name) on local address \(host)")
+        if hosts.contains(where: ownAddresses.contains) {
+            ParrotLog.write(.discovery, "Matched Bonjour service on a local address")
             matchingPort = port
             return
         }
         // Also accept a service that names this device's ID.
         guard !deviceID.isEmpty else {
-            ParrotLog.write(.discovery, "Bonjour service \(service.name) had no local address match and no device ID was available")
+            ParrotLog.write(.discovery, "Bonjour service had no local address match and no device ID was available")
             return
         }
         let txt = service.txtRecordData().map(NetService.dictionary(fromTXTRecord:)) ?? [:]
         let fields = [service.name] + txt.values.compactMap { String(data: $0, encoding: .utf8) }
         if fields.contains(where: { $0.lowercased() == deviceID }) {
-            ParrotLog.write(.discovery, "Matched Bonjour service \(service.name) by device ID")
+            ParrotLog.write(.discovery, "Matched Bonjour service by device ID")
             matchingPort = port
         } else {
-            ParrotLog.write(.discovery, "Bonjour service \(service.name) matched neither local addresses nor device ID")
+            ParrotLog.write(.discovery, "Bonjour service matched neither local addresses nor device ID")
         }
     }
 }

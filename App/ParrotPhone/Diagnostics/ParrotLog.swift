@@ -38,22 +38,28 @@ enum ParrotLog {
     // Call sites pass operational metadata only. Reject recognizable serialized
     // pairing material if it is accidentally passed to either sink.
     private static let pairingPattern = try! NSRegularExpression(
-        pattern: #"(?i)<\?xml|<plist|bplist00|-----BEGIN |(?:host|root|device)certificate|escrowbag|private[_ -]?key|public[_ -]?key|alt_irk|\b[A-F0-9]{64,}\b|(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={1,2}|\b[0-9A-Za-z_-]{43}\b"#
+        pattern: #"(?i)<\?xml|<plist|bplist00|-----BEGIN |(?:host|root|device)certificate|escrowbag|private[_ -]?key|public[_ -]?key|alt_irk"#
+    )
+    private static let identifierPattern = try! NSRegularExpression(
+        pattern: #"(?i)[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-f0-9]{8}-[a-f0-9]{16}|[a-z0-9+/_-]{20,}={0,2}|[a-f0-9]{16,}"#
     )
     private static let preciseNumber = try! NSRegularExpression(
-        pattern: #"(?<![\d.])[-+]?\d{1,3}\.\d{3,}(?:[eE][+-]?\d+)?(?![\d.])"#
+        pattern: #"(?<![\d.])[-+]?\d+\.\d{4,}(?:[eE][+-]?\d+)?(?!\d)"#
     )
 
     static func safeMessage(_ message: String) -> String? {
         let range = NSRange(message.startIndex..., in: message)
         guard pairingPattern.firstMatch(in: message, range: range) == nil else { return nil }
-        let matches = preciseNumber.matches(in: message, range: range)
-        let rounded = NSMutableString(string: message)
+        let redacted = identifierPattern.stringByReplacingMatches(
+            in: message, range: range, withTemplate: "[redacted]"
+        )
+        let matches = preciseNumber.matches(in: redacted, range: NSRange(redacted.startIndex..., in: redacted))
+        let rounded = NSMutableString(string: redacted)
         for match in matches.reversed() {
             let number = rounded.substring(with: match.range)
             let value = Double(number)
             let replacement = if let value, value.isFinite {
-                String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), value)
+                String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), value)
             } else {
                 "[number omitted]"
             }

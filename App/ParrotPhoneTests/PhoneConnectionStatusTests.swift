@@ -3,16 +3,15 @@ import Testing
 
 struct PhoneConnectionIndicatorStatusTests {
     @Test(arguments: [
-        (false, false, false, false, PhoneConnectionIndicatorStatus.disconnected),
-        (false, true, true, true, .disconnected),
-        (true, false, false, false, .ready),
-        (true, true, true, true, .uncertain),
-        (true, false, true, false, .active),
-        (true, false, false, true, .active)
+        (false, false, false, PhoneConnectionIndicatorStatus.disconnected),
+        (false, true, true, .disconnected),
+        (true, false, false, .ready),
+        (true, true, true, .uncertain),
+        (true, false, true, .active)
     ])
     func mapsSessionState(isConnected: Bool, isLocationUncertain: Bool, isFaking: Bool,
-                          hasPlayback: Bool, expected: PhoneConnectionIndicatorStatus) {
+                          expected: PhoneConnectionIndicatorStatus) {
         #expect(PhoneConnectionIndicatorStatus(isConnected: isConnected, isLocationUncertain: isLocationUncertain,
-                                      isFaking: isFaking, hasPlayback: hasPlayback) == expected)
+                                               isFaking: isFaking) == expected)
     }
 }

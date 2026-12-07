@@ -29,6 +29,8 @@ struct PhoneRootView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var tabSelection
     @State private var tab = PhoneTab.teleport
     @State private var detent = Self.small
     @State private var mapHeight: CGFloat = 800
@@ -88,20 +90,28 @@ struct PhoneRootView: View {
             && !session.hasPlayback && session.goHomePhase == .idle && modal == nil
     }
 
+    private var map: some View {
+        ZStack {
+            PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
+                     favorites: places.favorites, current: session.current,
+                     confirmed: session.isConnected && !session.isLocationUncertain,
+                     onDrop: dropPin, onFavorite: chooseFavorite, coveredBottom: coveredBottom)
+                .ignoresSafeArea()
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { mapHeight = $0 }
+        }
+        // Measure the container while only the map extends under the safe area.
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { mapBottomInset = $0 }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+    }
+
     var body: some View {
-        PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
-                 favorites: places.favorites, current: session.current,
-                 confirmed: session.isConnected && !session.isLocationUncertain,
-                 onDrop: dropPin, onFavorite: chooseFavorite, coveredBottom: coveredBottom)
-            .ignoresSafeArea()
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { mapHeight = $0 }
-            .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { mapBottomInset = $0 }
+        map
             .overlay(alignment: .topTrailing) { mapControls.padding(.top, 8).padding(.trailing, 16) }
             .overlay(alignment: .bottomLeading) {
                 if showsJoystick {
                     FloatingJoystick(session: session)
                         .padding(.leading, 16)
-                        .padding(.bottom, compactCoverage + 14)
+                        .padding(.bottom, Self.smallHeight + 14)
                 }
             }
             .sensoryFeedback(.impact, trigger: pinHaptic)
@@ -145,9 +155,7 @@ struct PhoneRootView: View {
             }
             // Watched here (not in RouteTab) so a change made from any tab re-plans the draft.
             .onChange(of: session.settings.realRoadsChoice) { _, _ in routeDraft.replan() }
-            // Pause/Stop don't fit the small sheet, so open it to medium when playback starts.
             .onChange(of: session.hasPlayback) { _, playing in
-                if playing, detent == Self.small { detent = .medium }
                 if !playing { library.reportLoad(nil) }
             }
             .onChange(of: typeSize) { _, size in
@@ -163,7 +171,7 @@ struct PhoneRootView: View {
             }
             .task {
                 await configureDemo()
-                if typeSize.isAccessibilitySize || session.hasPlayback { expandDetails() }
+                if typeSize.isAccessibilitySize { expandDetails() }
                 panelPresented = true
             }
     }
@@ -184,8 +192,8 @@ struct PhoneRootView: View {
     @ViewBuilder private var sheet: some View {
         if isCompact {
             tabBar
-                .padding(.horizontal, 18)
-                .padding(.top, 20)
+                .padding(.horizontal, 16)
+                .padding(.top, 18)
                 .frame(maxHeight: .infinity, alignment: .top)
         } else {
             VStack(spacing: 0) {
@@ -193,7 +201,7 @@ struct PhoneRootView: View {
                     header
                     tabBar
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 16)
                 .padding(.top, 22)
                 .padding(.bottom, 12)
 
@@ -257,31 +265,54 @@ struct PhoneRootView: View {
         HStack(spacing: 3) {
             ForEach(PhoneTab.allCases, id: \.self) { item in
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { tab = item }
+                    tab = item
                 } label: {
                     VStack(spacing: 4) {
                         Image(systemName: item.symbol).font(.system(size: 17, weight: .semibold))
-                        Text(item.rawValue).font(.caption.weight(.semibold))
+                        Text(item.rawValue).font(.caption2.weight(.semibold))
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity, minHeight: 48)
-                    .foregroundStyle(tab == item ? ParrotPalette.accent : Color.secondary)
+                    .foregroundStyle(tab == item ? ParrotPalette.accent : Color.primary)
                     .background {
                         if tab == item {
-                            RoundedRectangle(cornerRadius: 11).fill(ParrotPalette.accent.opacity(0.13))
+                            Capsule()
+                                .fill(Color.primary.opacity(0.09))
+                                .matchedGeometryEffect(id: "selection", in: tabSelection)
+                                .transition(.identity)
                         }
                     }
-                    .contentShape(Rectangle())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(item.rawValue)
                 .accessibilityAddTraits(tab == item ? .isSelected : [])
             }
-            if isCompact { compactConnectionStatus }
+            if isCompact {
+                if session.hasPlayback { playbackButtons(controlSize: .regular, spacing: 3) }
+                compactConnectionStatus
+            }
         }
-        .padding(3)
-        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
+        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84), value: tab)
+        .padding(5)
+        .background {
+            Group {
+                if #available(iOS 26, *) {
+                    Capsule()
+                        .fill(.clear)
+                        .glassEffect(.regular, in: Capsule())
+                } else {
+                    Capsule().fill(.regularMaterial)
+                }
+            }
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Location mode")
     }
@@ -291,8 +322,7 @@ struct PhoneRootView: View {
             status: PhoneConnectionIndicatorStatus(
                 isConnected: session.isConnected,
                 isLocationUncertain: session.isLocationUncertain,
-                isFaking: session.isFaking,
-                hasPlayback: session.hasPlayback
+                isFaking: session.isFaking
             ),
             onSetup: { modal = .setup }
         )
@@ -319,7 +349,7 @@ struct PhoneRootView: View {
                     Button("Setup") { modal = .setup }
                         .font(.subheadline.weight(.semibold))
                 }
-                if session.hasPlayback { playbackButtons }
+                if session.hasPlayback { playbackButtons(controlSize: .large, spacing: 8) }
             }
             if let message = session.message {
                 HStack(alignment: .firstTextBaseline) {
@@ -335,8 +365,8 @@ struct PhoneRootView: View {
         }
     }
 
-    private var playbackButtons: some View {
-        HStack(spacing: 8) {
+    private func playbackButtons(controlSize: ControlSize, spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
             switch session.state {
             case .paused:
                 Button("Resume", systemImage: "play.fill") { Task { await session.resume() } }
@@ -350,7 +380,7 @@ struct PhoneRootView: View {
         .labelStyle(.iconOnly)
         .buttonStyle(.borderedProminent)
         .buttonBorderShape(.circle)
-        .controlSize(.large)
+        .controlSize(controlSize)
     }
 
     private var activityDescription: String {

@@ -57,8 +57,29 @@ final class ParrotLogTests: XCTestCase {
         XCTAssertEqual(try file.size(), 0)
         let data = try file.snapshot(header: "Test header")
         XCTAssertEqual(String(decoding: data, as: UTF8.self), "Test header\n\n")
-        XCTAssertEqual(ParrotLog.safeMessage("37.80051, -122.45872 via 10.7.0.1"),
-                       "37.80, -122.46 via 10.7.0.1")
+    }
+
+    func testPreciseDecimalsAreRoundedBeforePunctuation() {
+        XCTAssertEqual(ParrotLog.safeMessage("Fix at 37.774901. Retry (-122.45872), via 10.7.0.1."),
+                       "Fix at 37.775. Retry (-122.459), via 10.7.0.1.")
+        XCTAssertEqual(ParrotLog.safeMessage("Offsets: +0.12349, 0.123, 1234.56789!"),
+                       "Offsets: 0.123, 0.123, 1234.568!")
+    }
+
+    func testIdentifiersAreRedactedWithoutDroppingErrorDetails() {
+        for identifier in [
+            "0123456789aBcDeF",
+            String(repeating: "ab", count: 32),
+            "d80fae91-ec31-4cf8-a60e-267b66bcdef0",
+            "QWxhZGRpbjpvcGVuIHNl",
+            "QWxhZGRpbjpvcGVuIHNl+/8=",
+            "QWxhZGRpbjpvcGVuIHNl-_8",
+            "00008140-000A1B2C3D4E5F60",
+        ] {
+            XCTAssertEqual(ParrotLog.safeMessage("Tunnel failed for (\(identifier)): connection refused"),
+                           "Tunnel failed for ([redacted]): connection refused")
+        }
+        XCTAssertEqual(ParrotLog.safeMessage("Tunnel error 0123456789abcde"), "Tunnel error 0123456789abcde")
     }
 
     private func makeLog(capacity: Int = 512 * 1024) -> (LogFile, URL) {
