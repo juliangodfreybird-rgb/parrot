@@ -35,7 +35,9 @@ struct PhoneRootView: View {
     @State private var tab = PhoneTab.teleport
     @State private var sheetSize = SheetSize.collapsed
     @State private var measuredCollapsedHeight: CGFloat?
-    @State private var sheetHeight: CGFloat?
+    @State private var attributionCoverage: CGFloat?
+    @State private var showsSheetDetails = false
+    @State private var showsCompactPlayback = true
     @State private var mapHeight: CGFloat = 800
     @State private var mapWidth: CGFloat = 0
     @State private var mapScalePerCameraMeter: Double?
@@ -132,15 +134,18 @@ struct PhoneRootView: View {
         max(mediumHeight + 1, mapHeight - rootInsets.top - rootInsets.bottom - Self.expandedMapClearance)
     }
     private var expanded: PresentationDetent { .height(expandedHeight) }
-    private var sheetContentProgress: Double {
-        guard !isCompact else { return 0 }
-        guard let sheetHeight else { return 1 }
-        // The measured sheet extends through the bottom safe area.
-        let renderedCollapsedHeight = smallHeight + rootInsets.bottom
-        let fadeStart = renderedCollapsedHeight + 4
-        let fadeDistance = max(1, attributionLimit - fadeStart)
-        return Double(min(1, max(0, (sheetHeight - fadeStart) / fadeDistance)))
+    private nonisolated static func detailOpacity(height: CGFloat, collapsed: CGFloat, medium: CGFloat) -> Double {
+        let travel = max(1, 0.35 * (medium - collapsed))
+        let progress = Double(min(1, max(0, (height - collapsed) / travel)))
+        return progress * progress * (3 - 2 * progress)
     }
+
+    private nonisolated static func compactPlaybackOpacity(height: CGFloat, collapsed: CGFloat, medium: CGFloat) -> Double {
+        let fadeStart = collapsed + 4
+        let progress = Double(max(0, (height - fadeStart) / max(1, medium - fadeStart)))
+        return max(0, 1 - 2 * progress)
+    }
+
     private var selectedDetent: Binding<PresentationDetent> {
         Binding {
             switch sheetSize {
@@ -273,9 +278,10 @@ struct PhoneRootView: View {
     }
 
     private var sheet: some View {
-        let progress = sheetContentProgress
-        let showsDetails = progress > 0.01
-        let showsCompactPlayback = progress < 0.5
+        // This layout includes the bottom safe area outside the detent height.
+        let collapsed = smallHeight + rootInsets.bottom
+        let medium = attributionLimit
+        let sheetSpace = "PhoneRootView.sheet"
 
         return Color.clear
             .overlay(alignment: .top) {
@@ -292,9 +298,11 @@ struct PhoneRootView: View {
 
                     if !searchShowingResults { tabContent }
                 }
-                .opacity(progress)
-                .allowsHitTesting(showsDetails)
-                .accessibilityHidden(!showsDetails)
+                .allowsHitTesting(showsSheetDetails)
+                .accessibilityHidden(!showsSheetDetails)
+            }
+            .visualEffect { content, geometry in
+                content.opacity(Self.detailOpacity(height: geometry.size.height, collapsed: collapsed, medium: medium))
             }
             .clipped()
             .overlay(alignment: .bottom) {
@@ -302,7 +310,10 @@ struct PhoneRootView: View {
                     if session.hasPlayback {
                         compactPlaybackRow
                             .padding(.horizontal, PhoneTabBar.edgeGap)
-                            .opacity(max(0, 1 - 2 * progress))
+                            .visualEffect { content, geometry in
+                                let height = geometry.bounds(of: .named(sheetSpace))?.height ?? collapsed
+                                return content.opacity(Self.compactPlaybackOpacity(height: height, collapsed: collapsed, medium: medium))
+                            }
                             .allowsHitTesting(showsCompactPlayback)
                             .accessibilityHidden(!showsCompactPlayback)
                     }
@@ -317,7 +328,10 @@ struct PhoneRootView: View {
                                     .init(color: background, location: 0.25),
                                     .init(color: background, location: 1)
                                 ], startPoint: .top, endPoint: .bottom)
-                                .opacity(progress)
+                                .visualEffect { content, geometry in
+                                    let height = geometry.bounds(of: .named(sheetSpace))?.height ?? collapsed
+                                    return content.opacity(Self.detailOpacity(height: height, collapsed: collapsed, medium: medium))
+                                }
                                 .allowsHitTesting(false)
                             }
                         }
@@ -329,8 +343,30 @@ struct PhoneRootView: View {
                     if measuredCollapsedHeight != height { measuredCollapsedHeight = height }
                 }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
-                if sheetHeight != height { sheetHeight = height }
+            .coordinateSpace(.named(sheetSpace))
+            .onGeometryChange(for: Bool.self) { geometry in
+                Self.detailOpacity(height: geometry.size.height, collapsed: collapsed, medium: medium) > 0.01
+            } action: { visible in
+                showsSheetDetails = visible
+            }
+            .onGeometryChange(for: Bool.self) { geometry in
+                Self.compactPlaybackOpacity(height: geometry.size.height, collapsed: collapsed, medium: medium) > 0
+            } action: { visible in
+                showsCompactPlayback = visible
+            }
+            .onGeometryChange(for: CGFloat.self) { geometry in
+                // Anchor the steps at the collapsed detent and snap to the cap near medium.
+                let step: CGFloat = 8
+                let height = geometry.size.height
+                if height >= medium - step / 2 && height > collapsed { return medium }
+                let steps = (max(0, height - collapsed) / step).rounded()
+                return min(collapsed + steps * step, medium)
+            } action: { coverage in
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    attributionCoverage = coverage
+                }
             }
             .ignoresSafeArea(.container, edges: .bottom)
     }
@@ -546,7 +582,7 @@ struct PhoneRootView: View {
 
     private var liveCoveredBottom: CGFloat {
         guard panelPresented else { return 0 }
-        return min(sheetHeight ?? settledCoveredBottom, attributionLimit)
+        return min(attributionCoverage ?? settledCoveredBottom, attributionLimit)
     }
 
     private var settledCoveredBottom: CGFloat {
