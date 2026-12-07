@@ -23,13 +23,15 @@ struct PhoneRootView: View {
     let search: any PlaceSearching
 
     // A custom height excludes the bottom safe area (typically 34 pt on iPhones).
-    private static let smallHeight: CGFloat = 76
+    private static let compactHeaderTopPadding: CGFloat = 18
+    private static let compactHeaderHeight: CGFloat = 48
+    private static let smallHeight = compactHeaderTopPadding + compactHeaderHeight
+        + PhoneTabBar.height + PhoneTabBar.bottomPadding
     private static let small = PresentationDetent.height(smallHeight)
     private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var tabSelection
     @State private var tab = PhoneTab.teleport
     @State private var detent = Self.small
@@ -189,45 +191,56 @@ struct PhoneRootView: View {
         }
     }
 
-    @ViewBuilder private var sheet: some View {
-        if isCompact {
-            tabBar
-                .padding(.horizontal, 16)
-                .padding(.top, 18)
-                .frame(maxHeight: .infinity, alignment: .top)
-        } else {
-            VStack(spacing: 0) {
-                VStack(spacing: 13) {
-                    header
-                    tabBar
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 22)
-                .padding(.bottom, 12)
+    private var sheet: some View {
+        VStack(spacing: 0) {
+            if isCompact {
+                compactHeader
+                    .padding(.horizontal, 16)
+                    .padding(.top, Self.compactHeaderTopPadding)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .safeAreaInset(edge: .bottom, spacing: 0) { tabBar.insetContent }
+                    .padding(.bottom, PhoneTabBar.bottomPadding)
+            } else {
+                header
+                    .padding(.horizontal, 16)
+                    .padding(.top, 22)
+                    .padding(.bottom, 12)
 
                 PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
-                                 onFocus: expandDetails, isShowingResults: $searchShowingResults)
+                                 onFocus: expandDetails, isShowingResults: $searchShowingResults,
+                                 tabBar: tabBar)
                     .id("\(tab.rawValue)-\(searchReset)")
                     .padding(.bottom, searchShowingResults ? 0 : 14)
 
                 if !searchShowingResults { tabContent }
             }
-            .frame(maxHeight: .infinity, alignment: .top)
         }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private var compactHeader: some View {
+        HStack(spacing: 8) {
+            Text(session.isConnected ? activityDescription : "No iPhone connected")
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if session.hasPlayback { playbackButtons }
+        }
+        .frame(height: Self.compactHeaderHeight)
     }
 
     @ViewBuilder private var tabContent: some View {
-            switch tab {
-            case .teleport:
-                TeleportTab(session: session, places: places, pin: pin,
-                            showsDetails: true, onChoose: selectPlace)
-            case .route:
-                RouteTab(session: session, library: library, draft: routeDraft)
-            case .wander:
-                WanderTab(session: session, ambient: ambient, library: library, area: $draftWander)
-            case .house:
-                HouseTab(session: session, ambient: ambient, library: library, area: $draftHouse)
-            }
+        switch tab {
+        case .teleport:
+            TeleportTab(session: session, places: places, pin: pin,
+                        showsDetails: true, onChoose: selectPlace, tabBar: tabBar)
+        case .route:
+            RouteTab(session: session, library: library, draft: routeDraft, tabBar: tabBar)
+        case .wander:
+            WanderTab(session: session, ambient: ambient, library: library, area: $draftWander, tabBar: tabBar)
+        case .house:
+            HouseTab(session: session, ambient: ambient, library: library, area: $draftHouse, tabBar: tabBar)
+        }
     }
 
     private var searchPrompt: String {
@@ -261,63 +274,11 @@ struct PhoneRootView: View {
         center(on: place.coordinate, distance: tab == .house ? 600 : 2_100)
     }
 
-    private var tabBar: some View {
-        HStack(spacing: 3) {
-            ForEach(PhoneTab.allCases, id: \.self) { item in
-                Button {
-                    tab = item
-                } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: item.symbol).font(.system(size: 17, weight: .semibold))
-                        Text(item.rawValue).font(.caption2.weight(.semibold))
-                    }
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .frame(maxWidth: .infinity, minHeight: 48)
-                    .foregroundStyle(tab == item ? ParrotPalette.accent : Color.primary)
-                    .background {
-                        if tab == item {
-                            Capsule()
-                                .fill(Color.primary.opacity(0.09))
-                                .matchedGeometryEffect(id: "selection", in: tabSelection)
-                                .transition(.identity)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.rawValue)
-                .accessibilityAddTraits(tab == item ? .isSelected : [])
-            }
-            if isCompact {
-                if session.hasPlayback { playbackButtons(controlSize: .regular, spacing: 3) }
-                compactConnectionStatus
-            }
-        }
-        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84), value: tab)
-        .padding(5)
-        .background {
-            Group {
-                if #available(iOS 26, *) {
-                    Capsule()
-                        .fill(.clear)
-                        .glassEffect(.regular, in: Capsule())
-                } else {
-                    Capsule().fill(.regularMaterial)
-                }
-            }
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Location mode")
+    private var tabBar: PhoneTabBar {
+        PhoneTabBar(tab: $tab, selection: tabSelection)
     }
 
-    private var compactConnectionStatus: some View {
+    private var connectionStatus: some View {
         PhoneConnectionIndicator(
             status: PhoneConnectionIndicatorStatus(
                 isConnected: session.isConnected,
@@ -349,7 +310,7 @@ struct PhoneRootView: View {
                     Button("Setup") { modal = .setup }
                         .font(.subheadline.weight(.semibold))
                 }
-                if session.hasPlayback { playbackButtons(controlSize: .large, spacing: 8) }
+                if session.hasPlayback { playbackButtons }
             }
             if let message = session.message {
                 HStack(alignment: .firstTextBaseline) {
@@ -365,8 +326,8 @@ struct PhoneRootView: View {
         }
     }
 
-    private func playbackButtons(controlSize: ControlSize, spacing: CGFloat) -> some View {
-        HStack(spacing: spacing) {
+    private var playbackButtons: some View {
+        HStack(spacing: 8) {
             switch session.state {
             case .paused:
                 Button("Resume", systemImage: "play.fill") { Task { await session.resume() } }
@@ -380,7 +341,7 @@ struct PhoneRootView: View {
         .labelStyle(.iconOnly)
         .buttonStyle(.borderedProminent)
         .buttonBorderShape(.circle)
-        .controlSize(controlSize)
+        .controlSize(.large)
     }
 
     private var activityDescription: String {
@@ -419,17 +380,14 @@ struct PhoneRootView: View {
             roundButton("Center on current spot", icon: "location") {
                 center(on: session.current ?? pin?.coordinate ?? Self.initialCenter)
             }
+            connectionStatus
         }
     }
 
     private func roundButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 19, weight: .semibold))
-                .frame(width: 46, height: 46)
-                .background(.regularMaterial, in: Circle())
-                .overlay { Circle().strokeBorder(.white.opacity(0.4), lineWidth: 1) }
-                .shadow(color: .black.opacity(0.13), radius: 6, y: 2)
+                .modifier(PhoneMapControlAppearance())
         }
         .buttonStyle(MapButtonStyle())
         .accessibilityLabel(title)
@@ -488,7 +446,7 @@ struct PhoneRootView: View {
         let environment = ProcessInfo.processInfo.environment
         // Hosted XCTest uses the simulated control but should start with an empty session.
         guard environment["PARROT_DEMO"] == "1", environment["XCTestConfigurationFilePath"] == nil,
-              environment["PARROT_DEMO_SCREEN"] != nil else { return }
+              environment["PARROT_DEMO_SCREEN"] != nil || environment["PARROT_DEMO_TAB"] != nil else { return }
         func place(_ name: String, _ latitude: Double, _ longitude: Double) -> PlaceResult {
             PlaceResult(name: name, subtitle: "", coordinate: Coordinate(latitude: latitude, longitude: longitude))
         }
@@ -514,17 +472,20 @@ struct PhoneRootView: View {
             }
         default: break
         }
-        // Debug screenshots of the other tabs: PARROT_DEMO_TAB=route|wander|house
+        // Select a tab or seed playback for debug screenshots.
         switch environment["PARROT_DEMO_TAB"] {
-        case "playing":  // debug: a driving route already playing, Advanced on, so the live HUD shows
+        case "playing":
             tab = .route
             session.settings.advancedControls = true
-            session.settings.followRealRoads = true
+            session.settings.followRealRoads = false
             routeDraft.mode = .drive
             routeDraft.add(crissy.coordinate, name: crissy.name)
             routeDraft.add(palace.coordinate, name: palace.name)
-            await routeDraft.waitForPlanning()
-            if let route = routeDraft.plannedRoute {
+            // Use a deterministic route for playback even if the draft replans after
+            // the road preference changes or the simulator has no network.
+            if let route = try? await session.planRoute(
+                mode: .drive, waypoints: [crissy.coordinate, palace.coordinate]
+            ) {
                 await session.start(route: route, settings: routeDraft.movement)
             }
         case "search":
@@ -547,6 +508,123 @@ struct PhoneRootView: View {
         default: break
         }
         #endif
+    }
+}
+
+struct PhoneTabBar: View {
+    private static let itemHeight: CGFloat = 48
+    private static let padding: CGFloat = 5
+    static let height = itemHeight + 2 * padding
+    static let bottomPadding: CGFloat = 6
+
+    @Binding var tab: PhoneTab
+    let selection: Namespace.ID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var insetContent: some View { padding(.horizontal, 16) }
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(PhoneTab.allCases, id: \.self) { item in
+                Button {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84)) {
+                        tab = item
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: item.symbol).font(.system(size: 17, weight: .semibold))
+                        Text(item.rawValue).font(.caption2.weight(.semibold))
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, minHeight: Self.itemHeight)
+                    .foregroundStyle(tab == item ? ParrotPalette.accent : Color.primary)
+                    .background {
+                        if tab == item {
+                            Capsule()
+                                .fill(Color.gray.opacity(0.23))
+                                .matchedGeometryEffect(id: "selection", in: selection)
+                                .transition(.identity)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.rawValue)
+                .accessibilityAddTraits(tab == item ? .isSelected : [])
+            }
+        }
+        .padding(Self.padding)
+        .background {
+            Group {
+                if #available(iOS 26, *) {
+                    Capsule()
+                        .fill(.clear)
+                        .glassEffect(.regular, in: Capsule())
+                } else {
+                    Capsule().fill(.regularMaterial)
+                }
+            }
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Location mode")
+    }
+}
+
+extension View {
+    @ViewBuilder func phoneTabBarInset(_ tabBar: PhoneTabBar) -> some View {
+        tabBarScrollEdge
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                tabBar.insetContent
+                    .background {
+                        if #unavailable(iOS 26) {
+                            let background = Color(uiColor: .systemGroupedBackground)
+                            LinearGradient(stops: [
+                                .init(color: background.opacity(0), location: 0),
+                                .init(color: background, location: 0.25),
+                                .init(color: background, location: 1)
+                            ], startPoint: .top, endPoint: .bottom)
+                            .allowsHitTesting(false)
+                        }
+                    }
+            }
+            // The scroll view can extend under the inset, but stops above the bottom gap.
+            .clipped()
+            .padding(.bottom, PhoneTabBar.bottomPadding)
+    }
+
+    @ViewBuilder private var tabBarScrollEdge: some View {
+        if #available(iOS 26, *) {
+            scrollEdgeEffectStyle(.soft, for: .bottom)
+        } else {
+            self
+        }
+    }
+}
+
+struct PhoneMapControlAppearance: ViewModifier {
+    var fill: Color? = nil
+
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 19, weight: .semibold))
+            .frame(width: 46, height: 46)
+            .background {
+                if let fill {
+                    Circle().fill(fill)
+                } else {
+                    Circle().fill(.regularMaterial)
+                }
+            }
+            .overlay { Circle().strokeBorder(.white.opacity(0.4), lineWidth: 1) }
+            .shadow(color: .black.opacity(0.13), radius: 6, y: 2)
+            .contentShape(Circle())
     }
 }
 

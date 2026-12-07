@@ -8,6 +8,9 @@ struct SettingsView: View {
 
     @State private var logSize: Int?
     @State private var diagnosticsError: String?
+    @State private var updatingImage = false
+    @State private var imageProgress = 0.0
+    @State private var imageMessage: String?
 
     private var version: String {
         let info = Bundle.main.infoDictionary
@@ -41,6 +44,19 @@ struct SettingsView: View {
                 Section("iPhone connection") {
                     NavigationLink { SetupView(model: model) } label: {
                         LabeledContent("Setup", value: model.isConnected ? "Ready" : "Not finished")
+                    }
+                }
+                Section("Developer disk image") {
+                    Button("Re-download developer disk image") { updateImage(redownload: true) }
+                        .disabled(updatingImage)
+                    Button("Delete downloaded image", role: .destructive) { updateImage(redownload: false) }
+                        .disabled(updatingImage)
+                    if updatingImage {
+                        ProgressView(value: imageProgress) {
+                            Text(imageMessage ?? "Updating developer disk image…")
+                        }
+                    } else if let imageMessage {
+                        Text(imageMessage).foregroundStyle(.secondary)
                     }
                 }
                 Section("Diagnostics") {
@@ -84,6 +100,28 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+
+    private func updateImage(redownload: Bool) {
+        updatingImage = true
+        imageProgress = 0
+        imageMessage = redownload ? "Downloading developer disk image…" : "Deleting downloaded image…"
+        Task {
+            defer { updatingImage = false }
+            do {
+                if redownload {
+                    try await model.control.redownloadDeveloperImage { fraction in
+                        await MainActor.run { imageProgress = fraction }
+                    }
+                    imageMessage = "Developer disk image downloaded."
+                } else {
+                    try await model.control.deleteDeveloperImage()
+                    imageMessage = "Downloaded image deleted."
+                }
+            } catch {
+                imageMessage = error.localizedDescription
+            }
         }
     }
 

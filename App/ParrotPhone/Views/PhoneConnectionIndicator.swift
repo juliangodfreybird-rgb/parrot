@@ -51,17 +51,7 @@ struct PhoneConnectionIndicator: View {
 
     private var icon: some View {
         Image(systemName: status == .disconnected ? "iphone.slash" : "iphone.gen3")
-            .font(.system(size: 17, weight: .semibold))
             .foregroundStyle(status == .active ? .white : status.tint)
-            .frame(width: 32, height: 32)
-            .background {
-                if status == .active {
-                    RoundedRectangle(cornerRadius: 9)
-                        .fill(status.tint)
-                        .shadow(color: status.tint.opacity(0.35), radius: 4)
-                }
-            }
-            .frame(width: 48, height: 48)
-            .contentShape(Rectangle())
+            .modifier(PhoneMapControlAppearance(fill: status == .active ? status.tint : nil))
     }
 }

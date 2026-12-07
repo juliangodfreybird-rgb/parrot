@@ -6,6 +6,7 @@ struct WanderTab: View {
     let ambient: AmbientModel
     let library: LibraryModel
     @Binding var area: WanderArea?
+    let tabBar: PhoneTabBar
 
     private var locked: Bool { AmbientGlue.isBusy(session) }
 
@@ -68,6 +69,7 @@ struct WanderTab: View {
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .disabled(locked)
+            .phoneTabBarInset(tabBar)
         }
         .onAppear {
             AmbientGlue.wireLoading(ambient: ambient, library: library, session: session)

@@ -16,7 +16,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
 
     var developerModeEnabled: Bool? {
         switch linkStatus {
-        case .ready, .mountingImage: true
+        case .ready, .mountingImage, .downloadingImage: true
         case .needsDeveloperMode: false
         default: nil
         }
@@ -67,6 +67,16 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
             if !needsRestore { _ = await refreshPairing() }
             return await link.status == .ready ? .ready : .notConnected
         }
+    }
+
+    func redownloadDeveloperImage(progress: @escaping DDIDownloader.Progress) async throws {
+        try await withOperation {
+            try await DDIDownloader.shared.download(force: true, progress: progress)
+        }
+    }
+
+    func deleteDeveloperImage() async throws {
+        try await withOperation { try await DDIDownloader.shared.delete() }
     }
 
     private func refreshPairing() async -> Bool {

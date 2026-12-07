@@ -1,7 +1,7 @@
 import ParrotCore
 import SwiftUI
 
-/// The search bar under the tab bar, shared by every tab. Search places or type "lat, lon".
+/// The search bar shared by every tab. Search places or type "lat, lon".
 /// While results (or a message) are showing, `isShowingResults` is true and the root hides the tab's content.
 struct PlaceSearchPanel: View {
     let search: any PlaceSearching
@@ -9,6 +9,7 @@ struct PlaceSearchPanel: View {
     let onChoose: (PlaceResult) -> Void
     let onFocus: () -> Void
     @Binding var isShowingResults: Bool
+    let tabBar: PhoneTabBar
 
     @State private var query = ""
     @State private var results: [PlaceResult] = []
@@ -36,6 +37,7 @@ struct PlaceSearchPanel: View {
                 .contentMargins(.top, 6, for: .scrollContent)
                 .scrollContentBackground(.hidden)
                 .scrollDismissesKeyboard(.interactively)
+                .phoneTabBarInset(tabBar)
             }
         }
         .onChange(of: focused) { _, isFocused in if isFocused { onFocus() } }

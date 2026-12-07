@@ -107,10 +107,10 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
 
     func mountDeveloperImage() throws(DeviceLinkError) {
         ParrotLog.write(.ddi, "Loading local DDI files for personalized mount")
-        let directory = URL.documentsDirectory.appending(path: "DDI", directoryHint: .isDirectory)
-        guard let image = read("DeveloperDiskImage.dmg", in: directory),
-              let trustCache = read("DeveloperDiskImage.dmg.trustcache", in: directory),
-              let manifest = read("BuildManifest.plist", in: directory) else { throw .imageUnavailable }
+        let directory = DDIDownloader.directory
+        guard let image = read(DDIDownloader.imageName, in: directory),
+              let trustCache = read(DDIDownloader.trustCacheName, in: directory),
+              let manifest = read(DDIDownloader.manifestName, in: directory) else { throw .imageUnavailable }
 
         guard let pairingForMount else { throw .imageUnavailable }
         let chipID = try uniqueChipID()

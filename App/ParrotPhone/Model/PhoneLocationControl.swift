@@ -14,6 +14,8 @@ protocol PhoneLocationControl: AnyObject {
     func clear() async throws
     func resendTick(at coordinate: Coordinate) async throws
     func testConnection() async -> PhoneConnectionStatus
+    func redownloadDeveloperImage(progress: @escaping DDIDownloader.Progress) async throws
+    func deleteDeveloperImage() async throws
 }
 
 extension PhoneLocationControl {
@@ -27,6 +29,14 @@ extension PhoneLocationControl {
     }
 
     func testConnection() async -> PhoneConnectionStatus { status }
+
+    func redownloadDeveloperImage(progress: @escaping DDIDownloader.Progress) async throws {
+        try await DDIDownloader.shared.download(force: true, progress: progress)
+    }
+
+    func deleteDeveloperImage() async throws {
+        try await DDIDownloader.shared.delete()
+    }
 }
 
 @MainActor

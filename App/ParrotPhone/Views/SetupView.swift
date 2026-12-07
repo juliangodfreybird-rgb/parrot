@@ -55,7 +55,7 @@ struct SetupView: View {
             }
             section(4, title: "Test the connection", complete: testResult == .ready && model.isConnected) {
                 if isTesting {
-                    ProgressView("Testing this iPhone…")
+                    ProgressView(model.control.setupMessage ?? "Testing this iPhone…")
                 } else if testResult == .ready, model.isConnected {
                     Text("Parrot is ready to change this iPhone’s location.")
                 } else if let message = model.control.setupMessage, testResult != nil {
@@ -66,6 +66,9 @@ struct SetupView: View {
                     Text("Check that Parrot can connect to this iPhone.")
                         .foregroundStyle(.secondary)
                 }
+                Text("Parrot downloads Apple’s developer disk image (about 20 MB) from GitHub the first time it’s needed.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 Button("Test connection") {
                     isTesting = true
                 }

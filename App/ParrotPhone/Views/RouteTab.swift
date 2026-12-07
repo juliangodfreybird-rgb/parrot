@@ -6,6 +6,7 @@ struct RouteTab: View {
     let library: LibraryModel
 
     let draft: PhoneRouteDraft
+    let tabBar: PhoneTabBar
     @State private var editMode: EditMode = .inactive
 
     /// The draft is owned by PhoneRootView so it survives switching tabs.
@@ -48,6 +49,7 @@ struct RouteTab: View {
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .environment(\.editMode, $editMode)
+            .phoneTabBarInset(tabBar)
         }
     }
 

@@ -6,6 +6,7 @@ enum DeviceLinkStatus: Equatable, Sendable {
     case needsVPN
     case needsPairing
     case needsDeveloperMode
+    case downloadingImage(Int)
     case mountingImage
     case ready
     case error(String)
@@ -16,6 +17,7 @@ enum DeviceLinkStatus: Equatable, Sendable {
         case .needsVPN: DeviceLinkError.needsVPN.localizedDescription
         case .needsPairing: DeviceLinkError.needsPairing.localizedDescription
         case .needsDeveloperMode: DeviceLinkError.needsDeveloperMode.localizedDescription
+        case .downloadingImage(let percent): "Downloading developer disk image… \(percent)%"
         case .mountingImage: "Mounting the developer disk image…"
         case .ready: "Ready"
         case .error(let message): message
@@ -74,12 +76,20 @@ actor DeviceLink {
     nonisolated var unownedExecutor: UnownedSerialExecutor { worker.asUnownedSerialExecutor() }
 
     private let ffi: any DeviceFFI
+    private let prepareImage: @Sendable (@escaping DDIDownloader.Progress) async throws -> Void
+    private var preparing = false
     private var listeners: [UUID: AsyncStream<DeviceLinkStatus>.Continuation] = [:]
     private var tunnelOpen = false
     private(set) var status: DeviceLinkStatus = .disconnected
 
-    init(ffi: any DeviceFFI) {
+    init(
+        ffi: any DeviceFFI,
+        prepareImage: @escaping @Sendable (@escaping DDIDownloader.Progress) async throws -> Void = {
+            try await DDIDownloader.shared.download(progress: $0)
+        }
+    ) {
         self.ffi = ffi
+        self.prepareImage = prepareImage
     }
 
     deinit {
@@ -103,48 +113,70 @@ actor DeviceLink {
         listeners.removeValue(forKey: id)
     }
 
-    func connect(pairing: PairingFile) throws {
+    func connect(pairing: PairingFile) async throws {
         try Task.checkCancellation()
+        guard !preparing else { throw DDIDownloader.Failure.busy }
+        preparing = true
+        defer { preparing = false }
         ParrotLog.write(.connection, "Connecting with \(pairing.kind) pairing")
         closeTunnel()
         publish(.disconnected)
         do throws(DeviceLinkError) {
             try ffi.connect(pairing: pairing)
             tunnelOpen = true
-            try prepareLocationSimulation()
         } catch {
-            ParrotLog.write(.connection, error.localizedDescription, level: .error)
-            closeTunnel()
-            publish(error.status)
+            failConnection(error)
             throw error
         }
+        try await prepareLocationSimulation()
     }
 
-    func ensureDeveloperImageMounted() throws {
+    func ensureDeveloperImageMounted() async throws {
         guard tunnelOpen else {
             ParrotLog.write(.ddi, "Cannot prepare DDI: developer tunnel is disconnected", level: .error)
             throw DeviceLinkError.disconnected
         }
-        do throws(DeviceLinkError) {
-            try prepareLocationSimulation()
+        guard !preparing else { throw DDIDownloader.Failure.busy }
+        preparing = true
+        defer { preparing = false }
+        try await prepareLocationSimulation()
+    }
+
+    private func prepareLocationSimulation() async throws {
+        guard status != .ready else { return }
+        do {
+            guard try ffi.developerModeEnabled() else { throw DeviceLinkError.needsDeveloperMode }
+            if try !ffi.developerImageMounted() {
+                try await prepareImage { fraction in await self.publishDownloadProgress(fraction) }
+                try Task.checkCancellation()
+                guard tunnelOpen else { throw CancellationError() }
+                publish(.mountingImage)
+                try ffi.mountDeveloperImage()
+                guard try ffi.developerImageMounted() else { throw DeviceLinkError.imageUnavailable }
+            }
+            try ffi.openLocationSimulation()
+            publish(.ready)
         } catch {
-            ParrotLog.write(.connection, error.localizedDescription, level: .error)
-            closeTunnel()
-            publish(error.status)
+            if tunnelOpen {
+                if error is CancellationError {
+                    disconnect()
+                } else {
+                    failConnection(error as? DeviceLinkError ?? .failure(error.localizedDescription))
+                }
+            }
             throw error
         }
     }
 
-    private func prepareLocationSimulation() throws(DeviceLinkError) {
-        guard status != .ready else { return }
-        guard try ffi.developerModeEnabled() else { throw .needsDeveloperMode }
-        if try !ffi.developerImageMounted() {
-            publish(.mountingImage)
-            try ffi.mountDeveloperImage()
-            guard try ffi.developerImageMounted() else { throw .imageUnavailable }
-        }
-        try ffi.openLocationSimulation()
-        publish(.ready)
+    private func publishDownloadProgress(_ fraction: Double) {
+        guard tunnelOpen else { return }
+        publish(.downloadingImage(Int(fraction * 100)))
+    }
+
+    private func failConnection(_ error: DeviceLinkError) {
+        ParrotLog.write(.connection, error.localizedDescription, level: .error)
+        closeTunnel()
+        publish(error.status)
     }
 
     func setLocation(_ coordinate: Coordinate) throws {
@@ -193,7 +225,10 @@ actor DeviceLink {
 
     private func publish(_ next: DeviceLinkStatus) {
         guard next != status else { return }
-        ParrotLog.write(.connection, "Device status: \(next.message)")
+        switch next {
+        case .downloadingImage: break
+        default: ParrotLog.write(.connection, "Device status: \(next.message)")
+        }
         status = next
         for listener in listeners.values { listener.yield(next) }
     }

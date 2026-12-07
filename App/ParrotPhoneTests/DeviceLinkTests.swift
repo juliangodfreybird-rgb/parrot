@@ -91,7 +91,7 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
 @Suite struct DeviceLinkTests {
     @Test func publishesMountAndReadyForEachSubscriber() async throws {
         let ffi = FakeDeviceFFI(mounted: false)
-        let link = DeviceLink(ffi: ffi)
+        let link = DeviceLink(ffi: ffi, prepareImage: { _ in })
         var firstSubscriber = await link.statuses().makeAsyncIterator()
         var secondSubscriber = await link.statuses().makeAsyncIterator()
 
@@ -107,9 +107,36 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
         #expect(ffi.usesOneBackgroundThread)
     }
 
+    @Test func downloadsBeforeMountAndPublishesProgress() async throws {
+        let ffi = FakeDeviceFFI(mounted: false)
+        let link = DeviceLink(ffi: ffi) { progress in
+            #expect(!ffi.calls.contains(.mount))
+            await progress(0.42)
+        }
+        var subscriber = await link.statuses().makeAsyncIterator()
+
+        try await link.connect(pairing: pairing)
+        await link.disconnect()
+        for state: DeviceLinkStatus in [.disconnected, .downloadingImage(42), .mountingImage, .ready, .disconnected] {
+            #expect(await subscriber.next() == state)
+        }
+        #expect(ffi.usesOneBackgroundThread)
+    }
+
+    @Test func reportsDownloadFailureWithoutMounting() async {
+        let ffi = FakeDeviceFFI(mounted: false)
+        let link = DeviceLink(ffi: ffi) { _ in throw DDIDownloader.Failure.download }
+
+        await #expect(throws: DDIDownloader.Failure.download) { try await link.connect(pairing: pairing) }
+        #expect(await link.status == .error(DDIDownloader.Failure.download.localizedDescription))
+        #expect(ffi.calls == [.close, .connect(.rppairing), .developerMode, .lookup, .close])
+    }
+
     @Test func lockdownSkipsMountWhenImageIsPresent() async throws {
         let ffi = FakeDeviceFFI()
-        let link = DeviceLink(ffi: ffi)
+        let link = DeviceLink(ffi: ffi) { _ in
+            Issue.record("A mounted image should skip download")
+        }
         try await link.connect(pairing: PairingFile(data: pairing.data, kind: .lockdown, udid: pairing.udid))
         #expect(await link.status == .ready)
         #expect(ffi.calls == [.close, .connect(.lockdown), .developerMode, .lookup, .open])
@@ -120,7 +147,7 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
         let ffi = FakeDeviceFFI(mounted: false, modeEnabled: error != .needsDeveloperMode,
                                 connectError: [.needsVPN, .needsPairing].contains(error) ? error : nil,
                                 mountError: error == .imageUnavailable ? error : nil)
-        let link = DeviceLink(ffi: ffi)
+        let link = DeviceLink(ffi: ffi, prepareImage: { _ in })
         await #expect(throws: error) { try await link.connect(pairing: pairing) }
         #expect(await link.status == error.status)
         #expect(ffi.calls.last == .close)
@@ -129,7 +156,7 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
 
     @Test func reportsMountFailureWhenImageRemainsUnavailable() async {
         let ffi = FakeDeviceFFI(mounted: false, mountBecomesVisible: false)
-        let link = DeviceLink(ffi: ffi)
+        let link = DeviceLink(ffi: ffi, prepareImage: { _ in })
 
         await #expect(throws: DeviceLinkError.imageUnavailable) { try await link.connect(pairing: pairing) }
         #expect(await link.status == DeviceLinkError.imageUnavailable.status)
