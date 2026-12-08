@@ -2,6 +2,7 @@
 mod auth;
 
 use std::{
+    cell::Cell,
     env,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, IsTerminal, Write},
@@ -15,7 +16,16 @@ use std::{
 };
 
 use apple_codesign_quick::ProvisioningProfile;
-use core_foundation::{base::TCFType, data::CFData, dictionary::CFDictionary, string::CFString};
+use core_foundation::{
+    array::CFArray,
+    base::{CFType, CFTypeRef, TCFType},
+    boolean::CFBoolean,
+    data::CFData,
+    dictionary::CFDictionary,
+    error::CFError,
+    number::CFNumber,
+    string::{CFString, CFStringRef},
+};
 use idevice::{
     IdeviceService,
     installation_proxy::InstallationProxyClient,
@@ -36,26 +46,44 @@ use isideload::{
 use plist::{Dictionary, Value};
 use rcgen::{CertificateParams, DnType, PKCS_RSA_SHA256, PublicKeyData, SigningKey};
 use rootcause::prelude::*;
-use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey};
 use security_framework::{
     certificate::SecCertificate,
     item::{
-        AddRef, ItemAddOptions, ItemAddValue, ItemClass, ItemSearchOptions, KeyClass, Location,
-        Reference, SearchResult,
+        AddRef, ItemAddOptions, ItemAddValue, ItemClass, ItemSearchOptions, Location, Reference,
+        SearchResult,
     },
     key::{Algorithm, SecKey},
     os::macos::keychain::SecKeychain,
 };
 use security_framework_sys::{
-    item::{kSecAttrKeyClass, kSecAttrKeyClassPrivate, kSecAttrKeyType, kSecAttrKeyTypeRSA},
-    key::SecKeyCreateWithData,
+    item::{
+        kSecAttrIsPermanent, kSecAttrKeyClass, kSecAttrKeyClassPrivate, kSecAttrKeySizeInBits,
+        kSecAttrKeyType, kSecAttrKeyTypeRSA, kSecAttrLabel, kSecClass, kSecClassKey,
+        kSecMatchLimit, kSecMatchLimitAll, kSecMatchSearchList, kSecPrivateKeyAttrs, kSecReturnRef,
+        kSecUseKeychain, kSecValueRef,
+    },
+    key::{SecKeyCopyExternalRepresentation, SecKeyCreateRandomKey},
+    keychain_item::{SecItemCopyMatching, SecItemDelete},
 };
 use sha2::{Digest, Sha256};
-use x509_cert::{Certificate, der::Decode};
+use x509_cert::{
+    Certificate,
+    der::{Decode, DecodePem, Encode},
+    request::CertReq,
+};
 
 const BUNDLE_PREFIX: &str = "app.parrot.ParrotPhone.";
 const NOT_FOUND: i32 = -25300;
 const DUPLICATE_ITEM: i32 = -25299;
+const INTERNAL_COMPONENT: i32 = -2070;
+const DECODE_ERROR: i32 = -26275;
+const SELFTEST_TAG: &[u8] = b"app.parrot.installer.selftest";
+const SELFTEST_LABEL: &str = "Parrot Installer selftest";
+
+// The cached security-framework-sys bindings omit this exported Security constant.
+unsafe extern "C" {
+    static kSecAttrApplicationTag: CFStringRef;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
@@ -65,7 +93,7 @@ enum Failure {
     CertificateLimit,
     AppIdLimit,
     DeviceLimit,
-    Keychain,
+    Keychain { step: &'static str, status: i32 },
     Profile,
     LocalStorage,
     Busy,
@@ -76,7 +104,11 @@ enum Failure {
 }
 
 impl Failure {
-    fn message(self) -> &'static str {
+    fn keychain(step: &'static str, status: i32) -> Self {
+        Self::Keychain { step, status }
+    }
+
+    fn message(self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::NoDevice => "no_device — Connect your iPhone by USB and unlock it.",
             Self::DevicePreflight => {
@@ -94,8 +126,8 @@ impl Failure {
             Self::DeviceLimit => {
                 "device_limit — Apple has reached this Personal Team's iOS device registration limit. Wait for a registration to expire."
             }
-            Self::Keychain => {
-                "keychain_error — Unlock your login Keychain and allow Parrot to use its signing key, then retry."
+            Self::Keychain { step, status } => {
+                return format!("keychain_error (step: {step}, OSStatus {status})").into();
             }
             Self::Profile => {
                 "invalid_profile — Apple did not return a current development profile for this team, iPhone, bundle ID and certificate."
@@ -114,7 +146,7 @@ impl Failure {
             Self::Unconfirmed => {
                 "portal_change_unconfirmed — Apple did not confirm the requested change. Wait for its records to update before running again. The next run checks existing records first."
             }
-        }
+        }.into()
     }
 }
 
@@ -425,51 +457,172 @@ struct SigningIdentity {
 
 struct KeychainSigner {
     key: SecKey,
+    public_key: SecKey,
     public: Vec<u8>,
+    signing_status: Cell<Option<i32>>,
+}
+
+fn security_error(step: &'static str, error: core_foundation::error::CFErrorRef) -> Failure {
+    // A null result without a CFError has no native status to report.
+    let status = if error.is_null() {
+        INTERNAL_COMPONENT
+    } else {
+        // SAFETY: Security returned an owned CFError through its error out-parameter.
+        unsafe { CFError::wrap_under_create_rule(error) }.code() as i32
+    };
+    Failure::keychain(step, status)
+}
+
+fn generate_key(keychain: &SecKeychain, tag: &[u8], label: &str) -> Result<SecKey, Failure> {
+    // SAFETY: the keys and constant values below are initialized Security CFStrings.
+    let attributes = unsafe {
+        let private = CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::wrap_under_get_rule(kSecAttrIsPermanent),
+                CFBoolean::true_value().as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecAttrLabel),
+                CFString::new(label).as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecAttrApplicationTag),
+                CFData::from_buffer(tag).as_CFType(),
+            ),
+        ]);
+        CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::wrap_under_get_rule(kSecAttrKeyType),
+                CFString::wrap_under_get_rule(kSecAttrKeyTypeRSA).as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecAttrKeySizeInBits),
+                CFNumber::from(2048).as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecPrivateKeyAttrs),
+                private.as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecUseKeychain),
+                keychain.as_CFType(),
+            ),
+        ])
+    };
+    let mut error = std::ptr::null_mut();
+    // SAFETY: the dictionary is live and the error out-pointer is writable.
+    let key = unsafe { SecKeyCreateRandomKey(attributes.as_concrete_TypeRef(), &mut error) };
+    if key.is_null() {
+        return Err(security_error("generate_private_key", error));
+    }
+    // SAFETY: a successful Create call returns an owned SecKeyRef.
+    Ok(unsafe { SecKey::wrap_under_create_rule(key) })
+}
+
+fn tagged_keys(keychain: &SecKeychain, tag: &[u8]) -> Result<Vec<SecKey>, Failure> {
+    let search_list = CFArray::from_CFTypes(std::slice::from_ref(keychain));
+    // SAFETY: all Security constants below are initialized CFStrings.
+    let query = unsafe {
+        CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::wrap_under_get_rule(kSecClass),
+                CFString::wrap_under_get_rule(kSecClassKey).as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecAttrKeyClass),
+                CFString::wrap_under_get_rule(kSecAttrKeyClassPrivate).as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecAttrKeyType),
+                CFString::wrap_under_get_rule(kSecAttrKeyTypeRSA).as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecAttrApplicationTag),
+                CFData::from_buffer(tag).as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecMatchSearchList),
+                search_list.as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecReturnRef),
+                CFBoolean::true_value().as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecMatchLimit),
+                CFString::wrap_under_get_rule(kSecMatchLimitAll).as_CFType(),
+            ),
+        ])
+    };
+    let mut result: CFTypeRef = std::ptr::null();
+    // SAFETY: the query is live and the result pointer is writable.
+    match unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) } {
+        NOT_FOUND => return Ok(Vec::new()),
+        0 if !result.is_null() => {}
+        0 => return Err(Failure::keychain("find_private_keys", INTERNAL_COMPONENT)),
+        status => return Err(Failure::keychain("find_private_keys", status)),
+    }
+    // SAFETY: SecItemCopyMatching transfers ownership of the non-null result.
+    let result = unsafe { CFType::wrap_under_create_rule(result) };
+    let items = result
+        .downcast::<CFArray>()
+        .ok_or(Failure::keychain("find_private_keys", INTERNAL_COMPONENT))?;
+    items
+        .iter()
+        .map(|item| {
+            // SAFETY: each array entry is a CF object retained by the array.
+            let item = unsafe { CFType::wrap_under_get_rule(*item) };
+            item.downcast::<SecKey>()
+                .ok_or(Failure::keychain("find_private_keys", INTERNAL_COMPONENT))
+        })
+        .collect()
 }
 
 impl KeychainSigner {
-    fn generate() -> Result<Self, Failure> {
-        let private =
-            RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).map_err(|_| Failure::Keychain)?;
-        let pkcs1 = private.to_pkcs1_der().map_err(|_| Failure::Keychain)?;
-        let data = CFData::from_buffer(pkcs1.as_bytes());
-        // SAFETY: these Security.framework constants are initialized CFStrings.
-        let attributes = unsafe {
-            CFDictionary::from_CFType_pairs(&[
-                (
-                    CFString::wrap_under_get_rule(kSecAttrKeyType),
-                    CFString::wrap_under_get_rule(kSecAttrKeyTypeRSA),
-                ),
-                (
-                    CFString::wrap_under_get_rule(kSecAttrKeyClass),
-                    CFString::wrap_under_get_rule(kSecAttrKeyClassPrivate),
-                ),
-            ])
+    fn new(key: SecKey) -> Result<Self, Failure> {
+        let public_key = key
+            .public_key()
+            .ok_or(Failure::keychain("copy_public_key", INTERNAL_COMPONENT))?;
+        let mut error = std::ptr::null_mut();
+        // SAFETY: the public key is live and the error out-pointer is writable.
+        let public = unsafe {
+            SecKeyCopyExternalRepresentation(public_key.as_concrete_TypeRef(), &mut error)
         };
-        // SAFETY: the data and attributes are live CF objects. The error out-pointer is optional.
-        let key = unsafe {
-            SecKeyCreateWithData(
-                data.as_concrete_TypeRef(),
-                attributes.as_concrete_TypeRef(),
-                std::ptr::null_mut(),
-            )
-        };
-        if key.is_null() {
-            return Err(Failure::Keychain);
+        if public.is_null() {
+            return Err(security_error("export_public_key", error));
         }
-        // SAFETY: SecKeyCreateWithData returned a non-null, owned SecKeyRef.
-        Self::new(unsafe { SecKey::wrap_under_create_rule(key) })
+        // SAFETY: the successful Copy call returns an owned CFDataRef.
+        let public = unsafe { CFData::wrap_under_create_rule(public) }.to_vec();
+        Ok(Self {
+            key,
+            public_key,
+            public,
+            signing_status: Cell::new(None),
+        })
     }
 
-    fn new(key: SecKey) -> Result<Self, Failure> {
-        let public = key
-            .public_key()
-            .and_then(|key| key.external_representation())
-            .ok_or(Failure::Keychain)?
-            .bytes()
-            .to_vec();
-        Ok(Self { key, public })
+    fn generate_persistent(
+        keychain: &SecKeychain,
+        tag: &[u8],
+        label: &str,
+    ) -> Result<Self, Failure> {
+        let key = generate_key(keychain, tag, label)?;
+        Self::recover(keychain, tag, key)
+    }
+
+    fn recover(keychain: &SecKeychain, tag: &[u8], key: SecKey) -> Result<Self, Failure> {
+        let signer = Self::new(key)?;
+        // Confirm that a later run can recover this exact key before submitting a CSR.
+        for key in tagged_keys(keychain, tag)? {
+            let saved = Self::new(key)?;
+            if saved.public == signer.public {
+                return Ok(saved);
+            }
+        }
+        Err(Failure::keychain(
+            "recover_generated_private_key",
+            NOT_FOUND,
+        ))
     }
 
     fn csr(&self) -> Result<String, Failure> {
@@ -477,10 +630,37 @@ impl KeychainSigner {
         params
             .distinguished_name
             .push(DnType::CommonName, "Parrot Installer");
+        self.signing_status.set(None);
         params
             .serialize_request(self)
             .and_then(|request| request.pem())
-            .map_err(|_| Failure::Keychain)
+            .map_err(|_| self.signing_failure("sign_csr", "build_csr"))
+    }
+
+    fn signing_failure(&self, sign_step: &'static str, build_step: &'static str) -> Failure {
+        self.signing_status.get().map_or(
+            Failure::keychain(build_step, INTERNAL_COMPONENT),
+            |status| Failure::keychain(sign_step, status),
+        )
+    }
+
+    fn verify_csr(&self, csr: &str) -> Result<(), Failure> {
+        let decode = Failure::keychain("decode_csr", DECODE_ERROR);
+        let csr = CertReq::from_pem(csr).map_err(|_| decode)?;
+        if csr.info.public_key.subject_public_key.as_bytes() != Some(self.public.as_slice()) {
+            return Err(Failure::keychain("match_csr_public_key", DECODE_ERROR));
+        }
+        let verified = self
+            .public_key
+            .verify_signature(
+                Algorithm::RSASignatureMessagePKCS1v15SHA256,
+                &csr.info.to_der().map_err(|_| decode)?,
+                csr.signature.as_bytes().ok_or(decode)?,
+            )
+            .map_err(|error| Failure::keychain("verify_csr_signature", error.code() as i32))?;
+        verified
+            .then_some(())
+            .ok_or(Failure::keychain("verify_csr_signature", DECODE_ERROR))
     }
 }
 
@@ -503,16 +683,42 @@ impl SigningKey for KeychainSigner {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         self.key
             .create_signature(Algorithm::RSASignatureMessagePKCS1v15SHA256, msg)
-            .map_err(|_| rcgen::Error::RemoteKeyError)
+            .map_err(|error| {
+                self.signing_status.set(Some(error.code() as i32));
+                rcgen::Error::RemoteKeyError
+            })
     }
 }
 
-fn keychain_items(query: &ItemSearchOptions) -> Result<Vec<SearchResult>, Failure> {
+fn keychain_items(
+    query: &ItemSearchOptions,
+    step: &'static str,
+) -> Result<Vec<SearchResult>, Failure> {
     match query.search() {
         Ok(items) => Ok(items),
         Err(error) if error.code() == NOT_FOUND => Ok(Vec::new()),
-        Err(_) => Err(Failure::Keychain),
+        Err(error) => Err(Failure::keychain(step, error.code())),
     }
+}
+
+fn local_certificates(keychain: &SecKeychain, label: &str) -> Result<Vec<SecCertificate>, Failure> {
+    let mut query = ItemSearchOptions::new();
+    query
+        .keychains(std::slice::from_ref(keychain))
+        .class(ItemClass::certificate())
+        .label(label)
+        .load_refs(true)
+        .limit(security_framework::item::Limit::All);
+    keychain_items(&query, "find_local_certificates")?
+        .into_iter()
+        .map(|item| match item {
+            SearchResult::Ref(Reference::Certificate(cert)) => Ok(cert),
+            _ => Err(Failure::keychain(
+                "find_local_certificates",
+                INTERNAL_COMPONENT,
+            )),
+        })
+        .collect()
 }
 
 fn certificate_public_key(cert: &Certificate) -> Option<&[u8]> {
@@ -548,6 +754,67 @@ fn matching_certificate<'a>(
     })
 }
 
+fn add_certificate(
+    keychain: &SecKeychain,
+    label: &str,
+    der: &[u8],
+) -> Result<SecCertificate, Failure> {
+    let certificate = SecCertificate::from_der(der)
+        .map_err(|error| Failure::keychain("decode_certificate", error.code()))?;
+    let mut add = ItemAddOptions::new(ItemAddValue::Ref(AddRef::Certificate(certificate.clone())));
+    add.set_location(Location::FileKeychain(keychain.clone()));
+    add.set_label(label);
+    if let Err(error) = add.add()
+        && error.code() != DUPLICATE_ITEM
+    {
+        return Err(Failure::keychain("add_certificate", error.code()));
+    }
+    Ok(certificate)
+}
+
+fn verify_identity(
+    keychain: &SecKeychain,
+    certificate: &SecCertificate,
+    public: &[u8],
+) -> Result<(), Failure> {
+    let der = certificate.to_der();
+    let mut query = ItemSearchOptions::new();
+    query
+        .keychains(std::slice::from_ref(keychain))
+        .class(ItemClass::identity())
+        .load_refs(true)
+        .limit(security_framework::item::Limit::All);
+    // Security matches the stored certificate's public key hash to the key's application label.
+    let identity = keychain_items(&query, "find_identity")?
+        .into_iter()
+        .find_map(|item| {
+            let SearchResult::Ref(Reference::Identity(identity)) = item else {
+                return None;
+            };
+            identity
+                .certificate()
+                .ok()
+                .filter(|cert| cert.to_der() == der)
+                .map(|_| identity)
+        })
+        .ok_or(Failure::keychain("find_identity", NOT_FOUND))?;
+    let private_key = identity
+        .private_key()
+        .map_err(|error| Failure::keychain("copy_identity_private_key", error.code()))?;
+    let signer = KeychainSigner::new(private_key)?;
+    if signer.public != public {
+        return Err(Failure::keychain("match_identity_public_key", DECODE_ERROR));
+    }
+    signer
+        .key
+        .create_signature(
+            Algorithm::RSASignatureMessagePKCS1v15SHA256,
+            b"Parrot Installer key access check",
+        )
+        .map_err(|error| Failure::keychain("sign_with_identity", error.code() as i32))?;
+    Ok(())
+}
+
 fn store_identity(
     keychain: &SecKeychain,
     label: &str,
@@ -558,34 +825,15 @@ fn store_identity(
     let der = entry
         .cert_content
         .as_ref()
-        .ok_or(Failure::Keychain)?
+        .ok_or(Failure::keychain("decode_certificate", DECODE_ERROR))?
         .as_ref()
         .to_vec();
-    let certificate = SecCertificate::from_der(&der).map_err(|_| Failure::Keychain)?;
-    let mut add = ItemAddOptions::new(ItemAddValue::Ref(AddRef::Certificate(certificate)));
-    add.set_location(Location::FileKeychain(keychain.clone()));
-    add.set_label(label);
-    if let Err(error) = add.add()
-        && error.code() != DUPLICATE_ITEM
-    {
-        return Err(Failure::Keychain);
-    }
-    let mut query = ItemSearchOptions::new();
-    query
-        .keychains(std::slice::from_ref(keychain))
-        .class(ItemClass::identity())
-        .load_refs(true)
-        .limit(security_framework::item::Limit::All);
-    let has_identity = keychain_items(&query)?.iter().any(|item| {
-        matches!(item, SearchResult::Ref(Reference::Identity(identity))
-            if identity.certificate().is_ok_and(|local| local.to_der() == der)
-                && identity.private_key().is_ok_and(|key| key.create_signature(
-                    Algorithm::RSASignatureMessagePKCS1v15SHA256, b"Parrot Installer key access check"
-                ).is_ok()))
-    });
-    if !has_identity {
-        return Err(Failure::Keychain);
-    }
+    let public = certificate_public_key(cert).ok_or(Failure::keychain(
+        "decode_certificate_public_key",
+        DECODE_ERROR,
+    ))?;
+    let certificate = add_certificate(keychain, label, &der)?;
+    verify_identity(keychain, &certificate, public)?;
     let serial = cert
         .tbs_certificate
         .serial_number
@@ -706,28 +954,20 @@ async fn offer_revocation(
 async fn ensure_certificate(
     session: &mut DeveloperSession,
     team: &DeveloperTeam,
-    home: &Path,
     sensitive: &[&str],
 ) -> Result<SigningIdentity, Failure> {
-    let keychain = SecKeychain::open(home.join("Library/Keychains/login.keychain-db"))
-        .map_err(|_| Failure::Keychain)?;
+    // Use the file-based default keychain so the unsigned CLI and codesign can share
+    // the identity through macOS keychain ACLs without a signed access-group entitlement.
+    let keychain = SecKeychain::default()
+        .map_err(|error| Failure::keychain("open_default_keychain", error.code()))?;
     let label = format!("Parrot Installer ({})", mask(&team.team_id, 2));
-    // The digest scopes private-key searches when two masked team IDs look alike.
-    let key_label = format!("{label} {:x}", Sha256::digest(team.team_id.as_bytes()));
-    let mut query = ItemSearchOptions::new();
-    query
-        .keychains(std::slice::from_ref(&keychain))
-        .class(ItemClass::key())
-        .key_class(KeyClass::private())
-        .label(&key_label)
-        .load_refs(true)
-        .limit(security_framework::item::Limit::All);
-    let mut keys = keychain_items(&query)?
+    let tag = format!(
+        "app.parrot.installer.{:x}",
+        Sha256::digest(team.team_id.as_bytes())
+    );
+    let mut keys = tagged_keys(&keychain, tag.as_bytes())?
         .into_iter()
-        .map(|item| match item {
-            SearchResult::Ref(Reference::Key(key)) => KeychainSigner::new(key),
-            _ => Err(Failure::Keychain),
-        })
+        .map(KeychainSigner::new)
         .collect::<Result<Vec<_>, _>>()?;
     let certificates = session
         .list_ios_certs(team)
@@ -742,20 +982,11 @@ async fn ensure_certificate(
     ))?;
     // A key without a previously issued certificate can be left by an interrupted request.
     // Keep it available for reconciliation. Rotate a key that already had a certificate.
-    let mut issued = ItemSearchOptions::new();
-    issued
-        .keychains(std::slice::from_ref(&keychain))
-        .class(ItemClass::certificate())
-        .label(&label)
-        .load_refs(true)
-        .limit(security_framework::item::Limit::All);
-    let mut issued = keychain_items(&issued)?
+    let mut issued = local_certificates(&keychain, &label)?
         .into_iter()
-        .map(|item| match item {
-            SearchResult::Ref(Reference::Certificate(cert)) => {
-                Certificate::from_der(&cert.to_der()).map_err(|_| Failure::Keychain)
-            }
-            _ => Err(Failure::Keychain),
+        .map(|cert| {
+            Certificate::from_der(&cert.to_der())
+                .map_err(|_| Failure::keychain("decode_local_certificate", DECODE_ERROR))
         })
         .collect::<Result<Vec<_>, _>>()?;
     issued.extend(
@@ -772,25 +1003,12 @@ async fn ensure_certificate(
         &keys[index]
     } else {
         // Persist the key before making the request so a timeout or crash can be reconciled.
-        let signer = KeychainSigner::generate()?;
-        let mut add = ItemAddOptions::new(ItemAddValue::Ref(AddRef::Key(signer.key.clone())));
-        add.set_location(Location::FileKeychain(keychain.clone()));
-        add.set_label(&key_label);
-        add.add().map_err(|_| Failure::Keychain)?;
-        // Confirm the recovery lookup can find this key before submitting the CSR.
-        let persisted = keychain_items(&query)?
-            .into_iter()
-            .find_map(|item| {
-                let SearchResult::Ref(Reference::Key(key)) = item else {
-                    return None;
-                };
-                KeychainSigner::new(key)
-                    .ok()
-                    .filter(|saved| saved.public == signer.public)
-            })
-            .ok_or(Failure::Keychain)?;
-        keys.push(persisted);
-        keys.last().ok_or(Failure::Keychain)?
+        keys.push(KeychainSigner::generate_persistent(
+            &keychain,
+            tag.as_bytes(),
+            &label,
+        )?);
+        &keys[keys.len() - 1]
     };
     let csr = signer.csr()?;
     let mut submitted = session
@@ -906,7 +1124,6 @@ async fn provision(
     phone: Phone,
     session: &mut DeveloperSession,
     redaction_email: &str,
-    home: &Path,
     directory: &Path,
 ) -> Result<(), Failure> {
     let teams = session.list_teams().await.map_err(|_| Failure::Portal)?;
@@ -939,7 +1156,7 @@ async fn provision(
     ensure_device(session, team, &phone.udid).await?;
     let mut sensitive = vec![redaction_email, &phone.udid];
     sensitive.extend(teams.iter().map(|team| team.team_id.as_str()));
-    let identity = ensure_certificate(session, team, home, &sensitive).await?;
+    let identity = ensure_certificate(session, team, &sensitive).await?;
     let app = ensure_app_id(session, team, &bundle, &masked_bundle).await?;
     consent(&format!(
         "Apple will issue or refresh the development profile for {masked_bundle} on Personal Team {masked_team}."
@@ -975,12 +1192,154 @@ async fn provision(
     Ok(())
 }
 
+fn delete_selftest_item(
+    keychain: &SecKeychain,
+    item: &impl TCFType,
+    step: &'static str,
+) -> Result<(), Failure> {
+    let search_list = CFArray::from_CFTypes(std::slice::from_ref(keychain));
+    // SAFETY: the query keys are initialized Security CFStrings.
+    let query = unsafe {
+        CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::wrap_under_get_rule(kSecValueRef),
+                item.as_CFType(),
+            ),
+            (
+                CFString::wrap_under_get_rule(kSecMatchSearchList),
+                search_list.as_CFType(),
+            ),
+        ])
+    };
+    // SAFETY: the query is live and refers to an item in the selected keychain.
+    match unsafe { SecItemDelete(query.as_concrete_TypeRef()) } {
+        0 | NOT_FOUND => Ok(()),
+        status => Err(Failure::keychain(step, status)),
+    }
+}
+
+fn cleanup_selftest(keychain: &SecKeychain) -> Result<(), Failure> {
+    // Try both cleanups even if the first one fails.
+    let certificates = local_certificates(keychain, SELFTEST_LABEL).and_then(|certificates| {
+        let mut result = Ok(());
+        for cert in certificates {
+            result = result.and(delete_selftest_item(
+                keychain,
+                &cert,
+                "delete_selftest_certificate",
+            ));
+        }
+        result?;
+        if !local_certificates(keychain, SELFTEST_LABEL)?.is_empty() {
+            return Err(Failure::keychain(
+                "verify_selftest_certificate_deleted",
+                INTERNAL_COMPONENT,
+            ));
+        }
+        Ok(())
+    });
+    let keys = tagged_keys(keychain, SELFTEST_TAG).and_then(|keys| {
+        let mut result = Ok(());
+        for key in keys {
+            result = result.and(delete_selftest_item(
+                keychain,
+                &key,
+                "delete_selftest_private_key",
+            ));
+        }
+        result?;
+        if !tagged_keys(keychain, SELFTEST_TAG)?.is_empty() {
+            return Err(Failure::keychain(
+                "verify_selftest_private_key_deleted",
+                INTERNAL_COMPONENT,
+            ));
+        }
+        Ok(())
+    });
+    certificates.and(keys)
+}
+
+fn selftest_step<T>(name: &str, result: Result<T, Failure>) -> Result<T, Failure> {
+    match &result {
+        Ok(_) => println!("PASS {name} (OSStatus 0)"),
+        Err(error) => eprintln!("FAIL {name} — {}", error.message()),
+    }
+    result
+}
+
+fn keychain_selftest() -> Result<(), Failure> {
+    // Serialize runs using the same lock as provisioning because the self-test tag is fixed.
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or(Failure::LocalStorage)?;
+    let (_directory, _lock) = private_directory(&home)?;
+    let keychain = selftest_step(
+        "open default keychain",
+        SecKeychain::default()
+            .map_err(|error| Failure::keychain("open_default_keychain", error.code())),
+    )?;
+    let result = (|| {
+        selftest_step("clean up leftovers", cleanup_selftest(&keychain))?;
+        let key = selftest_step(
+            "generate and persist private key",
+            generate_key(&keychain, SELFTEST_TAG, SELFTEST_LABEL),
+        )?;
+        let signer = selftest_step(
+            "look up private key by tag",
+            KeychainSigner::recover(&keychain, SELFTEST_TAG, key.clone()),
+        )
+        .inspect_err(|_| {
+            // Keep the original reference in case generation succeeded without saving the tag.
+            let _ = selftest_step(
+                "delete generated private key by reference",
+                delete_selftest_item(&keychain, &key, "delete_selftest_private_key"),
+            );
+        })?;
+        let csr = selftest_step("build CSR", signer.csr())?;
+        selftest_step("verify CSR signature", signer.verify_csr(&csr))?;
+
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, SELFTEST_LABEL);
+        signer.signing_status.set(None);
+        let certificate = selftest_step(
+            "create self-signed certificate",
+            params.self_signed(&signer).map_err(|_| {
+                signer.signing_failure("sign_selftest_certificate", "build_selftest_certificate")
+            }),
+        )?;
+        let certificate = selftest_step(
+            "add certificate",
+            add_certificate(&keychain, SELFTEST_LABEL, certificate.der()),
+        )?;
+        selftest_step(
+            "find identity and sign",
+            verify_identity(&keychain, &certificate, &signer.public),
+        )
+    })();
+    let cleanup = selftest_step(
+        "delete test certificate and key",
+        cleanup_selftest(&keychain),
+    );
+    result.and(cleanup)
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| {
         eprintln!("other — The provision probe could not complete.")
     }));
-    match run().await {
+    let result = if env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--keychain-selftest")
+    {
+        keychain_selftest().map_err(|error| eprintln!("{}", error.message()))
+    } else {
+        run().await
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(()) => ExitCode::FAILURE,
     }
@@ -1011,7 +1370,7 @@ async fn run() -> Result<(), ()> {
         .ok_or_else(|| report(Failure::LocalStorage))?;
     let (directory, _lock) = private_directory(&home).map_err(report)?;
     let (mut session, email) = auth::sign_in().await.map_err(|error| error.print(false))?;
-    provision(phone, &mut session, &email, &home, &directory)
+    provision(phone, &mut session, &email, &directory)
         .await
         .map_err(report)
 }
@@ -1097,29 +1456,35 @@ mod tests {
 
     #[test]
     fn locally_generated_rsa_key_signs_a_valid_csr() {
-        let signer = KeychainSigner::generate().unwrap();
-        let csr = signer.csr().unwrap();
-        use x509_cert::{
-            der::{DecodePem, Encode},
-            request::CertReq,
+        use rsa::{RsaPrivateKey, pkcs1::EncodeRsaPrivateKey};
+        use security_framework_sys::key::SecKeyCreateWithData;
+
+        // Exercise signing without creating a persistent item in the developer's keychain.
+        let private = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let pkcs1 = private.to_pkcs1_der().unwrap();
+        let data = CFData::from_buffer(pkcs1.as_bytes());
+        // SAFETY: these Security constants are CFStrings and the data and dictionary are live.
+        let key = unsafe {
+            let attributes = CFDictionary::from_CFType_pairs(&[
+                (
+                    CFString::wrap_under_get_rule(kSecAttrKeyType),
+                    CFString::wrap_under_get_rule(kSecAttrKeyTypeRSA),
+                ),
+                (
+                    CFString::wrap_under_get_rule(kSecAttrKeyClass),
+                    CFString::wrap_under_get_rule(kSecAttrKeyClassPrivate),
+                ),
+            ]);
+            SecKeyCreateWithData(
+                data.as_concrete_TypeRef(),
+                attributes.as_concrete_TypeRef(),
+                std::ptr::null_mut(),
+            )
         };
-        let csr = CertReq::from_pem(csr).unwrap();
-        assert_eq!(
-            csr.info.public_key.subject_public_key.as_bytes(),
-            Some(signer.public.as_slice())
-        );
-        assert!(
-            signer
-                .key
-                .public_key()
-                .unwrap()
-                .verify_signature(
-                    Algorithm::RSASignatureMessagePKCS1v15SHA256,
-                    &csr.info.to_der().unwrap(),
-                    csr.signature.as_bytes().unwrap(),
-                )
-                .unwrap()
-        );
+        assert!(!key.is_null());
+        // SAFETY: SecKeyCreateWithData returned a non-null, owned SecKeyRef.
+        let signer = KeychainSigner::new(unsafe { SecKey::wrap_under_create_rule(key) }).unwrap();
+        signer.verify_csr(&signer.csr().unwrap()).unwrap();
     }
 
     #[test]
