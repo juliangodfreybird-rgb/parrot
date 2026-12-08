@@ -1,3 +1,4 @@
+import CoreLocation
 import MapKit
 import ParrotCore
 import SwiftUI
@@ -11,11 +12,15 @@ struct PhoneMap: View {
     let favorites: [Place]
     let current: Coordinate?
     let confirmed: Bool
+    let session: PhoneSession
     let onDrop: (Coordinate) -> Void
     let onFavorite: (Place) -> Void
     /// Height of the map hidden behind the bottom sheet. The map centres in the part above it.
     var coveredBottom: CGFloat = 0
 
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var realLocation: (location: CLLocation, restoredAt: Date?)?
+    @State private var locationAuthorization = CLLocationManager()
     @State private var routeLines: [RouteMapGeometry.Line] = []
     @State private var parkPaths: [ParkMapPath] = []
 
@@ -24,6 +29,32 @@ struct PhoneMap: View {
     private var parkCoordinates: [[Coordinate]] {
         if case let .park(paths)? = wander?.style { return paths }
         return []
+    }
+
+    private struct RealLocationTracking: Equatable {
+        let restoredAt: Date?
+        let hiddenReason: String?
+    }
+
+    private var realLocationTracking: RealLocationTracking {
+        let hiddenReason: String?
+        if session.isFaking {
+            hiddenReason = "faking is active"
+        } else if !session.showsRealLocation {
+            hiddenReason = "location is uncertain or an override or restore is in progress"
+        } else if scenePhase != .active {
+            hiddenReason = "scene is \(scenePhase)"
+        } else {
+            hiddenReason = nil
+        }
+        return RealLocationTracking(restoredAt: session.realLocationRestoredAt, hiddenReason: hiddenReason)
+    }
+
+    private var visibleRealLocation: CLLocation? {
+        let tracking = realLocationTracking
+        guard tracking.hiddenReason == nil, let realLocation,
+              realLocation.restoredAt == tracking.restoredAt else { return nil }
+        return realLocation.location
     }
 
     var body: some View {
@@ -52,6 +83,16 @@ struct PhoneMap: View {
                     Marker(pin.name, systemImage: "mappin", coordinate: pin.coordinate.mapCoordinate)
                         .tint(ParrotPalette.accent)
                 }
+                if let location = visibleRealLocation {
+                    if location.horizontalAccuracy > 0 {
+                        MapCircle(center: location.coordinate, radius: location.horizontalAccuracy)
+                            .foregroundStyle(ParrotPalette.parrotOrange.opacity(0.13))
+                    }
+                    Annotation("Your real location", coordinate: location.coordinate, anchor: .center) {
+                        realLocationDot
+                    }
+                    .annotationTitles(.hidden)
+                }
                 if let current {
                     let title = confirmed ? "Current iPhone location" : "Last confirmed iPhone location"
                     Annotation(title, coordinate: current.mapCoordinate, anchor: .center) {
@@ -79,6 +120,50 @@ struct PhoneMap: View {
                     if case .second(true, let drag?) = value { drop(at: drag.location, proxy: proxy) }
                 })
         }
+        .task(id: realLocationTracking) { @MainActor [tracking = realLocationTracking] in
+            guard !Task.isCancelled, tracking == realLocationTracking else { return }
+            realLocation = nil
+            if let reason = tracking.hiddenReason {
+                logRealLocationHidden(reason)
+                return
+            }
+
+            let authorization = locationAuthorization.authorizationStatus
+            switch authorization {
+            case .notDetermined:
+                logRealLocationHidden("waiting for location authorization")
+                locationAuthorization.requestWhenInUseAuthorization()
+            case .denied, .restricted:
+                logRealLocationHidden("location authorization denied or restricted")
+            default:
+                logRealLocationHidden("waiting for a location fix")
+            }
+
+            do {
+                for try await update in CLLocationUpdate.liveUpdates() {
+                    guard !Task.isCancelled, tracking == realLocationTracking else { return }
+                    guard let location = update.location, location.horizontalAccuracy >= 0 else { continue }
+                    #if !targetEnvironment(simulator)
+                    guard location.sourceInformation?.isSimulatedBySoftware != true else { continue }
+                    #endif
+                    // A stationary device can deliver a cached fix to this new subscription.
+                    // Scope the fix to the restore that started tracking, regardless of its timestamp.
+                    #if DEBUG
+                    if realLocation == nil {
+                        ParrotLog.write(.location, "Real-location marker received its first fix")
+                    }
+                    #endif
+                    realLocation = (location, tracking.restoredAt)
+                }
+                if !Task.isCancelled, tracking == realLocationTracking, realLocation == nil {
+                    logRealLocationHidden("location updates ended before a fix")
+                }
+            } catch {
+                guard !Task.isCancelled, tracking == realLocationTracking else { return }
+                realLocation = nil
+                logRealLocationHidden("location updates failed (\(ParrotLog.errorCode(error)))")
+            }
+        }
         .task(id: route) {
             guard let route else { routeLines = []; return }
             let prepared = await RouteMapGeometry.prepare(route)
@@ -88,6 +173,27 @@ struct PhoneMap: View {
             }
         }
         .onChange(of: parkCoordinates, initial: true) { _, paths in parkPaths = ParkMapPath.prepare(paths) }
+    }
+
+    private func logRealLocationHidden(_ reason: String) {
+        #if DEBUG
+        ParrotLog.write(.location, "Real-location marker hidden (\(reason))")
+        #endif
+    }
+
+    private var realLocationDot: some View {
+        let orange = ParrotPalette.parrotOrange
+        return Circle()
+            .fill(orange)
+            .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+            .frame(width: 16, height: 16)
+            .background {
+                Circle()
+                    .fill(RadialGradient(colors: [orange.opacity(0.28), .clear],
+                                         center: .center, startRadius: 8, endRadius: 21))
+                    .frame(width: 42, height: 42)
+            }
+            .accessibilityLabel("Your real location")
     }
 
     private func drop(at point: CGPoint, proxy: MapProxy) {

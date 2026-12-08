@@ -49,6 +49,7 @@ final class PhoneLocationService: LocationService {
     /// Hooks run under the same queue as writes, so even competing starts share
     /// one preflight location reading and only confirmed writes update the UI.
     var willWrite: (@MainActor () async -> Void)?
+    var willSubmit: (@MainActor () -> Void)?
     var didWrite: (@MainActor (Coordinate, Bool) -> Void)?
     var didFailWrite: (@MainActor () -> Void)?
 
@@ -224,6 +225,7 @@ final class PhoneLocationService: LocationService {
     }
 
     private func submit(_ coordinate: Coordinate, session: LocationSessionID, route: Bool) async throws(ParrotError) {
+        willSubmit?()
         // Once submitted, finish the command even if the player cancels its delivery task.
         let command = Task {
             if route {
@@ -362,6 +364,8 @@ final class PhoneSession {
     private(set) var isFaking = false
     private(set) var isLocationUncertain = false
     private(set) var isRestoring = false
+    private var isSubmittingLocation = false
+    private(set) var realLocationRestoredAt: Date?
     private(set) var message: String? {
         didSet {
             if let message, message != oldValue { ParrotLog.write(.ui, "Session message: \(message)") }
@@ -384,7 +388,7 @@ final class PhoneSession {
     var sliderFraction = 0.5
     var joystickTurbo = false {
         didSet {
-            guard oldValue, !joystickTurbo else { return }
+            guard oldValue, !joystickTurbo, JoystickMath.speedRange(mode: mode, turbo: true) != mode.speedRange else { return }
             sliderFraction = JoystickMath.normalSliderFraction(mode: mode, turboFraction: sliderFraction)
             actualSpeed = min(actualSpeed, mode.speedRange.upperBound)
         }
@@ -434,6 +438,7 @@ final class PhoneSession {
             guard let self, !isFaking else { return }
             candidateStartSpot = await startSpots.readForFake()
         }
+        service.willSubmit = { [weak self] in self?.isSubmittingLocation = true }
         service.didWrite = { [weak self] coordinate, route in
             guard let self else { return }
             if !isFaking { startSpots.remember(candidateStartSpot) }
@@ -441,11 +446,13 @@ final class PhoneSession {
             current = coordinate
             isFaking = true
             isLocationUncertain = false
+            isSubmittingLocation = false
             if route { placeName = nil }
             updateKeepAlive()
         }
         service.didFailWrite = { [weak self] in
             self?.isLocationUncertain = true
+            self?.isSubmittingLocation = false
         }
         subscriptions = [
             Task { [weak self, player] in
@@ -491,6 +498,23 @@ final class PhoneSession {
         case .idle, .failed: false
         }
     }
+    var showsRealLocation: Bool {
+        let playbackPending: Bool
+        if case .idle = state {
+            playbackPending = playingRoute != nil || playingAmbient != nil
+        } else {
+            playbackPending = false
+        }
+        return Self.showsRealLocation(isFaking: isFaking, isLocationUncertain: isLocationUncertain,
+                                     isRestoring: isRestoring, hasOverride: teleportDestination != nil
+                                         || playbackPending || hasPlayback || isSubmittingLocation)
+    }
+
+    nonisolated static func showsRealLocation(isFaking: Bool, isLocationUncertain: Bool,
+                                              isRestoring: Bool, hasOverride: Bool) -> Bool {
+        !isFaking && !isLocationUncertain && !isRestoring && !hasOverride
+    }
+
     var canAdjustPlaybackMovement: Bool {
         switch state {
         case .playing, .paused: true
@@ -725,6 +749,7 @@ final class PhoneSession {
     private func finishRestore() {
         startSpots.clear()
         candidateStartSpot = nil
+        realLocationRestoredAt = Date()
         isFaking = false
         isLocationUncertain = false
         current = nil

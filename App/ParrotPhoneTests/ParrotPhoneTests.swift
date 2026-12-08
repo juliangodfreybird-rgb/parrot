@@ -264,14 +264,16 @@ let spot = Coordinate(latitude: 1, longitude: 2)
     @Test func turboRangeAndFullDeflection() {
         for mode in TravelMode.allCases {
             let range = JoystickMath.speedRange(mode: mode, turbo: true)
-            #expect(range.upperBound == 4.4704)
+            #expect(range.lowerBound == mode.speedRange.lowerBound)
+            #expect(range.upperBound == max(mode.speedRange.upperBound, 4.4704))
             #expect(JoystickMath.speedRange(mode: mode, turbo: false) == mode.speedRange)
-            #expect(JoystickMath.speed(mode: mode, magnitude: 1, sliderFraction: 1, turbo: true) == 4.4704)
+            #expect(JoystickMath.speed(mode: mode, magnitude: 1, sliderFraction: 1, turbo: true) == range.upperBound)
 
             let selected = range.lowerBound + (range.upperBound - range.lowerBound) * 0.25
             let full = JoystickMath.magnitude(dx: 30, dy: 40, radius: 50)
             #expect(JoystickMath.speed(mode: mode, magnitude: full, sliderFraction: 0.25, turbo: true) == selected)
         }
+        #expect(JoystickMath.speedRange(mode: .drive, turbo: true) == TravelMode.drive.speedRange)
     }
 
     @Test(arguments: [0.1, 0.75])
@@ -292,6 +294,41 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         model.joystickTurbo = false
         #expect(abs(model.currentSpeed - min(selected, limit)) < 1e-9)
         if selected > limit { #expect(model.sliderFraction == 1) }
+    }
+
+    @Test(arguments: 0..<16)
+    func realLocationVisibilityRequiresAllSimulationGatesToBeClear(flags: Int) {
+        let visible = PhoneSession.showsRealLocation(isFaking: flags & 1 != 0,
+                                                     isLocationUncertain: flags & 2 != 0,
+                                                     isRestoring: flags & 4 != 0,
+                                                     hasOverride: flags & 8 != 0)
+        #expect(visible == (flags == 0))
+    }
+
+    @Test @MainActor func realLocationVisibilityReturnsAfterRestore() async {
+        let defaults = makeDefaults()
+        let control = ControlledLocation()
+        let model = PhoneSession(control: control, startSpots: StartSpotStore(locator: FakeLocator(), defaults: defaults),
+                                 settings: AppSettings(defaults: defaults), planner: SlowPlanner())
+        #expect(model.showsRealLocation)
+
+        let write = Suspension()
+        control.write = write
+        let teleport = Task { await model.teleport(to: spot) }
+        await write.waitForEntry()
+        #expect(!model.isFaking)
+        #expect(!model.showsRealLocation)
+        write.resume()
+        #expect(await teleport.value)
+        #expect(!model.showsRealLocation)
+
+        control.failClear = true
+        await model.restore()
+        #expect(!model.showsRealLocation)
+        control.failClear = false
+        await model.restore()
+        #expect(model.showsRealLocation)
+        #expect(model.realLocationRestoredAt != nil)
     }
 
     @Test @MainActor func sessionTransitionsLeaveJoystickInactive() async throws {
@@ -388,14 +425,34 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(control.setCount == 2)
     }
 
-    @Test @MainActor func padSizingPreservesCompactStickAndDropsSliderWhenNeeded() throws {
+    @Test @MainActor func padSizingKeepsSliderBesideOrBelowWhenSpacePermits() throws {
         let compact = try #require(FloatingJoystick.Sizing(width: 180, height: 40, expanded: false, advanced: true))
         #expect(compact.diameter == 36)
         #expect(!compact.showsSpeedSlider)
 
+        let compactWithSlider = try #require(FloatingJoystick.Sizing(width: 234, height: 46, expanded: false, advanced: true))
+        #expect(compactWithSlider.diameter == 36)
+        #expect(compactWithSlider.showsSpeedSlider && !compactWithSlider.speedSliderBelow)
+
         let narrow = try #require(FloatingJoystick.Sizing(width: 180, height: 180, expanded: false, advanced: true))
         #expect(narrow.diameter >= 96)
-        #expect(!narrow.showsSpeedSlider)
+        #expect(narrow.showsSpeedSlider && narrow.speedSliderBelow)
+
+        let wide = try #require(FloatingJoystick.Sizing(width: 320, height: 180, expanded: false, advanced: true))
+        #expect(wide.diameter == FloatingJoystick.regularDiameter)
+        #expect(wide.showsSpeedSlider && !wide.speedSliderBelow)
+
+        let expanded = try #require(FloatingJoystick.Sizing(width: 350, height: 300, expanded: true, advanced: true))
+        #expect(expanded.diameter == 184)
+        #expect(expanded.showsSpeedSlider && !expanded.speedSliderBelow)
+
+        let expandedNarrow = try #require(FloatingJoystick.Sizing(width: 250, height: 300, expanded: true, advanced: true))
+        #expect(expandedNarrow.diameter == 180)
+        #expect(expandedNarrow.showsSpeedSlider && expandedNarrow.speedSliderBelow)
+
+        let basic = try #require(FloatingJoystick.Sizing(width: 350, height: 300, expanded: true, advanced: false))
+        #expect(basic.diameter == FloatingJoystick.expandedDiameter)
+        #expect(!basic.showsSpeedSlider)
         #expect(JoystickMath.magnitude(dx: 1, dy: 1, radius: 0) == 0)
         #expect(JoystickMath.magnitude(dx: 1, dy: 1, radius: -1) == 0)
     }

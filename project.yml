@@ -85,7 +85,7 @@ targets:
         NSLocalNetworkUsageDescription: Parrot uses the loopback VPN and local network discovery to connect to this iPhone’s developer services.
         NSBonjourServices: [_remotepairing._tcp]
         UIBackgroundModes: [audio, location]
-        NSLocationWhenInUseUsageDescription: Parrot uses your location before faking so it can take you home, and while faking to help keep the connection open.
+        NSLocationWhenInUseUsageDescription: Parrot shows your real location on the map, uses it to take you home, and uses location updates while faking to help keep the connection open.
         NSLocationAlwaysAndWhenInUseUsageDescription: Parrot uses location updates in the background to keep your connection open while you’re faking.
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleDocumentTypes:

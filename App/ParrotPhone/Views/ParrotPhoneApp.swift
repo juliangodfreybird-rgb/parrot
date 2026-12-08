@@ -21,7 +21,11 @@ struct ParrotPhoneApp: App {
     static func settingsDefaults(demo: Bool) -> UserDefaults {
         #if DEBUG
         if demo {
-            return UserDefaults(suiteName: "app.parrot.demo.\(UUID().uuidString)")!
+            let defaults = UserDefaults(suiteName: "app.parrot.demo.\(UUID().uuidString)")!
+            if ProcessInfo.processInfo.environment["PARROT_DEMO_ADVANCED"] == "1" {
+                defaults.set(true, forKey: "advanced")
+            }
+            return defaults
         }
         #endif
         return .standard

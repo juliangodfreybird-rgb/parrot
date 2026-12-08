@@ -193,8 +193,12 @@ struct PhoneRootView: View {
             && availableHeight - desiredHeight < 324 ? 70 : 16
         let availableWidth = mapWidth - rootInsets.leading - rootInsets.trailing - 16 - trailingMargin
 
-        return FloatingJoystick.Sizing(width: availableWidth, height: availableHeight,
-                                       expanded: joystickExpanded, advanced: session.settings.advancedControls)
+        let advanced = session.settings.advancedControls
+        let controlWidth: CGFloat = availableHeight < 109 ? 128 : 70
+        let speedWidth = advanced ? FloatingJoystick.speedColumnWidth + 10 : 0
+        let desiredWidth = desiredDiameter + controlWidth + speedWidth
+        return FloatingJoystick.Sizing(width: min(desiredWidth, availableWidth), height: availableHeight,
+                                       expanded: joystickExpanded, advanced: advanced)
     }
 
     private var joystickRendered: Bool { joystickSizing != nil }
@@ -211,7 +215,7 @@ struct PhoneRootView: View {
         ZStack {
             PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
                      favorites: places.favorites, current: session.current,
-                     confirmed: session.isConnected && !session.isLocationUncertain,
+                     confirmed: session.isConnected && !session.isLocationUncertain, session: session,
                      onDrop: dropPin, onFavorite: chooseFavorite, coveredBottom: liveCoveredBottom)
                 .onMapCameraChange { context in
                     guard mapWidth > 0, context.camera.distance > 0 else { return }

@@ -13,11 +13,15 @@ struct FloatingJoystick: View {
     nonisolated static let regularDiameter: CGFloat = 128
     nonisolated static let expandedDiameter: CGFloat = 230
 
+    nonisolated static let speedColumnWidth: CGFloat = 86
+
     struct Sizing {
         let compact: Bool
         let padding: CGFloat
         let controlSize: CGFloat
         let showsSpeedSlider: Bool
+        let speedSliderBelow: Bool
+        let sliderWidth: CGFloat
         let diameter: CGFloat
 
         init?(width: CGFloat, height: CGFloat, expanded: Bool, advanced: Bool) {
@@ -28,25 +32,69 @@ struct FloatingJoystick: View {
             let controlWidth = compact ? 2 * controlSize + 40 : controlSize + 10
             let desiredDiameter = expanded ? expandedDiameter : (compact ? 36 : regularDiameter)
             let maxDiameter = min(desiredDiameter, height - 2 * padding)
-            // Preserve the existing compact pad and keep the lock control reachable.
-            let minimumDiameter: CGFloat = compact ? 36 : min(96, maxDiameter)
+            // Keep the compact pad when the sheet leaves very little height.
+            let minimumDiameter: CGFloat = compact ? 36 : min(expanded ? 180 : 96, maxDiameter)
             let stickWidth = width - 2 * padding - controlWidth
-            guard stickWidth >= minimumDiameter else { return nil }
-            let showsSpeedSlider = advanced && stickWidth - 96 >= minimumDiameter
+            // Preserve the existing mount threshold even when Advanced is off.
+            let mountDiameter: CGFloat = compact ? 36 : min(96, maxDiameter)
+            guard stickWidth >= mountDiameter else { return nil }
+            let columnSpacing: CGFloat = compact ? 4 : 10
+            let minimumSliderWidth: CGFloat = compact ? 64 : speedColumnWidth
+            sliderWidth = min(speedColumnWidth, max(minimumSliderWidth, stickWidth - minimumDiameter - columnSpacing))
+            let columnWidth = sliderWidth + columnSpacing
+            let fitsBeside = stickWidth - columnWidth >= minimumDiameter
+            // Below the row, the slider and checkbox share a horizontal line.
+            let speedRowHeight: CGFloat = 44
+            let belowMinimum = min(minimumDiameter, stickWidth)
+            let fitsBelow = height - 2 * padding - speedRowHeight >= max(belowMinimum, compact ? controlSize : 0)
             self.compact = compact
             self.padding = padding
             self.controlSize = controlSize
-            self.showsSpeedSlider = showsSpeedSlider
-            diameter = min(maxDiameter, stickWidth - (showsSpeedSlider ? 96 : 0))
+            speedSliderBelow = advanced && !fitsBeside && fitsBelow
+            showsSpeedSlider = advanced && (fitsBeside || fitsBelow)
+            if speedSliderBelow {
+                diameter = min(maxDiameter, stickWidth, height - 2 * padding - speedRowHeight)
+            } else {
+                diameter = min(maxDiameter, stickWidth - (showsSpeedSlider ? columnWidth : 0))
+            }
         }
     }
 
     var body: some View {
         let compact = sizing.compact
         let controlSize = sizing.controlSize
+        VStack(alignment: .leading, spacing: 4) {
+            padRow
+            if sizing.speedSliderBelow {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if !compact { speedReadout }
+                        speedSlider.frame(height: 24)
+                    }
+                    if session.mode != .drive { turboButton }
+                }
+                .frame(width: sizing.diameter + (compact ? 2 * controlSize + 40 : controlSize + 10), height: 40)
+            }
+        }
+        .padding(sizing.padding)
+        .background {
+            RoundedRectangle(cornerRadius: 26)
+                .fill(.regularMaterial)
+                .overlay { RoundedRectangle(cornerRadius: 26).strokeBorder(.white.opacity(0.4), lineWidth: 1) }
+                .shadow(color: .black.opacity(0.16), radius: 9, y: 3)
+                .allowsHitTesting(false)
+        }
+        .onChange(of: session.magnitude) { _, magnitude in
+            if magnitude == 0 { thumb = .zero }
+        }
+    }
+
+    private var padRow: some View {
+        let compact = sizing.compact
+        let controlSize = sizing.controlSize
         let layout = compact ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 5))
 
-        HStack(spacing: compact ? 4 : 10) {
+        return HStack(spacing: compact ? 4 : 10) {
             stick(diameter: sizing.diameter)
                 .overlay(alignment: .topTrailing) {
                     if !compact { expandButton }
@@ -76,44 +124,43 @@ struct FloatingJoystick: View {
             .font(.body.weight(.semibold))
             .buttonStyle(.plain)
             .foregroundStyle(ParrotPalette.accent)
-            if sizing.showsSpeedSlider {
+            if sizing.showsSpeedSlider && !sizing.speedSliderBelow {
                 VStack(alignment: .leading, spacing: compact ? 0 : 4) {
-                    if !compact {
-                        Text(session.settings.unit.format(metersPerSecond: session.currentSpeed))
-                            .font(.caption.monospacedDigit())
-                            .lineLimit(1)
-                    }
-                    Slider(value: $session.sliderFraction) { Text("Speed") }
-                        .tint(turbo ? ParrotPalette.parrotOrange : nil)
-                        .frame(height: compact ? 24 : nil)
-                    Button { turbo.toggle() } label: {
-                        Label("Turbo", systemImage: turbo ? "checkmark.square.fill" : "square")
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                            .frame(width: 86, height: compact ? 16 : 24, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(turbo ? ParrotPalette.parrotOrange : Color.primary)
-                    .accessibilityLabel("Turbo")
-                    .accessibilityValue(turbo ? "On" : "Off")
-                    .accessibilityHint("Raises joystick top speed to 10 mph")
+                    if !compact { speedReadout }
+                    speedSlider
+                    if session.mode != .drive { turboButton }
                 }
-                .frame(width: 86)
+                .frame(width: sizing.sliderWidth)
             }
         }
-        .padding(sizing.padding)
-        .background {
-            RoundedRectangle(cornerRadius: 26)
-                .fill(.regularMaterial)
-                .overlay { RoundedRectangle(cornerRadius: 26).strokeBorder(.white.opacity(0.4), lineWidth: 1) }
-                .shadow(color: .black.opacity(0.16), radius: 9, y: 3)
-                .allowsHitTesting(false)
+    }
+
+    private var speedReadout: some View {
+        Text(session.settings.unit.format(metersPerSecond: session.currentSpeed))
+            .font(.caption.monospacedDigit())
+            .lineLimit(1)
+    }
+
+    private var speedSlider: some View {
+        Slider(value: $session.sliderFraction) { Text("Speed") }
+            .tint(turbo && session.mode != .drive ? ParrotPalette.parrotOrange : nil)
+            .frame(height: sizing.compact ? 24 : nil)
+    }
+
+    private var turboButton: some View {
+        Button { turbo.toggle() } label: {
+            Label("Turbo", systemImage: turbo ? "checkmark.square.fill" : "square")
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(width: sizing.sliderWidth, height: sizing.compact ? 16 : 24, alignment: .leading)
+                .contentShape(Rectangle())
         }
-        .onChange(of: session.magnitude) { _, magnitude in
-            if magnitude == 0 { thumb = .zero }
-        }
+        .buttonStyle(.plain)
+        .foregroundStyle(turbo ? ParrotPalette.parrotOrange : Color.primary)
+        .accessibilityLabel("Turbo")
+        .accessibilityValue(turbo ? "On" : "Off")
+        .accessibilityHint("Raises joystick top speed to at least 10 mph")
     }
 
     private func stick(diameter: CGFloat) -> some View {

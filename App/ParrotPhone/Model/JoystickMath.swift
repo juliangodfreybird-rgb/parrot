@@ -23,7 +23,7 @@ enum JoystickMath {
     static func speedRange(mode: TravelMode, turbo: Bool) -> ClosedRange<Double> {
         guard turbo else { return mode.speedRange }
         let topSpeed = 4.4704 // 10 mph in meters per second.
-        return min(mode.speedRange.lowerBound, topSpeed)...topSpeed
+        return mode.speedRange.lowerBound...max(mode.speedRange.upperBound, topSpeed)
     }
 
     static func normalSliderFraction(mode: TravelMode, turboFraction: Double) -> Double {
