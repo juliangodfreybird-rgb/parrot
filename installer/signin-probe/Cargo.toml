@@ -9,7 +9,7 @@ autobins = false
 apple-codesign-quick = "0.1"
 async-trait = "0.1"
 core-foundation = "0.10"
-idevice = { version = "0.1.68", default-features = false, features = ["installation_proxy", "usbmuxd"] }
+idevice = { version = "0.1.68", default-features = false, features = ["house_arrest", "installation_proxy", "usbmuxd"] }
 isideload = { git = "https://github.com/nab138/isideload.git", rev = "9816691cd2487bcaa972b05adeacc7e80b5bf247", default-features = false, features = ["install", "tokio-mt"] }
 libc = "0.2"
 plist = "1.10"

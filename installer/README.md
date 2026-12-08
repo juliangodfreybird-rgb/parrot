@@ -47,9 +47,21 @@ The probe uses the same Apple sign-in and 2FA flow. It checks Apple’s current 
 
 The default input is `~/Downloads/Parrot-test-tools/Parrot-iPhone.ipa`, pinned to the SHA-256 of the supplied unsigned Release build. Use `--ipa PATH` for a copy elsewhere. For a different trusted Release build, pass both `--ipa PATH` and `--sha256 SHA256` with the expected hash from that build. For an unsigned build with requested entitlements, include the expanded plist as `archived-expanded-entitlements.xcent` in the app bundle. The signing probe handles frameworks and dylibs. Embedded apps, app extensions and plugins require separate signing plans and are rejected. Input stays read-only. The probe cleans up its private staging on exit.
 
-Use `--dry-run` to sign, verify and repack locally. The dry run still checks the connected iPhone, Apple account, Keychain identity and saved profile. To install, review the masked bundle ID and type `yes` when prompted. The first install creates a new app called Parrot beside any iloader copy. Import the pairing file in the new app. A repeat install for the same bundle ID upgrades that app in place. Free Apple accounts allow up to three sideloaded apps on the device.
+Use `--dry-run` to sign, verify and repack locally. The dry run still checks the connected iPhone, Apple account, Keychain identity and saved profile. To install, review the masked bundle ID and type `yes` when prompted. The first install creates a new app called Parrot beside any iloader copy. The installer offers to transfer a pairing file to the new app. A repeat install for the same bundle ID upgrades that app in place. Free Apple accounts allow up to three sideloaded apps on the device.
 
 The probe uploads the signed IPA over AFC, requests installation or upgrade through Installation Proxy and looks up the installed bundle and version. On the iPhone, Developer Mode must be enabled. If iOS says Untrusted Developer, open **Settings → General → VPN & Device Management** and trust your Apple ID.
+
+## Step 5 pairing transfer
+
+After installation, approve the separate pairing transfer prompt. The probe uses the trusted USB pairing record from usbmuxd or the readable macOS Lockdown cache. For a new USB trust relationship, open the unlocked iPhone in Finder and approve **Trust** on the Mac and iPhone before retrying. It enables Wi-Fi debugging and uses the USB remote-pairing service to generate a record for Parrot. If remote pairing is unavailable, it transfers a compatible Lockdown record. Both formats include the iPhone’s device ID and are transferred over House Arrest. The probe keeps the export in memory and leaves any pending transfer for Parrot to process.
+
+Open Parrot on the iPhone to import the file. If a different record is already saved, choose **Use** or **Keep current**. If the container is unavailable, finish with Parrot’s manual pairing importer.
+
+To retry on an unlocked USB iPhone without signing in to Apple or reinstalling:
+
+```sh
+./installer/build/parrot-install-probe --stage-pairing-only
+```
 
 ## Pinned dependency adaptation
 

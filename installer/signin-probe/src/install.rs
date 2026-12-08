@@ -1,4 +1,5 @@
 mod ipa;
+mod pairing;
 
 use std::{
     env,
@@ -15,7 +16,7 @@ use idevice::{
     IdeviceError, IdeviceService,
     afc::{AfcClient, opcode::AfcFopenMode},
     installation_proxy::{InstallationProxyClient, InstallationProxyError},
-    provider::IdeviceProvider,
+    provider::{IdeviceProvider, UsbmuxdProvider},
     usbmuxd::{Connection, UsbmuxdAddr},
 };
 use isideload::dev::{certificates::CertificatesApi, teams::TeamsApi};
@@ -77,9 +78,13 @@ fn already_installed(error: &IdeviceError) -> bool {
     false
 }
 
-async fn provider_for(udid: &str) -> Result<impl IdeviceProvider> {
+fn usb_address() -> UsbmuxdAddr {
+    UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into())
+}
+
+async fn provider_for(udid: &str) -> Result<UsbmuxdProvider> {
     let no_device = || Failure::NoDevice.message().into_owned();
-    let address = UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into());
+    let address = usb_address();
     let mut mux = address.connect(1).await.map_err(|_| no_device())?;
     let devices = mux.get_devices().await.map_err(|_| no_device())?;
     let device = devices
@@ -146,7 +151,7 @@ async fn install_ipa(
     let operation = if upgrade {
         "Upgrade Parrot in place. The existing pairing import is preserved by the upgrade."
     } else {
-        "Install a NEW app called Parrot next to any existing iloader copy. Import your pairing file again in the new copy."
+        "Install a NEW app called Parrot next to any existing iloader copy. The installer will offer to transfer a pairing file for the new copy."
     };
     consent(&format!(
         "Bundle ID {masked_bundle}\n{operation}\nFree Apple accounts can have up to 3 sideloaded apps on the iPhone."
@@ -263,7 +268,7 @@ fn arguments(home: &Path) -> Result<(PathBuf, String, bool)> {
     let mut hash = None;
     let mut dry_run = false;
     let mut args = env::args_os().skip(1);
-    let usage = "Usage: parrot-install-probe [--ipa PATH] [--sha256 SHA256] [--dry-run]";
+    let usage = "Usage: parrot-install-probe [--ipa PATH] [--sha256 SHA256] [--dry-run] | --stage-pairing-only";
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--ipa") if input.is_none() => {
@@ -311,11 +316,20 @@ async fn run() -> Result<()> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or_else(|| report(Failure::LocalStorage))?;
-    let (input, hash, dry_run) = arguments(&home)?;
+    let stage_only = env::args_os().skip(1).eq(["--stage-pairing-only"]);
+    let install_args = if stage_only {
+        None
+    } else {
+        Some(arguments(&home)?)
+    };
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return Err("terminal_required — Run the install probe in an interactive Terminal.".into());
     }
     auth::initialize_tls().map_err(|error| error.to_string())?;
+    let Some((input, hash, dry_run)) = install_args else {
+        let (_directory, _lock) = private_directory(&home).map_err(report)?;
+        return pairing::standalone().await;
+    };
     let phones = discover_phones().await.map_err(|error| {
         if error == Failure::DevicePreflight {
             "device_locked — Unlock your iPhone and trust this Mac, then retry.".into()
@@ -457,6 +471,9 @@ async fn run() -> Result<()> {
         "Installed {masked_bundle}\nVersion {version}\nProfile expiry {}",
         expiry.to_xml_format()
     );
+    if let Err(error) = pairing::after_install(&provider, &bundle).await {
+        eprintln!("Installed. Finish pairing on iPhone. {error}");
+    }
     println!(
         "Open Parrot on your iPhone. If iOS says Untrusted Developer: Settings → General → VPN & Device Management → trust your Apple ID."
     );

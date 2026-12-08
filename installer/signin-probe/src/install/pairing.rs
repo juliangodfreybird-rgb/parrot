@@ -1,0 +1,628 @@
+use std::{
+    fmt, fs::OpenOptions, future::Future, io::Read, os::unix::fs::OpenOptionsExt, pin::Pin,
+    time::Duration,
+};
+
+use idevice::{
+    Idevice, IdeviceError, IdeviceService,
+    afc::{AfcClient, errors::AfcError, file::FileDescriptor, opcode::AfcFopenMode},
+    house_arrest::HouseArrestClient,
+    installation_proxy::InstallationProxyClient,
+    lockdown::LockdownClient,
+    pairing_file::PairingFile,
+    provider::{IdeviceProvider, UsbmuxdProvider},
+    remote_pairing::{RemotePairingLockdownService, RpPairingFile},
+    usbmuxd::Connection,
+};
+use plist::Value;
+use zeroize::Zeroizing;
+
+use super::{Result, usb_address};
+use crate::provision::{BUNDLE_PREFIX, consent, mask, same_udid, select};
+
+const MAX_BYTES: usize = 1024 * 1024;
+const DIRECTORY: &str = "/Documents/ParrotInstaller";
+const INCOMING: &str = "/Documents/ParrotInstaller/pairing.incoming";
+const STAGED: &str = "/Documents/ParrotInstaller/pairing.staged";
+const RECORD_ERROR: &str = "Could not prepare a complete pairing record for this iPhone.";
+
+struct PairedUsb<'a> {
+    usb: &'a UsbmuxdProvider,
+    record: PairingFile,
+}
+
+impl fmt::Debug for PairedUsb<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PairedUsb")
+    }
+}
+
+impl IdeviceProvider for PairedUsb<'_> {
+    fn connect(
+        &self,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<Idevice, IdeviceError>> + Send>> {
+        self.usb.connect(port)
+    }
+
+    fn label(&self) -> &str {
+        self.usb.label()
+    }
+
+    fn get_pairing_file(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<PairingFile, IdeviceError>> + Send>> {
+        let record = self.record.clone();
+        Box::pin(async move { Ok(record) })
+    }
+}
+
+fn disk_record(udid: &str) -> Option<PairingFile> {
+    if !valid_udid(udid) {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+        .open(format!("/private/var/db/lockdown/{udid}.plist"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_BYTES {
+        return None;
+    }
+    PairingFile::from_bytes(&bytes).ok()
+}
+
+fn valid_udid(udid: &str) -> bool {
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    (udid.len() == 40 && hex(udid))
+        || (udid.len() == 25
+            && udid
+                .split_once('-')
+                .is_some_and(|(a, b)| a.len() == 8 && b.len() == 16 && hex(a) && hex(b)))
+}
+
+fn validate_record(bytes: &[u8], udid: &str) -> Result<()> {
+    if bytes.len() > MAX_BYTES || !valid_udid(udid) {
+        return Err(RECORD_ERROR.into());
+    }
+    let Value::Dictionary(fields) =
+        Value::from_reader(std::io::Cursor::new(bytes)).map_err(|_| RECORD_ERROR)?
+    else {
+        return Err(RECORD_ERROR.into());
+    };
+    let string = |key| {
+        fields
+            .get(key)
+            .and_then(Value::as_string)
+            .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+    };
+    if !string("UDID").is_some_and(|id| valid_udid(id) && same_udid(id, udid)) {
+        return Err(RECORD_ERROR.into());
+    }
+    let data = |key| fields.get(key).and_then(Value::as_data);
+    let valid = if ["public_key", "private_key", "identifier"]
+        .into_iter()
+        .any(|key| fields.contains_key(key))
+    {
+        string("identifier").is_some()
+            && ["public_key", "private_key"]
+                .into_iter()
+                .all(|key| data(key).is_some_and(|d| d.len() == 32))
+            && (!fields.contains_key("alt_irk") || data("alt_irk").is_some_and(|d| d.len() == 16))
+    } else {
+        ["HostID", "SystemBUID", "WiFiMACAddress"]
+            .into_iter()
+            .all(|key| string(key).is_some())
+            && [
+                "DeviceCertificate",
+                "HostCertificate",
+                "HostPrivateKey",
+                "RootCertificate",
+                "RootPrivateKey",
+                "EscrowBag",
+            ]
+            .into_iter()
+            .all(|key| data(key).is_some_and(|d| !d.is_empty()))
+    };
+    if !valid {
+        return Err(RECORD_ERROR.into());
+    }
+    Ok(())
+}
+
+fn encode_record(mut record: PairingFile, udid: &str) -> Result<Zeroizing<Vec<u8>>> {
+    if record
+        .udid
+        .as_deref()
+        .is_some_and(|id| !valid_udid(id) || !same_udid(id, udid))
+    {
+        return Err(RECORD_ERROR.into());
+    }
+    record.udid = Some(udid.to_owned());
+    let bytes = Zeroizing::new(record.serialize().map_err(|_| RECORD_ERROR)?);
+    validate_record(&bytes, udid)?;
+    Ok(bytes)
+}
+
+async fn paired_usb(usb: &UsbmuxdProvider) -> Result<PairedUsb<'_>> {
+    let trust_error = "Could not read a trusted USB pairing record. Open the iPhone in Finder, unlock it, approve Trust on the Mac and iPhone, then retry.";
+    let record = usb
+        .get_pairing_file()
+        .await
+        .ok()
+        .or_else(|| disk_record(&usb.udid))
+        .ok_or(trust_error)?;
+    let mut lockdown = LockdownClient::connect(usb)
+        .await
+        .map_err(|_| trust_error)?;
+    lockdown
+        .start_session(&record)
+        .await
+        .map_err(|_| trust_error)?;
+    Ok(PairedUsb { usb, record })
+}
+
+trait StageFile {
+    async fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), IdeviceError>;
+    async fn close(self) -> std::result::Result<(), IdeviceError>;
+}
+
+impl StageFile for FileDescriptor<'_> {
+    async fn write(&mut self, bytes: &[u8]) -> std::result::Result<(), IdeviceError> {
+        self.write_entire(bytes).await
+    }
+
+    async fn close(self) -> std::result::Result<(), IdeviceError> {
+        FileDescriptor::close(self).await
+    }
+}
+
+trait StageAfc {
+    async fn mkdir(&mut self, path: &str) -> std::result::Result<(), IdeviceError>;
+    async fn exists(&mut self, path: &str) -> std::result::Result<bool, IdeviceError>;
+    async fn unlink(&mut self, path: &str) -> std::result::Result<(), IdeviceError>;
+    async fn create(
+        &mut self,
+        path: &str,
+    ) -> std::result::Result<impl StageFile + '_, IdeviceError>;
+    async fn publish(&mut self, from: &str, to: &str) -> std::result::Result<(), IdeviceError>;
+}
+
+impl StageAfc for AfcClient {
+    async fn mkdir(&mut self, path: &str) -> std::result::Result<(), IdeviceError> {
+        self.mk_dir(path).await
+    }
+
+    async fn exists(&mut self, path: &str) -> std::result::Result<bool, IdeviceError> {
+        match self.get_file_info_raw(path).await {
+            Ok(_) => Ok(true),
+            Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn unlink(&mut self, path: &str) -> std::result::Result<(), IdeviceError> {
+        match self.remove(path).await {
+            Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => Ok(()),
+            result => result,
+        }
+    }
+
+    async fn create(
+        &mut self,
+        path: &str,
+    ) -> std::result::Result<impl StageFile + '_, IdeviceError> {
+        self.open(path, AfcFopenMode::WrOnly).await
+    }
+
+    async fn publish(&mut self, from: &str, to: &str) -> std::result::Result<(), IdeviceError> {
+        self.rename(from, to).await
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Staged {
+    Published,
+    Pending,
+}
+
+async fn stage(
+    afc: &mut impl StageAfc,
+    record: impl Future<Output = Result<Zeroizing<Vec<u8>>>>,
+) -> Result<Staged> {
+    let failed = |_| "Could not stage the pairing file on this iPhone.".to_owned();
+    match afc.mkdir(DIRECTORY).await {
+        Ok(()) | Err(IdeviceError::Afc(AfcError::ObjectExists)) => {}
+        Err(error) => return Err(failed(error)),
+    }
+    afc.unlink(INCOMING).await.map_err(failed)?;
+    if afc.exists(STAGED).await.map_err(failed)? {
+        return Ok(Staged::Pending);
+    }
+    let bytes = record.await?;
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err(RECORD_ERROR.into());
+    }
+    let result = async {
+        let mut file = afc.create(INCOMING).await?;
+        let written = file.write(&bytes).await;
+        let closed = file.close().await;
+        written.and(closed)?;
+        afc.publish(INCOMING, STAGED).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = afc.unlink(INCOMING).await;
+    }
+    result.map_err(failed)?;
+    Ok(Staged::Published)
+}
+
+async fn remote_record(usb: &PairedUsb<'_>) -> Result<Zeroizing<Vec<u8>>> {
+    let name = format!("Parrot-{:016x}", rand::random::<u64>());
+    let mut client = RemotePairingLockdownService::connect(usb)
+        .await
+        .map_err(|_| RECORD_ERROR)?
+        .into_client(&name)
+        .map_err(|_| RECORD_ERROR)?;
+    let mut record = RpPairingFile::generate(&name);
+    // The USB remote-pairing service uses this PIN over the trusted Lockdown connection.
+    client
+        .connect(&mut record, async || "000000".to_owned())
+        .await
+        .map_err(|_| RECORD_ERROR)?;
+    let bytes = Zeroizing::new(record.to_bytes());
+    let mut fields: plist::Dictionary = plist::from_bytes(&bytes).map_err(|_| RECORD_ERROR)?;
+    fields.insert("UDID".into(), usb.usb.udid.clone().into());
+    let mut bytes = Zeroizing::new(Vec::new());
+    plist::to_writer_xml(&mut *bytes, &fields).map_err(|_| RECORD_ERROR)?;
+    validate_record(&bytes, &usb.usb.udid)?;
+    Ok(bytes)
+}
+
+async fn prepare_record(usb: &PairedUsb<'_>) -> Result<Zeroizing<Vec<u8>>> {
+    let wifi_error = "Could not enable Wi-Fi debugging. Unlock your iPhone and try again.";
+    let mut lockdown = LockdownClient::connect(usb).await.map_err(|_| wifi_error)?;
+    lockdown
+        .start_session(&usb.record)
+        .await
+        .map_err(|_| wifi_error)?;
+    lockdown
+        .set_value(
+            "EnableWifiDebugging",
+            true.into(),
+            Some("com.apple.mobile.wireless_lockdown"),
+        )
+        .await
+        .map_err(|_| wifi_error)?;
+    drop(lockdown);
+    if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(30), remote_record(usb)).await {
+        return Ok(bytes);
+    }
+    encode_record(usb.record.clone(), &usb.usb.udid)
+}
+
+async fn transfer(usb: &PairedUsb<'_>, bundle: &str) -> Result<()> {
+    let container_error =
+        "Parrot’s app container is unavailable. Import the pairing file manually on your iPhone.";
+    let house = HouseArrestClient::connect(usb)
+        .await
+        .map_err(|_| container_error)?;
+    let mut afc = house
+        .vend_container(bundle)
+        .await
+        .map_err(|_| container_error)?;
+    match stage(&mut afc, prepare_record(usb)).await? {
+        Staged::Published => {
+            println!("Pairing file transferred. Open Parrot on your iPhone to finish pairing.")
+        }
+        Staged::Pending => println!(
+            "A pairing file is already waiting. Open Parrot on your iPhone to finish pairing."
+        ),
+    }
+    Ok(())
+}
+
+fn confirm_transfer() -> Result<()> {
+    consent("Transfer this Mac’s trusted pairing record to Parrot over USB and enable Wi-Fi debugging on this iPhone?")
+        .map_err(|error| error.message().into_owned())
+}
+
+pub(super) async fn after_install(usb: &UsbmuxdProvider, bundle: &str) -> Result<()> {
+    confirm_transfer()?;
+    transfer(&paired_usb(usb).await?, bundle).await
+}
+
+pub(super) async fn standalone() -> Result<()> {
+    let address = usb_address();
+    let no_device = |_| "Connect your iPhone over USB and try again.".to_owned();
+    let mut mux = address.connect(1).await.map_err(no_device)?;
+    let mut phones = Vec::new();
+    for device in mux.get_devices().await.map_err(no_device)? {
+        if device.connection_type != Connection::Usb || !valid_udid(&device.udid) {
+            continue;
+        }
+        let usb = device.to_provider(address.clone(), "Parrot Installer");
+        let product = tokio::time::timeout(Duration::from_secs(10), async {
+            LockdownClient::connect(&usb)
+                .await?
+                .get_value(Some("ProductType"), None)
+                .await
+        })
+        .await;
+        if matches!(product, Ok(Ok(Value::String(product))) if product.starts_with("iPhone")) {
+            phones.push(usb);
+        }
+    }
+    let usb = match phones.as_slice() {
+        [] => return Err("Connect and unlock your iPhone over USB, then try again.".into()),
+        [usb] => usb,
+        phones => {
+            for (index, usb) in phones.iter().enumerate() {
+                eprintln!("{}. USB iPhone {}", index + 1, mask(&usb.udid, 4));
+            }
+            &phones[select(phones.len()).map_err(|error| error.message().into_owned())?]
+        }
+    };
+    eprintln!("USB iPhone {}", mask(&usb.udid, 4));
+    confirm_transfer()?;
+    let paired = paired_usb(usb).await?;
+    let lookup_error =
+        "Could not look up the installed Parrot app. Unlock your iPhone and try again.";
+    let mut proxy = InstallationProxyClient::connect(&paired)
+        .await
+        .map_err(|_| lookup_error)?;
+    let mut bundles: Vec<_> = proxy
+        .get_apps(Some("User"), None)
+        .await
+        .map_err(|_| lookup_error)?
+        .into_keys()
+        .filter(|bundle| {
+            bundle.strip_prefix(BUNDLE_PREFIX).is_some_and(|team| {
+                team.len() >= 5 && team.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        })
+        .collect();
+    bundles.sort_unstable();
+    let bundle = match bundles.as_slice() {
+        [] => return Err("Install a developer-signed copy of Parrot on this iPhone first.".into()),
+        [bundle] => bundle,
+        bundles => {
+            for (index, bundle) in bundles.iter().enumerate() {
+                eprintln!(
+                    "{}. Parrot (team {})",
+                    index + 1,
+                    mask(&bundle[BUNDLE_PREFIX.len()..], 2)
+                );
+            }
+            &bundles[select(bundles.len()).map_err(|error| error.message().into_owned())?]
+        }
+    };
+    transfer(&paired, bundle).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plist::Dictionary;
+
+    const UDID: &str = "01234567-0123456789abcdef";
+
+    fn record() -> Dictionary {
+        let mut fields = Dictionary::new();
+        for (key, value) in [
+            ("HostID", "fixture-host"),
+            ("SystemBUID", "fixture-system"),
+            ("WiFiMACAddress", "00:11:22:33:44:55"),
+            ("UDID", UDID),
+        ] {
+            fields.insert(key.into(), value.into());
+        }
+        for key in [
+            "DeviceCertificate",
+            "HostCertificate",
+            "HostPrivateKey",
+            "RootCertificate",
+            "RootPrivateKey",
+            "EscrowBag",
+        ] {
+            fields.insert(key.into(), Value::Data(vec![1]));
+        }
+        fields
+    }
+
+    fn serialize(fields: Dictionary) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        plist::to_writer_binary(&mut bytes, &fields).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn validates_complete_record_for_selected_device() {
+        assert!(validate_record(&serialize(record()), UDID).is_ok());
+        let mut fields = record();
+        fields.insert("UDID".into(), "11234567-0123456789abcdef".into());
+        assert!(validate_record(&serialize(fields), UDID).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_empty_or_wrongly_typed_fields_and_oversize() {
+        for (key, value) in record() {
+            let mut fields = record();
+            fields.remove(&key);
+            assert!(
+                validate_record(&serialize(fields.clone()), UDID).is_err(),
+                "{key}"
+            );
+            fields.insert(
+                key.clone(),
+                match value {
+                    Value::String(_) => "".into(),
+                    _ => Value::Data(vec![]),
+                },
+            );
+            assert!(
+                validate_record(&serialize(fields.clone()), UDID).is_err(),
+                "{key}"
+            );
+            fields.insert(key.clone(), Value::Boolean(true));
+            assert!(validate_record(&serialize(fields), UDID).is_err(), "{key}");
+        }
+        assert!(validate_record(&vec![0; MAX_BYTES + 1], UDID).is_err());
+    }
+
+    #[test]
+    fn validates_remote_record_key_lengths_and_device_id() {
+        let mut fields = Dictionary::new();
+        fields.insert("UDID".into(), UDID.into());
+        fields.insert("identifier".into(), "fixture-identifier".into());
+        fields.insert("public_key".into(), Value::Data(vec![1; 32]));
+        fields.insert("private_key".into(), Value::Data(vec![2; 32]));
+        assert!(validate_record(&serialize(fields.clone()), UDID).is_ok());
+        fields.insert("alt_irk".into(), Value::Data(vec![3; 15]));
+        assert!(validate_record(&serialize(fields.clone()), UDID).is_err());
+        fields.insert("alt_irk".into(), Value::Data(vec![3; 16]));
+        fields.insert("private_key".into(), Value::Data(vec![2; 31]));
+        assert!(validate_record(&serialize(fields.clone()), UDID).is_err());
+        fields.insert("private_key".into(), Value::Data(vec![2; 32]));
+        fields.remove("UDID");
+        assert!(validate_record(&serialize(fields), UDID).is_err());
+    }
+
+    #[derive(Default)]
+    struct MockAfc {
+        calls: Vec<&'static str>,
+        pending: bool,
+        fail: Option<&'static str>,
+    }
+
+    type DeviceResult<T> = std::result::Result<T, IdeviceError>;
+
+    impl MockAfc {
+        fn call(&mut self, action: &'static str) -> DeviceResult<()> {
+            self.calls.push(action);
+            if self.fail == Some(action) {
+                Err(AfcError::ObjectNotFound.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct MockFile<'a>(&'a mut MockAfc);
+
+    impl StageFile for MockFile<'_> {
+        async fn write(&mut self, bytes: &[u8]) -> DeviceResult<()> {
+            assert_eq!(bytes, b"record");
+            self.0.call("write")
+        }
+
+        async fn close(self) -> DeviceResult<()> {
+            self.0.call("close")
+        }
+    }
+
+    impl StageAfc for MockAfc {
+        async fn mkdir(&mut self, path: &str) -> DeviceResult<()> {
+            assert_eq!(path, DIRECTORY);
+            self.call("mkdir")
+        }
+
+        async fn exists(&mut self, path: &str) -> DeviceResult<bool> {
+            assert_eq!(path, STAGED);
+            self.call("exists")?;
+            Ok(self.pending)
+        }
+
+        async fn unlink(&mut self, path: &str) -> DeviceResult<()> {
+            assert_eq!(path, INCOMING);
+            self.call("unlink")
+        }
+
+        async fn create(&mut self, path: &str) -> DeviceResult<impl StageFile + '_> {
+            assert_eq!(path, INCOMING);
+            self.call("create")?;
+            Ok(MockFile(self))
+        }
+
+        async fn publish(&mut self, from: &str, to: &str) -> DeviceResult<()> {
+            assert_eq!((from, to), (INCOMING, STAGED));
+            self.call("rename")
+        }
+    }
+
+    #[tokio::test]
+    async fn closes_before_publishing() {
+        let mut afc = MockAfc::default();
+        assert_eq!(
+            stage(&mut afc, async { Ok(Zeroizing::new(b"record".to_vec())) })
+                .await
+                .unwrap(),
+            Staged::Published
+        );
+        assert_eq!(
+            afc.calls,
+            [
+                "mkdir", "unlink", "exists", "create", "write", "close", "rename"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn leaves_pending_file_and_cleans_abandoned_incoming() {
+        let mut afc = MockAfc {
+            pending: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            stage(&mut afc, async {
+                panic!("a pending transfer must not generate another record")
+            })
+            .await
+            .unwrap(),
+            Staged::Pending
+        );
+        assert_eq!(afc.calls, ["mkdir", "unlink", "exists"]);
+    }
+
+    #[tokio::test]
+    async fn cleans_up_after_write_close_or_rename_failure() {
+        for fail in ["write", "close", "rename"] {
+            let mut afc = MockAfc {
+                fail: Some(fail),
+                ..Default::default()
+            };
+            assert!(
+                stage(&mut afc, async { Ok(Zeroizing::new(b"record".to_vec())) })
+                    .await
+                    .is_err()
+            );
+            let mut expected = vec!["mkdir", "unlink", "exists", "create", "write", "close"];
+            if fail == "rename" {
+                expected.push("rename");
+            }
+            expected.push("unlink");
+            assert_eq!(afc.calls, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_oversize_before_opening_file() {
+        let mut afc = MockAfc::default();
+        assert!(
+            stage(&mut afc, async {
+                Ok(Zeroizing::new(vec![0; MAX_BYTES + 1]))
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(afc.calls, ["mkdir", "unlink", "exists"]);
+    }
+}

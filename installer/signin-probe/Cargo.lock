@@ -1441,6 +1441,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "isideload"
 version = "0.6.0"
+source = "git+https://github.com/nab138/isideload.git?rev=9816691cd2487bcaa972b05adeacc7e80b5bf247#9816691cd2487bcaa972b05adeacc7e80b5bf247"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -1480,7 +1481,6 @@ dependencies = [
  "uuid",
  "web-time",
  "x509-cert 0.2.5",
- "zeroize",
  "zip",
 ]
 
