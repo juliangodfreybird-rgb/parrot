@@ -49,7 +49,7 @@ extension View {
     }
 }
 
-private struct TutorialRow: Identifiable {
+struct TutorialRow: Identifiable {
     let id = UUID()
     let symbol: String
     let title: String
@@ -57,7 +57,7 @@ private struct TutorialRow: Identifiable {
     var tint: Color = ParrotPalette.accent
 }
 
-private struct TutorialPage: Identifiable {
+struct TutorialPage: Identifiable {
     let id = UUID()
     let symbol: String?   // nil means the Parrot logo
     let title: String
@@ -65,84 +65,93 @@ private struct TutorialPage: Identifiable {
     let rows: [TutorialRow]
 }
 
-private let tutorialPages: [TutorialPage] = [
+let tutorialPages: [TutorialPage] = [
     TutorialPage(symbol: nil, title: "Welcome to Parrot", subtitle: "Move your iPhone’s location anywhere.", rows: [
         TutorialRow(symbol: "location.fill", title: "Teleport anywhere",
-                    detail: "Search for a place or drop a pin, and your iPhone is there."),
+                    detail: "Search or drop a pin to jump there."),
         TutorialRow(symbol: "point.topleft.down.to.point.bottomright.curvepath", title: "Walk, bike, or drive routes",
                     detail: "Plan a route and watch your iPhone follow it."),
         TutorialRow(symbol: "gamecontroller", title: "Steer with a joystick",
                     detail: "Move around the map by hand, in real time.")
     ]),
     TutorialPage(symbol: "antenna.radiowaves.left.and.right", title: "Get connected",
-                 subtitle: "A one-time setup, in Settings → Setup.", rows: [
+                 subtitle: "Set up Parrot on this iPhone.", rows: [
         TutorialRow(symbol: "hammer", title: "Turn on Developer Mode",
-                    detail: "Settings → Privacy & Security → Developer Mode. Turn it on and restart."),
-        TutorialRow(symbol: "lock.shield", title: "Connect LocalDevVPN",
-                    detail: "Install it and switch it on before using Parrot."),
-        TutorialRow(symbol: "doc.badge.plus", title: "Import your pairing file",
-                    detail: "In iloader on your Mac: Manage Pairing File → Export, then AirDrop it here."),
+                    detail: "Settings → Privacy & Security. Then restart."),
+        TutorialRow(symbol: "lock.shield", title: "Turn on LocalDevVPN",
+                    detail: "Keep other VPNs off."),
+        TutorialRow(symbol: "doc.badge.plus", title: "Pairing file",
+                    detail: "Added automatically from Parrot for Mac, or AirDrop one from iloader."),
         TutorialRow(symbol: "iphone.gen3", title: "Check the iPhone icon",
-                    detail: "Red: not connected. Teal: ready. Orange: unsure. Filled: faking.")
+                    detail: "Red slash = disconnected. Teal = ready. Orange = unsure. Teal fill = faking.")
+    ]),
+    TutorialPage(symbol: "wifi", title: "No Wi-Fi?",
+                 subtitle: "Connecting needs Wi-Fi or Airplane Mode.", rows: [
+        TutorialRow(symbol: "wifi", title: "Any Wi-Fi works",
+                    detail: "Even without internet."),
+        TutorialRow(symbol: "airplane", title: "On mobile data",
+                    detail: "Airplane Mode on, start faking, then off."),
+        TutorialRow(symbol: "magnifyingglass", title: "Search needs internet",
+                    detail: "Or tap the map. Wi-Fi Assist helps.")
     ]),
     TutorialPage(symbol: "location.fill", title: "Teleport",
                  subtitle: "Jump to any place on Earth.", rows: [
         TutorialRow(symbol: "magnifyingglass", title: "Search or tap the map",
-                    detail: "Search for a place or coordinates, or tap the map to drop a pin."),
+                    detail: "Find a place or coordinates, or tap to drop a pin."),
         TutorialRow(symbol: "location.fill", title: "Teleport here",
-                    detail: "Tap Teleport here to send your iPhone to the pin."),
+                    detail: "Move your iPhone to the pin."),
         TutorialRow(symbol: "arrow.uturn.backward", title: "Restore real location",
-                    detail: "Tap the Restore real location button on the map to bring your real location back."),
+                    detail: "Tap Restore real location on the map."),
         TutorialRow(symbol: "circle.fill", title: "The orange dot is you",
-                    detail: "It marks your real location, and shows only while you’re not faking.",
+                    detail: "It shows your real location while faking is off.",
                     tint: ParrotPalette.parrotOrange)
     ]),
     TutorialPage(symbol: "point.topleft.down.to.point.bottomright.curvepath", title: "Routes",
                  subtitle: "Send your iPhone on a trip.", rows: [
         TutorialRow(symbol: "mappin.and.ellipse", title: "Add stops",
-                    detail: "In the Route tab, touch and hold the map to add a start, a destination, and stops along the way."),
+                    detail: "In Route, touch and hold the map to add stops."),
         TutorialRow(symbol: "figure.walk", title: "Walk, Bike, or Drive",
-                    detail: "Pick how you travel. Each mode has its own speed."),
+                    detail: "Each mode has its own speed."),
         TutorialRow(symbol: "road.lanes", title: "Follow real roads",
-                    detail: "Turn on “Follow real roads” in the route options. Turn it off for straight lines."),
+                    detail: "In route options, turn it off for straight lines."),
         TutorialRow(symbol: "pause.fill", title: "Pause or stop any time",
-                    detail: "Pause and Stop are in the status bar, even when the sheet is collapsed.")
+                    detail: "Use Pause or Stop in the status bar.")
     ]),
     TutorialPage(symbol: "figure.walk.motion", title: "Wander and House",
                  subtitle: "Lifelike movement, without steering.", rows: [
         TutorialRow(symbol: "figure.walk.motion", title: "Wander",
-                    detail: "Strolls around an area for you. Town follows real streets, and Park follows paths you draw."),
+                    detail: "Town follows streets. Park follows paths you draw."),
         TutorialRow(symbol: "house.fill", title: "House",
-                    detail: "Outline a house with at least 3 corners, and your iPhone moves around slowly inside it."),
+                    detail: "Mark 3 or more corners to move slowly inside."),
         TutorialRow(symbol: "bed.double.fill", title: "Bedroom and activity",
-                    detail: "Optionally place a bedroom where it stays at night, and choose how active it is."),
+                    detail: "Add a bedroom for nights and set activity."),
         TutorialRow(symbol: "play.fill", title: "Start, pause, stop",
-                    detail: "Use the bar at the top of each tab to start, pause, or stop.")
+                    detail: "Use the controls at the top of each tab.")
     ]),
     TutorialPage(symbol: "gamecontroller", title: "Joystick",
                  subtitle: "Steer in real time.", rows: [
         TutorialRow(symbol: "gamecontroller", title: "Show the joystick",
                     detail: "Tap the Joystick button on the map."),
         TutorialRow(symbol: "hand.draw", title: "Drag to move",
-                    detail: "Drag to steer. Past the edge is full speed."),
+                    detail: "Past the edge is full speed."),
         TutorialRow(symbol: "arrow.up.left.and.arrow.down.right", title: "Make it bigger",
-                    detail: "The expand button gives you a larger pad."),
+                    detail: "Tap Expand for a larger pad."),
         TutorialRow(symbol: "lock.fill", title: "Keep moving",
-                    detail: "The lock keeps you moving after you let go."),
+                    detail: "Tap Lock to keep moving."),
         TutorialRow(symbol: "bolt.fill", title: "Turbo",
-                    detail: "With Advanced controls on, go up to 10 mph.",
+                    detail: "Up to 10 mph with Advanced controls.",
                     tint: ParrotPalette.parrotOrange)
     ]),
     TutorialPage(symbol: "checkmark.shield", title: "Keep it running",
                  subtitle: "A few things to know.", rows: [
         TutorialRow(symbol: "lock.iphone", title: "Locking is fine",
-                    detail: "You can lock your iPhone or use other apps while Parrot runs."),
+                    detail: "Lock your iPhone or use other apps."),
         TutorialRow(symbol: "xmark.app", title: "Don’t swipe Parrot away",
-                    detail: "Closing it in the app switcher ends the fake location."),
-        TutorialRow(symbol: "calendar.badge.clock", title: "Reinstall every 7 days",
-                    detail: "Free sideloaded apps expire after 7 days and need reinstalling."),
+                    detail: "Quitting ends the fake location."),
+        TutorialRow(symbol: "calendar.badge.clock", title: "Renews every 7 days",
+                    detail: "Parrot for Mac renews it over USB or Wi-Fi."),
         TutorialRow(symbol: "gearshape", title: "More in Settings",
-                    detail: "Settings has units, Advanced controls, setup, and more. You can reopen this tour there.")
+                    detail: "Change units or reopen this tour.")
     ])
 ]
 
@@ -259,9 +268,17 @@ private struct TutorialPageView: View {
     @State private var bounce = 0
 
     var body: some View {
+        GeometryReader { geometry in
+            scrollContent(compact: geometry.size.height < 520)
+        }
+        .onChange(of: isCurrent) { _, now in if now { bounce += 1 } }
+        .onAppear { if isCurrent { bounce += 1 } }
+    }
+
+    private func scrollContent(compact: Bool) -> some View {
         ScrollView {
-            VStack(spacing: 28) {
-                hero
+            VStack(spacing: compact ? 16 : 28) {
+                hero(compact: compact)
                     .accessibilityHidden(true)
                     .padding(.top, 12)
                 VStack(spacing: 8) {
@@ -276,7 +293,7 @@ private struct TutorialPageView: View {
                             .multilineTextAlignment(.center)
                     }
                 }
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: compact ? 12 : 24) {
                     ForEach(page.rows) { row in
                         HStack(alignment: .top, spacing: 16) {
                             Image(systemName: row.symbol)
@@ -299,33 +316,32 @@ private struct TutorialPageView: View {
             }
             .frame(maxWidth: 500)
             .padding(.horizontal, 28)
-            .padding(.bottom, 24)
+            .padding(.bottom, compact ? 16 : 24)
             .frame(maxWidth: .infinity)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .onChange(of: isCurrent) { _, now in if now { bounce += 1 } }
-        .onAppear { if isCurrent { bounce += 1 } }
     }
 
-    @ViewBuilder private var hero: some View {
+    @ViewBuilder private func hero(compact: Bool) -> some View {
         if let symbol = page.symbol {
-            symbolHero(symbol)
+            symbolHero(symbol, compact: compact)
         } else {
+            let size: CGFloat = compact ? 96 : 112
             Image("ParrotLogo")
                 .resizable()
                 .scaledToFit()
-                .frame(width: 112, height: 112)
+                .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: 25, style: .continuous))
                 .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
         }
     }
 
-    @ViewBuilder private func symbolHero(_ name: String) -> some View {
+    @ViewBuilder private func symbolHero(_ name: String, compact: Bool) -> some View {
         let image = Image(systemName: name)
-            .font(.system(size: 80, weight: .regular))
+            .font(.system(size: compact ? 64 : 80, weight: .regular))
             .symbolRenderingMode(.hierarchical)
             .foregroundStyle(ParrotPalette.accent)
-            .frame(height: 96)
+            .frame(height: compact ? 80 : 96)
         if #available(iOS 17.0, *), !reduceMotion {
             image.symbolEffect(.bounce, value: bounce)
         } else {
