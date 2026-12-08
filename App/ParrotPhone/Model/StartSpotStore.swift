@@ -31,6 +31,9 @@ final class StartSpotStore {
         return await locator.currentLocation()
     }
 
+    /// A fresh one-shot reading of where the phone really is, ignoring any saved start spot.
+    func freshLocation() async -> Coordinate? { await locator.currentLocation() }
+
     /// Keep the reading once the first fake write succeeds.
     func remember(_ coordinate: Coordinate?) {
         guard startSpot == nil, let coordinate else { return }

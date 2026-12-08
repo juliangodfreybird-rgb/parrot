@@ -7,6 +7,7 @@ struct PlaceSearchPanel: View {
     let search: any PlaceSearching
     let prompt: String
     let onChoose: (PlaceResult) -> Void
+    var currentLocation: CurrentLocationSource?
     let onFocus: () -> Void
     let isCompact: Bool
     let showsSheetDetails: Bool
@@ -17,13 +18,34 @@ struct PlaceSearchPanel: View {
     @State private var message: String?
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var realFix: Coordinate?
+    @State private var realFixFailed = false
+    @State private var isReadingReal = false
     @FocusState private var focused: Bool
+
+    private var showsCurrentLocation: Bool {
+        currentLocation != nil && focused && query.isEmpty && results.isEmpty && message == nil
+    }
+
+    private var currentCoordinate: Coordinate? {
+        guard let currentLocation else { return nil }
+        return CurrentLocationChoice.resolve(isSimulating: currentLocation.isSimulating,
+                                             simulated: currentLocation.simulated, real: realFix)
+    }
+
+    private var currentLocationUnavailable: Bool {
+        guard let currentLocation else { return true }
+        return currentCoordinate == nil && (currentLocation.isSimulating || realFixFailed)
+    }
 
     var body: some View {
         VStack(spacing: 4) {
             field.padding(.horizontal, 18)
-            if !results.isEmpty || message != nil {
+            if showsCurrentLocation || !results.isEmpty || message != nil {
                 List {
+                    if showsCurrentLocation {
+                        Section { currentLocationRow }
+                    }
                     if !results.isEmpty {
                         Section("Search results") {
                             ForEach(results) { result in
@@ -41,11 +63,16 @@ struct PlaceSearchPanel: View {
                 .phoneTabBarScrollClearance()
             }
         }
-        .onChange(of: focused) { _, isFocused in if isFocused { onFocus() } }
+        .onChange(of: focused) { _, isFocused in
+            if isFocused {
+                onFocus()
+                refreshRealFix()
+            }
+        }
         .onChange(of: isCompact) { _, compact in if compact { focused = false } }
         .onChange(of: showsSheetDetails) { _, visible in if !visible { focused = false } }
         .onChange(of: query) { _, _ in clearResults() }
-        .onChange(of: !results.isEmpty || message != nil, initial: true) { _, showingResults in
+        .onChange(of: showsCurrentLocation || !results.isEmpty || message != nil, initial: true) { _, showingResults in
             if isShowingResults != showingResults { isShowingResults = showingResults }
         }
         .onDisappear {
@@ -73,6 +100,55 @@ struct PlaceSearchPanel: View {
         .padding(.horizontal, 12)
         .frame(minHeight: 44)
         .background(.quaternary.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var currentLocationRow: some View {
+        let unavailable = currentLocationUnavailable
+        let subtitle = unavailable ? "Location unavailable"
+            : currentCoordinate.map { String(format: "%.4f, %.4f", $0.latitude, $0.longitude) } ?? "Where your iPhone is now"
+        return Button { chooseCurrentLocation() } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "location.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(unavailable ? Color.secondary : ParrotPalette.accent, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Current Location")
+                    Text(subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(unavailable)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Current Location")
+        .accessibilityValue(subtitle)
+        .accessibilityHint("Adds a stop at where your iPhone is now")
+    }
+
+    /// Reads the real location once per focus, only when not faking and the tutorial isn't showing.
+    private func refreshRealFix() {
+        guard let currentLocation, !currentLocation.isSimulating, currentLocation.canReadReal,
+              !isReadingReal else { return }
+        isReadingReal = true
+        realFixFailed = false
+        Task {
+            let fix = await currentLocation.readReal()
+            isReadingReal = false
+            realFix = fix
+            realFixFailed = fix == nil
+        }
+    }
+
+    private func chooseCurrentLocation() {
+        guard let coordinate = currentCoordinate else { return }
+        choose(PlaceResult(name: "Current Location", subtitle: "", coordinate: coordinate))
     }
 
     private func resultLabel(_ result: PlaceResult) -> some View {

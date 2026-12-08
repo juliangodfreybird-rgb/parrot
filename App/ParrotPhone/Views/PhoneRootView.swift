@@ -337,7 +337,7 @@ struct PhoneRootView: View {
                         .padding(.bottom, 12)
 
                     PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
-                                     onFocus: expandDetails, isCompact: isCompact,
+                                     currentLocation: currentLocationSource, onFocus: expandDetails, isCompact: isCompact,
                                      showsSheetDetails: showsSheetDetails, isShowingResults: $searchShowingResults)
                         .id("\(tab.rawValue)-\(searchReset)")
                         .padding(.bottom, searchShowingResults ? 0 : 14)
@@ -441,6 +441,17 @@ struct PhoneRootView: View {
         case .house:
             HouseTab(session: session, ambient: ambient, library: library, area: $draftHouse)
         }
+    }
+
+    /// "Current Location" is offered only for adding a route stop; Teleport/Wander/House gain nothing from it.
+    private var currentLocationSource: CurrentLocationSource? {
+        guard tab == .route else { return nil }
+        let hasSeen = UserDefaults.standard.bool(forKey: TutorialPolicy.seenKey)
+        let tutorialShowing = TutorialPolicy.shouldAutoShow(hasSeen: hasSeen, environment: ProcessInfo.processInfo.environment)
+        let session = session
+        return CurrentLocationSource(isSimulating: !session.showsRealLocation, simulated: session.current,
+                                     canReadReal: !tutorialShowing && scenePhase == .active,
+                                     readReal: { await session.startSpots.freshLocation() })
     }
 
     private var searchPrompt: String {
