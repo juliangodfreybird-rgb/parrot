@@ -49,6 +49,7 @@ struct PhoneRootView: View {
     @State private var idleDragMonitor = PlaybackDragMonitor.Attachment()
     @State private var playbackDragMonitor = PlaybackDragMonitor.Attachment()
     @State private var attributionCoverage: CGFloat?
+    @State private var positionsMapAttribution = false
     @State private var measuredSheetHeight: CGFloat?
     @State private var routePlaybackButtonsFrame: CGRect?
     @State private var routeListFrame: CGRect?
@@ -279,7 +280,7 @@ struct PhoneRootView: View {
 
     private var joystickCoveredBottom: CGFloat {
         guard panelPresented else { return 0 }
-        let coverage = max(liveCoveredBottom, measuredSheetHeight ?? settledCoveredBottom)
+        let coverage = max(cameraCoveredBottom, measuredSheetHeight ?? settledCoveredBottom)
         return sheetSize == .expanded ? max(coverage, settledCoveredBottom) : coverage
     }
 
@@ -300,8 +301,8 @@ struct PhoneRootView: View {
 
     private var joystickBottomClearance: CGFloat {
         let sheetClearance = max(rootInsets.bottom, joystickCoveredBottom) + joystickBottomMargin
-        // MapKit follows live coverage up to medium. Above medium the sheet can already clear the logo.
-        let attributionClearance = max(rootInsets.bottom, liveCoveredBottom) + Self.mapAttributionClearance
+        // Leave space for the attribution above the current sheet edge.
+        let attributionClearance = max(rootInsets.bottom, liveAttributionCoverage) + Self.mapAttributionClearance
         return max(sheetClearance, attributionClearance)
     }
 
@@ -341,7 +342,9 @@ struct PhoneRootView: View {
                      onDrop: dropPin, onFavorite: chooseFavorite, onLaunchLocation: receivedLaunchLocation,
                      onRealLocation: receivedRealLocation,
                      isAwaitingRestoreLocation: isAwaitingRestoreLocation, restoreFallback: restoreFallback,
-                     coveredBottom: liveCoveredBottom)
+                     coveredBottom: positionsMapAttribution ? cameraCoveredBottom : liveAttributionCoverage,
+                     attributionCoverage: panelPresented ? liveAttributionCoverage : nil,
+                     positionsMapAttribution: $positionsMapAttribution)
                 .onMapCameraChange { context in
                     guard mapWidth > 0, context.camera.distance > 0, context.rect.width > 0 else { return }
                     mapCameraDistance = context.camera.distance
@@ -525,7 +528,7 @@ struct PhoneRootView: View {
         // This layout includes the bottom safe area outside the detent height.
         let collapsedDetent = smallHeight
         let collapsed = collapsedDetent + rootInsets.bottom
-        let medium = attributionLimit
+        let medium = cameraCoverageLimit
         let settled = settledCoveredBottom
         let tracksJoystick = joystickVisible
         let rootWidth = mapWidth
@@ -681,14 +684,7 @@ struct PhoneRootView: View {
             } action: { visible in
                 showsCompactPlayback = visible
             }
-            .onGeometryChange(for: CGFloat.self) { geometry in
-                // Anchor the steps at the collapsed detent and snap to the cap near medium.
-                let step: CGFloat = 8
-                let height = geometry.size.height
-                if height >= medium - step / 2 && height > collapsed { return medium }
-                let steps = (max(0, height - collapsed) / step).rounded()
-                return min(collapsed + steps * step, medium)
-            } action: { coverage in
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { coverage in
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
@@ -1130,11 +1126,18 @@ struct PhoneRootView: View {
         center(on: place.coordinate)
     }
 
-    private var attributionLimit: CGFloat { mediumHeight + rootInsets.bottom }
+    private var cameraCoverageLimit: CGFloat { mediumHeight + rootInsets.bottom }
 
-    private var liveCoveredBottom: CGFloat {
+    private var liveAttributionCoverage: CGFloat {
         guard panelPresented else { return 0 }
-        return min(attributionCoverage ?? settledCoveredBottom, attributionLimit)
+        return attributionCoverage ?? settledCoveredBottom
+    }
+
+    private var cameraCoveredBottom: CGFloat {
+        guard panelPresented else { return 0 }
+        return MapAttributionLayout.cameraCoverage(
+            liveAttributionCoverage, collapsed: smallHeight + rootInsets.bottom, medium: cameraCoverageLimit
+        )
     }
 
     private var settledCoveredBottom: CGFloat {
@@ -1149,9 +1152,9 @@ struct PhoneRootView: View {
         currentSpotDeadline = nil
         launchCenterFinished = true
         var target = MKMapPoint(coordinate.mapCoordinate)
-        // Above the attribution limit, move the search target to the center of the
-        // visible map using the resting detent and the map's current projection scale.
-        let extraCoverage = max(0, settledCoveredBottom - attributionLimit)
+        // With capped camera padding, compensate for the rest of the expanded sheet
+        // when centering a search result in the visible map.
+        let extraCoverage = positionsMapAttribution ? max(0, settledCoveredBottom - cameraCoverageLimit) : 0
         if extraCoverage > 0, let mapScalePerCameraMeter {
             let meters = extraCoverage / 2 * mapScalePerCameraMeter * distance
             target.y += meters * MKMapPointsPerMeterAtLatitude(coordinate.latitude)
