@@ -1,0 +1,214 @@
+import Foundation
+import Testing
+import Security
+@testable import ParrotCore
+
+@Test func installerProtocolDecodesFragmentedAndBatchedFrames() throws {
+    var stream = InstallEventStream()
+    #expect(try stream.append(Data(#"{"type":"progr"#.utf8)).isEmpty)
+    let completion = """
+        ess","step":"sign","percent":65}
+        {"type":"need_2fa","can_submit":true,"sms":true,"retry":false,"numbers":["14",null]}
+        {"type":"need_device_choice","options":["USB iPhone 1234…5678"]}
+        {"type":"need_team_choice","options":["Personal Team AB…CD"]}
+        {"type":"error","code":"no_device"}
+
+        """
+    #expect(try stream.append(Data(completion.utf8)) == [
+        .progress(step: "sign", percent: 65),
+        .needVerification(canSubmit: true, sms: true, retry: false, numbers: ["14", nil]),
+        .needDeviceChoice(["USB iPhone 1234…5678"]),
+        .needTeamChoice(["Personal Team AB…CD"]),
+        .error("no_device"),
+    ])
+    let device = String(repeating: "a", count: 64)
+    let scope = String(repeating: "b", count: 64)
+    let done = """
+        {"type":"done","device":"\(device)","scope":"\(scope)","expires":100,"pairing":"ready"}
+
+        """
+    #expect(try stream.append(Data(done.utf8)) == [
+        .done(target: InstallTarget(device: device, scope: scope),
+              expires: Date(timeIntervalSince1970: 100), pairing: "ready")
+    ])
+    try stream.finish()
+}
+
+@Test func installerProtocolRejectsTruncatedInvalidAndOversizedFrames() throws {
+    var truncated = InstallEventStream()
+    _ = try truncated.append(Data(#"{"type":"done""#.utf8))
+    #expect(throws: InstallProtocolError.self) { try truncated.finish() }
+
+    var invalid = InstallEventStream()
+    #expect(throws: InstallProtocolError.self) {
+        try invalid.append(Data("{\"type\":\"progress\",\"step\":\"sign\",\"percent\":101}\n".utf8))
+    }
+
+    var oversized = InstallEventStream()
+    #expect(throws: InstallProtocolError.self) {
+        try oversized.append(Data(repeating: 32, count: 16_385))
+    }
+}
+
+@Test func renewalRespectsExpiryRetryConsentAndVerification() {
+    let expiry = Date(timeIntervalSince1970: 1_000_000)
+    let target = InstallTarget(device: "phone", scope: "team")
+    var renewal = InstallRenewal(target: target, expires: expiry, enabled: true)
+    let due = expiry.addingTimeInterval(-48 * 3_600)
+    #expect(!renewal.shouldAttempt(at: due.addingTimeInterval(-1)))
+    #expect(renewal.shouldAttempt(at: due))
+    #expect(renewal.daysRemaining(at: due) == 2)
+    renewal.lastAttempt = due
+    #expect(!renewal.shouldAttempt(at: due.addingTimeInterval(899)))
+    #expect(renewal.shouldAttempt(at: due.addingTimeInterval(900)))
+    #expect(renewal.shouldRemind(at: due))
+    renewal.lastReminder = due
+    #expect(!renewal.shouldRemind(at: due.addingTimeInterval(86_399)))
+    #expect(renewal.shouldRemind(at: due.addingTimeInterval(86_400)))
+    #expect(renewal.daysRemaining(at: due.addingTimeInterval(86_400)) == 1)
+    #expect(renewal.daysRemaining(at: expiry.addingTimeInterval(86_400)) == 0)
+    renewal.needsSignIn = true
+    #expect(!renewal.shouldAttempt(at: expiry))
+    #expect(renewal.shouldRemind(at: expiry))
+    let disabled = InstallRenewal(target: target, expires: expiry, enabled: false)
+    #expect(!disabled.shouldAttempt(at: expiry))
+    #expect(!disabled.shouldRemind(at: expiry))
+}
+
+@Test func installerKeychainOptInUpdatesAndRemovesOnlyTheSelectedPhone() throws {
+    let keychain = MockInstallKeychain()
+    let store = InstallCredentialStore(keychain: keychain)
+    let first = InstallTarget(device: "first", scope: "team")
+    let second = InstallTarget(device: "second", scope: "team")
+    let account = InstallCredentials(email: "example@example.invalid", password: "fixture")
+    let changed = InstallCredentials(email: account.email, password: "updated fixture")
+    #expect(try store.load(for: first) == nil)
+    try store.update(account, for: first, remember: true)
+    try store.update(account, for: second, remember: true)
+    try store.update(changed, for: first, remember: true)
+    #expect(try store.load(for: first) == changed)
+    try store.update(changed, for: first, remember: false)
+    #expect(try store.load(for: first) == nil)
+    #expect(try store.load(for: second) == account)
+    keychain.failure = true
+    #expect(throws: MockInstallKeychain.Failure.self) {
+        try store.update(changed, for: second, remember: false)
+    }
+}
+
+private final class MockInstallKeychain: InstallKeychain {
+    enum Failure: Error { case unavailable }
+
+    var values: [String: Data] = [:]
+    var failure = false
+    var reads = 0
+
+    func read(account: String) throws -> Data? {
+        reads += 1
+        return values[account]
+    }
+    func write(_ data: Data, account: String) throws { values[account] = data }
+    func remove(account: String) throws {
+        if failure { throw Failure.unavailable }
+        values.removeValue(forKey: account)
+    }
+}
+
+@Test func helperPinRejectsReplacedBytes() {
+    let pin = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    #expect(InstallSafety.matchesPin(Data("abc".utf8), expected: pin))
+    #expect(!InstallSafety.matchesPin(Data("substitute".utf8), expected: pin))
+    #expect(!InstallSafety.matchesPin(Data("abc".utf8), expected: ""))
+}
+
+@Test(arguments: ["verification_required", "two_factor_failed", "apple_rejected_credentials",
+                  "apple_refused_request", "unexpected_exit"])
+func accountReservationSurvivesLostResultAndAuthRefusal(_ code: String) throws {
+    let now = Date()
+    let first = InstallSafety.accountKey(" Example@example.invalid ")
+    let second = InstallSafety.accountKey("example@example.invalid")
+    var budget = InstallRetryBudget()
+    let reserved = budget.reserve(at: now, expired: false)
+    #expect(reserved)
+    let stored = try JSONEncoder().encode([first: budget])
+    var recovered = try #require(JSONDecoder().decode([String: InstallRetryBudget].self, from: stored)[second])
+    let restarted = recovered.reserve(at: now.addingTimeInterval(3_600), expired: false)
+    #expect(!restarted)
+    recovered.finish(code: code, expired: false)
+    #expect(recovered.manualOnly)
+}
+
+@Test func expiredAndTransientRenewalsHaveBoundedBudgets() {
+    let now = Date()
+    var expired = InstallRetryBudget()
+    let expiredReservation = expired.reserve(at: now, expired: true)
+    #expect(expiredReservation)
+    expired.finish(code: "profile_not_extended", expired: true)
+    #expect(expired.manualOnly)
+
+    var ordinary = InstallRetryBudget()
+    let ordinaryReservation = ordinary.reserve(at: now, expired: false)
+    #expect(ordinaryReservation)
+    #expect(ordinary.retryAfter == now.addingTimeInterval(900))
+    ordinary.finish(code: "portal_unconfirmed", expired: false)
+    let ordinaryRetry = ordinary.reserve(at: now.addingTimeInterval(900), expired: false)
+    #expect(ordinaryRetry)
+    #expect(ordinary.retryAfter == now.addingTimeInterval(4_500))
+    ordinary.finish(code: "portal_unconfirmed", expired: false)
+    #expect(ordinary.manualOnly)
+    ordinary.normalize(at: now.addingTimeInterval(-86_400))
+    #expect(ordinary.retryAfter == now.addingTimeInterval(-86_400 + 3_600))
+    #expect(ordinary.attempts == 2)
+    #expect(ordinary.manualOnly)
+}
+
+@Test func keychainReadIsNoninteractiveAndUsesMigratedService() {
+    let query = SystemInstallKeychain.readQuery(for: "fixture")
+    #expect(query[kSecUseAuthenticationUI] as? String == kSecUseAuthenticationUIFail as String)
+    #expect(query[kSecAttrService] as? String == "app.parrot.Parrot.installer.v2")
+}
+
+@Test func disabledRenewalNeverReadsAndRemovalCanBeRetried() throws {
+    let keychain = MockInstallKeychain()
+    let store = InstallCredentialStore(keychain: keychain)
+    let phone = InstallTarget(device: "phone", scope: "team")
+    let account = InstallCredentials(email: "fixture@example.invalid", password: "synthetic")
+    try store.update(account, for: phone, remember: true)
+    keychain.failure = true
+    #expect(throws: MockInstallKeychain.Failure.self) { try store.remove(for: phone) }
+    #expect(try store.load(for: phone, enabled: false) == nil)
+    #expect(keychain.reads == 0)
+    keychain.failure = false
+    try store.remove(for: phone)
+    #expect(try store.load(for: phone) == nil)
+}
+
+@Test func trailingFrameCannotHideTerminalError() throws {
+    let terminal = Data("{\"version\":1,\"type\":\"error\",\"code\":\"verification_required\"}\n".utf8)
+    let extensionFrame = Data("{\"version\":2,\"type\":\"future\"}\n".utf8)
+    for split in 0...terminal.count {
+        var stream = InstallEventStream()
+        stream.receive(terminal.prefix(split))
+        let first = try stream.next()
+        if split == terminal.count {
+            #expect(first == .error("verification_required"))
+        } else {
+            #expect(first == nil)
+            stream.receive(terminal.dropFirst(split) + extensionFrame)
+            let event = try stream.next()
+            #expect(event == .error("verification_required"))
+            #expect(throws: InstallProtocolError.self) { try stream.next() }
+        }
+    }
+}
+
+@Test func forwardClockJumpCannotAdvanceRenewalWindow() {
+    let now = Date(timeIntervalSince1970: 10_000)
+    let target = InstallTarget(device: "fixture", scope: "team")
+    let renewal = InstallRenewal(target: target, expires: now.addingTimeInterval(172_860), enabled: true)
+    let jumped = now.addingTimeInterval(86_400)
+    #expect(!renewal.shouldAttempt(at: InstallSafety.renewalTime(wall: jumped, startedAt: now,
+                                                                elapsed: .seconds(59))))
+    #expect(renewal.shouldAttempt(at: InstallSafety.renewalTime(wall: jumped, startedAt: now,
+                                                               elapsed: .seconds(60))))
+}

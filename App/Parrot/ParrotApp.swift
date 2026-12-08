@@ -1,10 +1,12 @@
 import AppKit
 import ParrotCore
 import SwiftUI
+import UserNotifications
 
 @main
 struct ParrotApp: App {
     @NSApplicationDelegateAdaptor(ParrotAppDelegate.self) private var delegate
+    @State private var installer = InstallerModel()
     private let model: AppModel
     private let cellTowers: any CellTowerData
     private let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
@@ -20,28 +22,74 @@ struct ParrotApp: App {
 
     var body: some Scene {
         Window("Parrot", id: "main") {
-            MainWindow(model: model)
-                .onAppear { delegate.startPolling(model: model) }
+            MainWindow(model: model, installer: installer) { openMainWindow in
+                delegate.startPolling(model: model)
+                delegate.startInstaller(installer, openMainWindow: openMainWindow)
+            }
         }
         .defaultSize(width: 1050, height: 690)
         .windowResizability(.contentMinSize)
-        .commands { ParrotCommands(model: model) }
+        .commands { ParrotCommands(model: model, installer: installer) }
 
         Settings {
             ParrotSettings(model: model, route: model.route, cellTowers: cellTowers, testTowerToken: testTowerToken)
         }
 
         MenuBarExtra("Parrot", systemImage: "location.circle") {
-            ParrotMenu(model: model)
+            ParrotMenu(model: model, installer: installer)
         }
     }
 }
 
 @MainActor
-final class ParrotAppDelegate: NSObject, NSApplicationDelegate {
+final class ParrotAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private var model: AppModel?
     private var polling: Task<Void, Never>?
     private var waitingForCleanup = false
+    private var installer: InstallerModel?
+    private var openMainWindow: (() -> Void)?
+    private var pendingRenewalDevice: String?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let renew = UNNotificationAction(identifier: "RENEW", title: "Renew", options: .foreground)
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: "PARROT_RENEWAL", actions: [renew],
+                                   intentIdentifiers: [], options: [])
+        ])
+    }
+
+    func startInstaller(_ installer: InstallerModel, openMainWindow: @escaping () -> Void) {
+        self.installer = installer
+        self.openMainWindow = openMainWindow
+        if let device = pendingRenewalDevice {
+            pendingRenewalDevice = nil
+            installer.show(targetDevice: device)
+        }
+        installer.startPolling()
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        guard response.actionIdentifier == "RENEW" || response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let device = response.notification.request.content.userInfo["device"] as? String else { return }
+        await openRenewal(device: device)
+    }
+
+    private func openRenewal(device: String) {
+        if let installer { installer.show(targetDevice: device) }
+        else { pendingRenewalDevice = device }
+        openMainWindow?()
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     func startPolling(model: AppModel) {
         guard polling == nil else { return }
@@ -57,7 +105,9 @@ final class ParrotAppDelegate: NSObject, NSApplicationDelegate {
         let deadline = ContinuousClock.now + .seconds(8)
         let progress = model.heldLocation.map { _ in showRestoringLocation() }
         Task {
+            async let installedCleanup: Void? = installer?.shutdown(deadline: deadline)
             let restored = await model.shutdown(deadline: deadline)
+            _ = await installedCleanup
             progress?.orderOut(nil)
             if !restored {
                 let alert = NSAlert()

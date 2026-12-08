@@ -27,7 +27,7 @@ const STAGED: &str = "/Documents/ParrotInstaller/pairing.staged";
 const RECORD_ERROR: &str = "Could not prepare a complete pairing record for this iPhone.";
 const STAGING_ERROR: &str = "Could not stage the pairing file on this iPhone.";
 
-struct PairedUsb<'a> {
+pub(super) struct PairedUsb<'a> {
     usb: &'a UsbmuxdProvider,
     record: PairingFile,
 }
@@ -135,7 +135,7 @@ fn device_error(error: IdeviceError, fallback: &str) -> String {
     }
 }
 
-async fn paired_usb(usb: &UsbmuxdProvider) -> Result<PairedUsb<'_>> {
+pub(super) async fn paired_usb(usb: &UsbmuxdProvider) -> Result<PairedUsb<'_>> {
     let trust_error = "Could not read a trusted USB pairing record. Open the iPhone in Finder, unlock it, approve Trust on the Mac and iPhone, then retry.";
     let mut lockdown = LockdownClient::connect(usb)
         .await
@@ -231,16 +231,30 @@ async fn stage(
         return Ok(Staged::Pending);
     }
     let changed = !wifi.enabled().await?;
-    let result = async {
+    let change = async {
         if changed {
             wifi.set_enabled(true).await?;
         }
-        publish_record(afc, record.await?).await
+        let bytes = record.await?;
+        super::machine::check_cancellation().map_err(str::to_owned)?;
+        publish_record(afc, bytes).await
+    };
+    let result = tokio::select! {
+        result = tokio::time::timeout(std::time::Duration::from_secs(30), change) => result.ok(),
+        () = super::machine::wait_for_cancellation() => None,
+    };
+    if result.is_none() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), afc.unlink(INCOMING)).await;
     }
-    .await;
-    if let Err(error) = result {
+    if let Err(error) = result.unwrap_or_else(|| Err(STAGING_ERROR.into())) {
         // A failed set can still have reached the phone before losing its reply.
-        if changed && wifi.set_enabled(false).await.is_err() {
+        if changed
+            && !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), wifi.set_enabled(false))
+                    .await,
+                Ok(Ok(()))
+            )
+        {
             return Err(format!(
                 "{error} Could not restore Wi-Fi debugging. Reconnect and unlock the iPhone to check its setting."
             ));
@@ -333,7 +347,7 @@ impl WifiDebugging for PairedUsb<'_> {
     }
 }
 
-async fn transfer(usb: &PairedUsb<'_>, bundle: &str) -> Result<()> {
+pub(super) async fn transfer(usb: &PairedUsb<'_>, bundle: &str, interactive: bool) -> Result<()> {
     let house = HouseArrestClient::connect(usb)
         .await
         .map_err(|error| device_error(error,
@@ -350,12 +364,13 @@ async fn transfer(usb: &PairedUsb<'_>, bundle: &str) -> Result<()> {
     })
     .await?
     {
-        Staged::Published => {
+        Staged::Published if interactive => {
             println!("Pairing file transferred. Open Parrot on your iPhone to finish pairing.")
         }
-        Staged::Pending => println!(
+        Staged::Pending if interactive => println!(
             "A pairing file is already waiting. Open Parrot on your iPhone to finish pairing."
         ),
+        _ => {}
     }
     Ok(())
 }
@@ -367,7 +382,7 @@ fn confirm_transfer() -> Result<()> {
 
 pub(super) async fn after_install(usb: &UsbmuxdProvider, bundle: &str) -> Result<()> {
     confirm_transfer()?;
-    transfer(&paired_usb(usb).await?, bundle).await
+    transfer(&paired_usb(usb).await?, bundle, true).await
 }
 
 pub(super) async fn standalone() -> Result<()> {
@@ -442,7 +457,7 @@ pub(super) async fn standalone() -> Result<()> {
             &bundles[select(bundles.len()).map_err(|error| error.message().into_owned())?]
         }
     };
-    transfer(&paired, bundle).await
+    transfer(&paired, bundle, true).await
 }
 
 #[cfg(test)]

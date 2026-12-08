@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SetupWizard: View {
     let model: AppModel
+    let installOnIPhone: () -> Void
     let close: () -> Void
 
     var body: some View {
@@ -65,6 +66,7 @@ struct SetupWizard: View {
             Divider()
 
             HStack {
+                Button("Install on iPhone…", action: installOnIPhone)
                 Spacer()
                 Button(ready ? "Done" : "Close", action: close)
                     .buttonStyle(.borderedProminent)

@@ -1,4 +1,5 @@
 mod ipa;
+mod machine;
 mod pairing;
 mod wwdr;
 
@@ -28,9 +29,9 @@ use sha1::{Digest, Sha1};
 use crate::{
     auth,
     provision::{
-        BUNDLE_PREFIX, Failure, NOT_FOUND, certificate_public_key, consent, discover_phones, mask,
-        matching_certificate, personal_team, private_directory, profile_path, same_udid, select,
-        tagged_public_keys, verify_identity, verify_profile,
+        BUNDLE_PREFIX, Failure, NOT_FOUND, Phone, certificate_public_key, consent, discover_phones,
+        mask, matching_certificate, personal_team, private_directory, profile_path, same_udid,
+        select, tagged_public_keys, verify_identity, verify_profile,
     },
 };
 
@@ -83,14 +84,14 @@ fn usb_address() -> UsbmuxdAddr {
     UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into())
 }
 
-async fn provider_for(udid: &str) -> Result<UsbmuxdProvider> {
+async fn provider_for(phone: &Phone) -> Result<UsbmuxdProvider> {
     let no_device = || Failure::NoDevice.message().into_owned();
     let address = usb_address();
     let mut mux = address.connect(1).await.map_err(|_| no_device())?;
     let devices = mux.get_devices().await.map_err(|_| no_device())?;
     let device = devices
         .into_iter()
-        .find(|d| d.connection_type == Connection::Usb && same_udid(&d.udid, udid))
+        .find(|d| d.connection_type == phone.connection && same_udid(&d.udid, &phone.udid))
         .ok_or_else(no_device)?;
     Ok(device.to_provider(address, "Parrot Installer"))
 }
@@ -120,6 +121,7 @@ async fn upload(afc: &mut AfcClient, local: &Path, remote: &str, sensitive: &[&s
             if count == 0 {
                 break;
             }
+            machine::check_cancellation().map_err(str::to_owned)?;
             file.write_entire(&buffer[..count]).await.map_err(map)?;
             uploaded += count as u64;
             let percent = uploaded * 70 / total;
@@ -135,6 +137,10 @@ async fn upload(afc: &mut AfcClient, local: &Path, remote: &str, sensitive: &[&s
     result.and(closed)
 }
 
+fn new_staging_path() -> String {
+    format!("PublicStaging/Parrot-{:032x}", rand::random::<u128>())
+}
+
 async fn install_ipa(
     provider: &impl IdeviceProvider,
     file: &Path,
@@ -142,32 +148,51 @@ async fn install_ipa(
     expiry: plist::Date,
     masked_bundle: &str,
     sensitive: &[&str],
+    interactive: bool,
+    staging: Option<String>,
 ) -> Result<String> {
     let map = |error| install_error(error, sensitive);
-    let mut proxy = InstallationProxyClient::connect(provider)
-        .await
-        .map_err(map)?;
-    let upgrade = lookup(&mut proxy, bundle).await.map_err(map)?.is_some();
-    drop(proxy);
-    let operation = if upgrade {
-        "Upgrade Parrot in place. The existing pairing import is preserved by the upgrade."
-    } else {
-        "Install a NEW app called Parrot next to any existing iloader copy. The installer will offer to transfer a pairing file for the new copy."
-    };
-    consent(&format!(
+    let timeout = || "install_failed — iPhone request timed out.".to_owned();
+    let upgrade = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut proxy = InstallationProxyClient::connect(provider).await?;
+        lookup(&mut proxy, bundle).await.map(|info| info.is_some())
+    })
+    .await
+    .map_err(|_| timeout())?
+    .map_err(map)?;
+    if interactive {
+        let operation = if upgrade {
+            "Upgrade Parrot in place. The existing pairing import is preserved by the upgrade."
+        } else {
+            "Install a NEW app called Parrot next to any existing iloader copy. The installer will offer to transfer a pairing file for the new copy."
+        };
+        consent(&format!(
         "Bundle ID {masked_bundle}\n{operation}\nFree Apple accounts can have up to 3 sideloaded apps on the iPhone."
     ))
     .map_err(|error| error.message().into_owned())?;
+    }
     check_expiry(expiry)?;
 
-    let mut afc = AfcClient::connect(provider).await.map_err(map)?;
-    let staging = format!("PublicStaging/Parrot-{:032x}", rand::random::<u128>());
-    afc.mk_dir(staging.as_str()).await.map_err(map)?;
+    let mut afc = tokio::time::timeout(Duration::from_secs(15), AfcClient::connect(provider))
+        .await
+        .map_err(|_| timeout())?
+        .map_err(map)?;
+    let staging = staging.unwrap_or_else(new_staging_path);
+    tokio::time::timeout(Duration::from_secs(15), afc.mk_dir(staging.as_str()))
+        .await
+        .map_err(|_| timeout())?
+        .map_err(map)?;
     let remote = format!("{staging}/Parrot.ipa");
     eprintln!("Installing Parrot… 0%");
     let mut timed_out = false;
     let result = async {
-        upload(&mut afc, file, &remote, sensitive).await?;
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(90), upload(&mut afc, file, &remote, sensitive)) => {
+                result.map_err(|_| timeout())??;
+            }
+            () = machine::wait_for_cancellation(), if !interactive => return Err("cancelled".into()),
+        }
+        machine::check_cancellation().map_err(str::to_owned)?;
         check_expiry(expiry)?;
         let progress = |(percent, ()): (u64, ())| async move {
             eprintln!("Installing Parrot… {}%", 70 + percent.min(100) * 30 / 100);
@@ -197,16 +222,28 @@ async fn install_ipa(
                 .upgrade_with_callback(remote.as_str(), Some(options), progress, ())
                 .await
         };
-        tokio::time::timeout(Duration::from_secs(300), operation)
-            .await
-            .map_err(|_| {
+        let response = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(300), operation) => result.ok(),
+            () = machine::wait_for_cancellation(), if !interactive => None,
+        };
+        match response {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                timed_out = !interactive;
+                return Err(map(error));
+            }
+            None => {
                 timed_out = true;
-                "install_failed — Installation Proxy timed out. The staging file was kept because iOS may still be installing. Check the iPhone before retrying."
-                    .to_owned()
-            })?
-            .map_err(map)?;
-        let mut verification = InstallationProxyClient::connect(provider).await.map_err(map)?;
-        let installed = lookup(&mut verification, bundle).await.map_err(map)?;
+                return Err("install_failed — The iPhone may still be installing. Check the iPhone before retrying.".into());
+            }
+        };
+        let installed = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut verification = InstallationProxyClient::connect(provider).await?;
+            lookup(&mut verification, bundle).await
+        })
+        .await
+        .map_err(|_| timeout())?
+        .map_err(map)?;
         let info = installed
             .as_ref()
             .and_then(Value::as_dictionary)
@@ -223,7 +260,12 @@ async fn install_ipa(
         Ok(diagnostic(version, sensitive))
     }
     .await;
-    if !timed_out && afc.remove_all(staging).await.is_err() {
+    if !timed_out
+        && !matches!(
+            tokio::time::timeout(Duration::from_secs(10), afc.remove_all(staging)).await,
+            Ok(Ok(()))
+        )
+    {
         eprintln!("The iPhone did not confirm removal of the temporary AFC staging directory.");
     }
     result
@@ -297,6 +339,9 @@ fn arguments(home: &Path) -> Result<(PathBuf, String, bool)> {
 }
 
 pub async fn entry() -> ExitCode {
+    if env::args_os().skip(1).eq(["--json"]) {
+        return machine::entry().await;
+    }
     std::panic::set_hook(Box::new(|_| {
         eprintln!("other — The install probe could not complete.")
     }));
@@ -459,7 +504,7 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
-    let provider = provider_for(udid).await?;
+    let provider = provider_for(&phones[index]).await?;
     let version = install_ipa(
         &provider,
         signed.path(),
@@ -467,6 +512,8 @@ async fn run() -> Result<()> {
         expiry,
         &masked_bundle,
         &sensitive,
+        true,
+        None,
     )
     .await?;
     println!(

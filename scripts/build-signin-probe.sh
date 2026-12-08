@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -gt 1 || ( $# -eq 1 && "${1:-}" != --test ) ]]; then
-    echo 'Usage: build-signin-probe.sh [--test]' >&2
+if [[ $# -gt 1 || ( $# -eq 1 && "${1:-}" != --test && "${1:-}" != --universal ) ]]; then
+    echo 'Usage: build-signin-probe.sh [--test | --universal]' >&2
     exit 2
 fi
 
@@ -20,6 +20,9 @@ if (( ${sdk_version%%.*} >= 27 )); then
 fi
 export SDKROOT="$sdk"
 swift_args=(--package-path "$swift_package" --scratch-path "$build/swift" --sdk "$sdk" -c release)
+if [[ ${1:-} == --universal ]]; then
+    swift_args+=(--arch arm64 --arch x86_64)
+fi
 swift build "${swift_args[@]}" --product parrot-anisette
 swift_bin="$(swift build "${swift_args[@]}" --show-bin-path)/parrot-anisette"
 
@@ -31,6 +34,11 @@ revision="$(sed -n 's/^isideload = .*rev = "\([^"]*\)".*/\1/p' "$manifest")"
 stage="$(mktemp -d "$build/source.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 install -m 755 "$swift_bin" "$stage/parrot-anisette"
+# A universal Swift binary assembled by lipo needs a valid signature on both slices.
+# Sign before baking its digest into both Rust slices and never re-sign it in the app.
+if [[ ${1:-} == --universal ]]; then
+    codesign --force --sign - "$stage/parrot-anisette"
+fi
 helper_sha256="$(shasum -a 256 "$stage/parrot-anisette")"
 helper_sha256="${helper_sha256%% *}"
 
@@ -261,8 +269,25 @@ export PARROT_ANISETTE_SHA256="$helper_sha256"
 if [[ ${1:-} == --test ]]; then
     cargo test --offline --locked --manifest-path "$stage/probe/Cargo.toml" --target-dir "$build/rust"
 fi
-cargo build --locked --release --manifest-path "$stage/probe/Cargo.toml" --target-dir "$build/rust"
+cargo_args=(--locked --release --manifest-path "$stage/probe/Cargo.toml" --target-dir "$build/rust")
+binaries=(parrot-signin-probe parrot-provision-probe parrot-install-probe)
+if [[ ${1:-} == --universal ]]; then
+    for arch in aarch64 x86_64; do
+        cargo build "${cargo_args[@]}" --target "$arch-apple-darwin"
+    done
+    for bin in "${binaries[@]}"; do
+        lipo -create -output "$stage/$bin" \
+            "$build/rust/aarch64-apple-darwin/release/$bin" \
+            "$build/rust/x86_64-apple-darwin/release/$bin"
+        codesign --force --sign - "$stage/$bin"
+    done
+else
+    cargo build "${cargo_args[@]}"
+    for bin in "${binaries[@]}"; do
+        install -m 755 "$build/rust/release/$bin" "$stage/$bin"
+    done
+fi
 install -m 755 "$stage/parrot-anisette" "$build/parrot-anisette"
-install -m 755 "$build/rust/release/parrot-signin-probe" "$build/parrot-signin-probe"
-install -m 755 "$build/rust/release/parrot-provision-probe" "$build/parrot-provision-probe"
-install -m 755 "$build/rust/release/parrot-install-probe" "$build/parrot-install-probe"
+for bin in "${binaries[@]}"; do
+    install -m 755 "$stage/$bin" "$build/$bin"
+done

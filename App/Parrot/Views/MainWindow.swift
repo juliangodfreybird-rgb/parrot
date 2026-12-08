@@ -29,6 +29,9 @@ struct MapDestination: Equatable {
 
 struct MainWindow: View {
     let model: AppModel
+    @Bindable var installer: InstallerModel
+    let windowReady: (@escaping () -> Void) -> Void
+    @Environment(\.openWindow) private var openWindow
     @State private var mode: ParrotMode = .teleport
     @State private var searchFocusRequest = 0
     @State private var mapDestination: MapDestination?
@@ -79,6 +82,9 @@ struct MainWindow: View {
             }
             .toolbar {
                 ToolbarItem {
+                    Button("Install on iPhone…", systemImage: "iphone.and.arrow.forward") { installer.show() }
+                }
+                ToolbarItem {
                     Button {
                         showingSetup = true
                     } label: {
@@ -90,12 +96,21 @@ struct MainWindow: View {
         }
         .frame(minWidth: 880, minHeight: 560)
         .tint(Color(.accent))
+        .onAppear {
+            let open = openWindow
+            windowReady { open(id: "main") }
+        }
         .onChange(of: setupTrigger, initial: true) { _, trigger in
             if !acceptedLocationNotice || !trigger.ready { showingSetup = true }
         }
-        .sheet(isPresented: $showingSetup) {
-            if acceptedLocationNotice {
-                SetupWizard(model: model) { showingSetup = false }
+        .sheet(isPresented: Binding(
+            get: { showingSetup || installer.presented },
+            set: { if !$0 { showingSetup = false; installer.dismiss() } }
+        )) {
+            if installer.presented {
+                InstallerSheet(installer: installer)
+            } else if acceptedLocationNotice {
+                SetupWizard(model: model, installOnIPhone: { installer.show() }) { showingSetup = false }
                     .allowsQuitWhilePresented()
             } else {
                 LocationNotice {

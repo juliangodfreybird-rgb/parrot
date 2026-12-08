@@ -9,6 +9,12 @@ DD="$ROOT/build/release"
 DIST="$ROOT/dist"
 APP="$DD/Build/Products/Release/Parrot.app"
 
+# Build against the SDK supported by the pinned anisette source. Override for
+# other installations with PARROT_INSTALLER_DEVELOPER_DIR and SDKROOT.
+DEVELOPER_DIR="${PARROT_INSTALLER_DEVELOPER_DIR:-/Library/Developer/CommandLineTools}" \
+  SDKROOT="${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk}" \
+  bash scripts/build-signin-probe.sh --universal
+
 xcodegen generate
 rm -rf "$DD" "$DIST"
 mkdir -p "$DIST"
@@ -25,8 +31,8 @@ case " $ARCHS_BUILT " in
 esac
 echo "Architectures: $ARCHS_BUILT"
 
-# Ad-hoc sign (no hardened runtime: the app launches a Python child process).
-codesign --force --deep --sign - "$APP"
+# Preserve the signed anisette helper bytes pinned by the Rust installer.
+codesign --force --sign - "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 ZIP="$DIST/Parrot-$VERSION.zip"

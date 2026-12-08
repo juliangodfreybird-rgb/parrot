@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ParrotMenu: View {
     let model: AppModel
+    let installer: InstallerModel
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -28,6 +29,11 @@ struct ParrotMenu: View {
             Task { await model.restoreRealLocation() }
         }
         .disabled(model.restoreUnavailable != nil)
+        Button("Install on iPhone…") {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+            installer.show()
+        }
         Button("Open Parrot") {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
@@ -37,10 +43,18 @@ struct ParrotMenu: View {
 }
 
 struct ParrotCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
     let model: AppModel
+    let installer: InstallerModel
     @FocusedValue(\.parrotSearch) private var focusSearch
 
     var body: some Commands {
+        CommandGroup(after: .newItem) {
+            Button("Install on iPhone…") {
+                openWindow(id: "main")
+                installer.show()
+            }
+        }
         CommandMenu("Location") {
             Button("Find a place") { focusSearch?() }
                 .keyboardShortcut("f", modifiers: .command)

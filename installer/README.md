@@ -78,3 +78,56 @@ Apple error `-20970` during login appears as `apple_rejected_credentials`. If Gr
 ## Live sign-in verification
 
 Test trusted-device and SMS sign-in with your own account on each intended macOS release. Confirm the team table shows the expected Personal Team with a masked ID. Cancel with `q` at a verification prompt. If Apple requires a developer agreement, review it separately in your Apple Developer account.
+
+## Mac app installer and renewal
+
+Use **Install on iPhone…** in the main window or the File menu. Connect an
+unlocked iPhone over USB and trust the Mac when prompted. Choose the iPhone if
+several are connected. Sign in, then select a verification method if Apple asks.
+You can also choose to transfer the pairing file during setup. Open Parrot on
+the iPhone to finish pairing. iOS may require you to enable Developer Mode and
+trust your Apple ID before you can open it.
+
+The **Remember for automatic renewal** checkbox saves the Apple ID and password
+in this Mac’s Keychain. Parrot checks expiry while the Mac app is running and
+starts checking over USB 48 hours before expiry. Disconnected phones do not
+consume an Apple sign-in attempt. The budget covers all phones enrolled with
+the same Apple account, including phones enrolled under different aliases.
+Parrot allows one automatic retry after a known transient provisioning result
+and at most one automatic attempt for an expired install. Apple refusal, a
+verification challenge or an unconfirmed sign-in stops automatic renewal for
+that account. Use the notification’s **Renew** action to sign in manually.
+Clearing the checkbox disables renewal for that iPhone. If Keychain fails to
+delete the password, retry its removal from the installer sheet without
+starting an install.
+
+If Parrot loses the installation result, restart and check the affected
+iPhone before trying again. Parrot checks that phone’s installation state and
+cleans up any recorded staging directory before it signs in again.
+
+For a Debug build with the installer, run the probe build above before Xcode
+builds the app. Place the pinned unsigned IPA at
+`~/Downloads/Parrot-test-tools/Parrot-iPhone.ipa` or set `PARROT_IPA` to its path.
+The app build checks the IPA digest and copies it to Resources. It copies the
+matching helpers to Contents/Helpers and embeds both SHA-256 digests in the
+Mac executable. The app starts verified private copies of the helpers. Debug builds without the assets report
+that the installer is missing. Release builds require all three assets. The
+release script builds universal helpers and requires Rust targets
+`aarch64-apple-darwin` and `x86_64-apple-darwin` on the build machine.
+
+The installer starts the probe with `--json`. The first stdin line is a
+`start` object containing `email`, `password`, and optional `stage_pairing`,
+`automatic`, `target`, `previous_expiry`, `account_key` and `reconcile` fields.
+Automatic jobs require a target, the last installed expiry in Unix seconds
+and the opaque account key from the last successful sign-in. A target contains opaque `device` and `scope`
+keys returned by a previous install. Subsequent lines respond to
+`need_device_choice` or `need_team_choice` with a `select` object and zero-based
+`index`, or to `need_2fa` with a `verify` object and an `action` of
+`trusted_device`, `resend`, `sms` (with `index`), or `code` (with `code`).
+Each message has a `type` field. Probe events carry protocol `version` 1.
+Readers accept additional fields and stop at the first terminal event. The
+probe emits `progress` events with a step and percentage. It waits for
+`auth_ack` before Apple sign-in and `install_ack` before sending an install
+to iOS. Its final event is `done` after iOS confirms installation, or
+`error` with a fixed error code. Automatic jobs stop on a verification prompt.
+The Terminal probe uses the original interactive flow.

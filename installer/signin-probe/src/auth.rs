@@ -6,7 +6,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Mutex,
@@ -23,6 +23,7 @@ use isideload::{
     },
     dev::developer_session::DeveloperSession,
 };
+use plist::Value;
 use reqwest::header::HeaderValue;
 use rootcause::prelude::*;
 use serde::Deserialize;
@@ -41,7 +42,7 @@ pub enum Failure {
 }
 
 impl Failure {
-    fn label_and_hint(self) -> (&'static str, &'static str) {
+    pub(crate) fn label_and_hint(self) -> (&'static str, &'static str) {
         match self {
             Self::AnisetteUnavailable => (
                 "anisette_unavailable",
@@ -93,7 +94,10 @@ fn trusted_metadata(metadata: &Metadata) -> bool {
 fn verified_helper() -> io::Result<tempfile::TempDir> {
     let rejected = || io::Error::other("Untrusted anisette helper");
     let expected = option_env!("PARROT_ANISETTE_SHA256").ok_or_else(rejected)?;
-    let path = env::current_exe()?.with_file_name("parrot-anisette");
+    let path = match env::var_os("PARROT_ANISETTE_PATH") {
+        Some(path) => PathBuf::from(path),
+        None => env::current_exe()?.with_file_name("parrot-anisette"),
+    };
     if path.canonicalize()? != path {
         return Err(rejected());
     }
@@ -168,6 +172,7 @@ struct LocalHeaders {
 impl LocalHeaders {
     fn read(helper: &Path) -> Result<Self, Failure> {
         let output = Command::new(helper)
+            .env_clear()
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -217,7 +222,6 @@ impl LocalHeaders {
 }
 
 struct LocalAnisette {
-    helper: tempfile::TempDir,
     client: AnisetteClientInfo,
     identity: LocalHeaders,
     first: Mutex<Option<AnisetteData>>,
@@ -240,7 +244,6 @@ impl LocalAnisette {
             (*identity.local_user_id).clone(),
         );
         Ok(Self {
-            helper,
             client,
             identity,
             first: Mutex::new(Some(first)),
@@ -261,7 +264,8 @@ impl AnisetteProvider for LocalAnisette {
                 return Ok(AnisetteDataResponse::Data(data));
             }
         }
-        let headers = LocalHeaders::read(&self.helper.path().join("parrot-anisette"))
+        let helper = verified_helper().map_err(|_| report!(Failure::AnisetteUnavailable))?;
+        let headers = LocalHeaders::read(&helper.path().join("parrot-anisette"))
             .map_err(|failure| report!(failure))?;
         if !self.identity.same_identity(&headers) {
             bail!(Failure::AnisetteUnavailable);
@@ -436,6 +440,10 @@ impl ProbeError {
 }
 
 impl ProbeError {
+    pub(crate) fn category(&self) -> &'static str {
+        self.failure.label_and_hint().0
+    }
+
     pub fn print(&self, include_apple_message: bool) {
         eprintln!("{}", self.failure);
         if include_apple_message && let Some((code, message)) = &self.apple {
@@ -495,8 +503,6 @@ pub fn initialize_tls() -> Result<(), Failure> {
 }
 
 pub async fn sign_in() -> Result<(DeveloperSession, Zeroizing<String>), ProbeError> {
-    let provider = LocalAnisette::new()?;
-
     let email_input = if io::stdin().is_terminal() {
         rpassword::prompt_password("Apple ID: ").map_err(|_| Failure::Other)?
     } else {
@@ -508,14 +514,24 @@ pub async fn sign_in() -> Result<(DeveloperSession, Zeroizing<String>), ProbeErr
             .map_err(|_| Failure::Other)?;
         std::mem::take(&mut *input)
     };
-    let email = Zeroizing::new(email_input);
+    let password =
+        Zeroizing::new(rpassword::prompt_password("Password: ").map_err(|_| Failure::Other)?);
+    let (session, email, _) =
+        sign_in_with(Zeroizing::new(email_input), password, prompt_two_factor).await?;
+    Ok((session, email))
+}
+
+pub(crate) async fn sign_in_with(
+    email: Zeroizing<String>,
+    password: Zeroizing<String>,
+    callback: impl Fn(TwoFactorCallbackParams) -> io::Result<TwoFactorCallbackResponse> + Sync,
+) -> Result<(DeveloperSession, Zeroizing<String>, String), ProbeError> {
+    let provider = LocalAnisette::new()?;
     let address = email.trim();
     if address.is_empty() {
         return Err(Failure::Other.into());
     }
 
-    let password =
-        Zeroizing::new(rpassword::prompt_password("Password: ").map_err(|_| Failure::Other)?);
     if password.is_empty() {
         return Err(Failure::Other.into());
     }
@@ -527,8 +543,7 @@ pub async fn sign_in() -> Result<(DeveloperSession, Zeroizing<String>), ProbeErr
         .login(&password, |params| {
             challenged.store(true, Ordering::Relaxed);
             std::future::ready(
-                prompt_two_factor(params)
-                    .map_err(|_| report!(Failure::TwoFactorFailed).into_dynamic()),
+                callback(params).map_err(|_| report!(Failure::TwoFactorFailed).into_dynamic()),
             )
         })
         .await;
@@ -543,10 +558,18 @@ pub async fn sign_in() -> Result<(DeveloperSession, Zeroizing<String>), ProbeErr
     drop(password);
     let redaction_email = Zeroizing::new(address.to_ascii_lowercase());
     drop(email);
+    let account_key = account
+        .spd
+        .as_ref()
+        .and_then(|spd| spd.get("adsid"))
+        .and_then(Value::as_string)
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("{:x}", Sha256::digest(format!("parrot-apple-account/{id}"))))
+        .ok_or(Failure::Other)?;
     let session = DeveloperSession::from_account(&mut account)
         .await
         .map_err(|error| ProbeError::from_report(error, false, false, &[&redaction_email]))?;
-    Ok((session, redaction_email))
+    Ok((session, redaction_email, account_key))
 }
 
 #[cfg(test)]

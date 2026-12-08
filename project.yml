@@ -35,6 +35,16 @@ targets:
         buildPhase: resources
       - path: engine/parrot_engine.py
         buildPhase: resources
+    preBuildScripts:
+      - name: Pin iPhone installer
+        script: bash "$SRCROOT/scripts/bundle-iphone-installer.sh" --pin
+        outputFiles:
+          - "$(DERIVED_FILE_DIR)/parrot-installer.sha256"
+        basedOnDependencyAnalysis: false
+    postBuildScripts:
+      - name: Bundle iPhone installer
+        script: bash "$SRCROOT/scripts/bundle-iphone-installer.sh"
+        basedOnDependencyAnalysis: false
     dependencies:
       - package: ParrotKit
         product: ParrotCore
@@ -42,6 +52,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.parrot.Parrot
         PRODUCT_NAME: Parrot
+        ENABLE_DEBUG_DYLIB: NO
+        OTHER_LDFLAGS: '$(inherited) "-Wl,-sectcreate,__TEXT,__parrot_inst,$(DERIVED_FILE_DIR)/parrot-installer.sha256"'
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Parrot
         MARKETING_VERSION: "1.0"

@@ -48,7 +48,7 @@ fn invalid(reason: &str) -> String {
     format!("ipa_invalid — {reason}")
 }
 
-fn snapshot(input: &Path, expected: &str, directory: &Path) -> Result<NamedTempFile> {
+pub(super) fn snapshot(input: &Path, expected: &str, directory: &Path) -> Result<NamedTempFile> {
     let input = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -462,6 +462,14 @@ pub(super) fn sign(input: &Path, expected: &str, plan: &SigningPlan<'_>) -> Resu
         .tempdir()
         .map_err(|_| invalid("Could not create a private signing directory."))?;
     let input = snapshot(input, expected, workspace.path())?;
+    sign_snapshot(input, workspace, plan)
+}
+
+pub(super) fn sign_snapshot(
+    input: NamedTempFile,
+    workspace: tempfile::TempDir,
+    plan: &SigningPlan<'_>,
+) -> Result<SignedIpa> {
     let tree = workspace.path().join("ipa");
     extract(input.as_file(), &tree)?;
     drop(input);

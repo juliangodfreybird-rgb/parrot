@@ -71,6 +71,18 @@ use x509_cert::{
     request::CertReq,
 };
 
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    static kSecAttrIsExtractable: CFStringRef;
+    static kSecAttrAccess: CFStringRef;
+    fn SecTrustedApplicationCreateFromPath(path: *const libc::c_char, app: *mut CFTypeRef) -> i32;
+    fn SecAccessCreate(
+        label: CFStringRef,
+        apps: core_foundation::array::CFArrayRef,
+        access: *mut CFTypeRef,
+    ) -> i32;
+}
+
 pub(crate) const BUNDLE_PREFIX: &str = "app.parrot.ParrotPhone.";
 pub(crate) const NOT_FOUND: i32 = -25300;
 const DUPLICATE_ITEM: i32 = -25299;
@@ -196,6 +208,7 @@ pub(crate) fn same_udid(a: &str, b: &str) -> bool {
 
 pub(crate) struct Phone {
     pub(crate) udid: String,
+    pub(crate) connection: Connection,
     installed_bundles: Vec<String>,
 }
 
@@ -233,6 +246,7 @@ pub(crate) async fn discover_phones() -> Result<Vec<Phone>, Failure> {
             let apps = proxy.get_apps(Some("User"), None).await?;
             Ok::<_, idevice::IdeviceError>(Some(Phone {
                 udid: udid.into(),
+                connection: device.connection_type.clone(),
                 installed_bundles: apps.into_keys().collect(),
             }))
         })
@@ -356,6 +370,7 @@ async fn ensure_device(
     session: &mut DeveloperSession,
     team: &DeveloperTeam,
     udid: &str,
+    interactive: bool,
 ) -> Result<(), Failure> {
     let listed = session
         .list_devices(team, None)
@@ -364,11 +379,13 @@ async fn ensure_device(
     if listed.iter().any(|d| same_udid(&d.device_number, udid)) {
         return Ok(());
     }
-    consent(&format!(
-        "Apple will register iPhone {} as “Parrot iPhone” on Personal Team {}.",
-        mask(udid, 4),
-        mask(&team.team_id, 2)
-    ))?;
+    if interactive {
+        consent(&format!(
+            "Apple will register iPhone {} as “Parrot iPhone” on Personal Team {}.",
+            mask(udid, 4),
+            mask(&team.team_id, 2)
+        ))?;
+    }
     let created = session.add_device(team, "Parrot iPhone", udid, None).await;
     if let Ok(device) = &created
         && same_udid(&device.device_number, udid)
@@ -408,6 +425,7 @@ async fn ensure_app_id(
     team: &DeveloperTeam,
     bundle: &str,
     masked_bundle: &str,
+    interactive: bool,
 ) -> Result<AppId, Failure> {
     let listed = session.list_app_ids(team, None).await.map_err(|error| {
         if portal_limit(&error, Failure::AppIdLimit) {
@@ -425,9 +443,11 @@ async fn ensure_app_id(
     {
         return Err(Failure::AppIdLimit);
     }
-    consent(&format!(
-        "Apple will register App ID {masked_bundle} as “Parrot Phone” with no additional capabilities."
-    ))?;
+    if interactive {
+        consent(&format!(
+            "Apple will register App ID {masked_bundle} as “Parrot Phone” with no additional capabilities."
+        ))?;
+    }
     let created = session.add_app_id(team, "Parrot Phone", bundle, None).await;
     if let Ok(app) = &created
         && app.identifier == bundle
@@ -448,8 +468,8 @@ async fn ensure_app_id(
     Err(Failure::Unconfirmed)
 }
 
-struct SigningIdentity {
-    der: Vec<u8>,
+pub(crate) struct SigningIdentity {
+    pub(crate) der: Vec<u8>,
     serial: String,
     created: bool,
 }
@@ -472,10 +492,43 @@ fn security_error(step: &'static str, error: core_foundation::error::CFErrorRef)
     Failure::keychain(step, status)
 }
 
+fn signing_access(label: &str) -> Result<CFType, Failure> {
+    let mut trusted = Vec::new();
+    // SAFETY: null identifies this helper and the other path is NUL terminated.
+    unsafe {
+        for path in [std::ptr::null(), c"/usr/bin/codesign".as_ptr()] {
+            let mut app = std::ptr::null();
+            let status = SecTrustedApplicationCreateFromPath(path, &mut app);
+            if status != 0 || app.is_null() {
+                return Err(Failure::keychain("trusted_signer", status));
+            }
+            trusted.push(CFType::wrap_under_create_rule(app));
+        }
+        let apps = CFArray::from_CFTypes(&trusted);
+        let label = CFString::new(label);
+        let mut access = std::ptr::null();
+        let status = SecAccessCreate(
+            label.as_concrete_TypeRef(),
+            apps.as_concrete_TypeRef(),
+            &mut access,
+        );
+        if status != 0 || access.is_null() {
+            return Err(Failure::keychain("signer_access", status));
+        }
+        Ok(CFType::wrap_under_create_rule(access))
+    }
+}
+
 fn generate_key(keychain: &SecKeychain, tag: &[u8], label: &str) -> Result<SecKey, Failure> {
+    let access = signing_access(label)?;
     // SAFETY: the keys and constant values below are initialized Security CFStrings.
     let attributes = unsafe {
         let private = CFDictionary::from_CFType_pairs(&[
+            (CFString::wrap_under_get_rule(kSecAttrAccess), access),
+            (
+                CFString::wrap_under_get_rule(kSecAttrIsExtractable),
+                CFBoolean::false_value().as_CFType(),
+            ),
             (
                 CFString::wrap_under_get_rule(kSecAttrIsPermanent),
                 CFBoolean::true_value().as_CFType(),
@@ -968,6 +1021,7 @@ async fn ensure_certificate(
     session: &mut DeveloperSession,
     team: &DeveloperTeam,
     sensitive: &[&str],
+    interactive: bool,
 ) -> Result<SigningIdentity, Failure> {
     // Use the file-based default keychain so the unsigned CLI and codesign can share
     // the identity through macOS keychain ACLs without a signed access-group entitlement.
@@ -987,9 +1041,11 @@ async fn ensure_certificate(
         return store_identity(&keychain, &label, entry, &cert, false);
     }
 
-    consent(&format!(
-        "Apple will issue a new iOS development certificate named “{label}” for this Mac."
-    ))?;
+    if interactive {
+        consent(&format!(
+            "Apple will issue a new iOS development certificate named “{label}” for this Mac."
+        ))?;
+    }
     // A key without a previously issued certificate can be left by an interrupted request.
     // Keep it available for reconciliation. Rotate a key that already had a certificate.
     let mut issued = local_certificates(&keychain, &label)?
@@ -1034,6 +1090,9 @@ async fn ensure_certificate(
             .map_err(|_| Failure::Portal)?;
         if let Some((entry, cert)) = matching_certificate(&listed, &keys, SystemTime::now()) {
             return store_identity(&keychain, &label, entry, &cert, false);
+        }
+        if !interactive {
+            return Err(Failure::CertificateLimit);
         }
         offer_revocation(session, team, &listed, sensitive).await?;
         consent(&format!(
@@ -1134,6 +1193,44 @@ fn save_profile(directory: &Path, team: &str, udid: &str, bytes: &[u8]) -> Resul
     Ok(())
 }
 
+pub(crate) async fn prepare_install(
+    session: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    udid: &str,
+    directory: &Path,
+    sensitive: &[&str],
+    interactive: bool,
+) -> Result<(SigningIdentity, Vec<u8>, plist::Date), Failure> {
+    let bundle = format!("{BUNDLE_PREFIX}{}", team.team_id);
+    let masked_team = mask(&team.team_id, 2);
+    let masked_bundle = format!("{BUNDLE_PREFIX}{masked_team}");
+    ensure_device(session, team, udid, interactive).await?;
+    let identity = ensure_certificate(session, team, sensitive, interactive).await?;
+    let app = ensure_app_id(session, team, &bundle, &masked_bundle, interactive).await?;
+    if interactive {
+        consent(&format!(
+            "Apple will issue or refresh the development profile for {masked_bundle} on Personal Team {masked_team}."
+        ))?;
+    }
+    let profile = session
+        .download_team_provisioning_profile(team, &app, None)
+        .await
+        .map_err(|_| Failure::Portal)?;
+    let bytes = profile.encoded_profile.as_ref();
+    let parsed = ProvisioningProfile::parse(bytes).map_err(|_| Failure::Profile)?;
+    let expiry = verify_profile(
+        parsed.plist(),
+        &team.team_id,
+        &bundle,
+        udid,
+        &identity.der,
+        SystemTime::now(),
+    )?;
+    save_profile(directory, &team.team_id, udid, bytes)?;
+
+    Ok((identity, bytes.to_vec(), expiry))
+}
+
 async fn provision(
     phone: Phone,
     session: &mut DeveloperSession,
@@ -1167,29 +1264,10 @@ async fn provision(
         );
     }
 
-    ensure_device(session, team, &phone.udid).await?;
     let mut sensitive = vec![redaction_email, &phone.udid];
     sensitive.extend(teams.iter().map(|team| team.team_id.as_str()));
-    let identity = ensure_certificate(session, team, &sensitive).await?;
-    let app = ensure_app_id(session, team, &bundle, &masked_bundle).await?;
-    consent(&format!(
-        "Apple will issue or refresh the development profile for {masked_bundle} on Personal Team {masked_team}."
-    ))?;
-    let profile = session
-        .download_team_provisioning_profile(team, &app, None)
-        .await
-        .map_err(|_| Failure::Portal)?;
-    let bytes = profile.encoded_profile.as_ref();
-    let parsed = ProvisioningProfile::parse(bytes).map_err(|_| Failure::Profile)?;
-    let expiry = verify_profile(
-        parsed.plist(),
-        &team.team_id,
-        &bundle,
-        &phone.udid,
-        &identity.der,
-        SystemTime::now(),
-    )?;
-    save_profile(directory, &team.team_id, &phone.udid, bytes)?;
+    let (identity, _, expiry) =
+        prepare_install(session, team, &phone.udid, directory, &sensitive, true).await?;
 
     println!("Personal Team {masked_team}\nUSB iPhone {masked_udid}\nBundle ID {masked_bundle}");
     println!(
@@ -1298,6 +1376,17 @@ fn keychain_selftest() -> Result<(), Failure> {
         let key = selftest_step(
             "generate and persist private key",
             generate_key(&keychain, SELFTEST_TAG, SELFTEST_LABEL),
+        )?;
+        selftest_step(
+            "deny private key export",
+            if key.external_representation().is_none() {
+                Ok(())
+            } else {
+                Err(Failure::keychain(
+                    "private_key_exportable",
+                    INTERNAL_COMPONENT,
+                ))
+            },
         )?;
         let signer = selftest_step(
             "look up private key by tag",
