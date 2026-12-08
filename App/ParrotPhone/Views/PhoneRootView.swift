@@ -65,6 +65,8 @@ struct PhoneRootView: View {
     @State private var searchReset = 0
     @State private var panelPresented = false
     @State private var modal: Modal?
+    @State private var tutorialPresentation: Bool?
+    private let pairingStore = PairingStore.shared
     @AppStorage(TutorialPolicy.seenKey) private var hasSeenTutorial = false
     @State private var launchLocation: CoreLocationOneShot
     @State private var launchCenterFinished: Bool
@@ -138,6 +140,31 @@ struct PhoneRootView: View {
     }
 
     private var isAwaitingRestoreLocation: Bool { restoreCommandPending || restoreCenter != nil }
+    private var canShowInstallerPairingUI: Bool {
+        !(tutorialPresentation ?? tutorialPending) && modal == nil
+    }
+
+    private var installerPairingPrompt: Binding<Bool> {
+        let isPresented = canShowInstallerPairingUI && pairingStore.hasStagedReplacement
+        return Binding(get: { isPresented }, set: { _ in })
+    }
+
+    @ViewBuilder private var installerPairingConfirmation: some View {
+        if canShowInstallerPairingUI && scenePhase == .active && pairingStore.installerImportConfirmationPending {
+            Label("Paired by your Mac", systemImage: "checkmark.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.top, 16)
+                .allowsHitTesting(false)
+                .task {
+                    do { try await Task.sleep(for: .seconds(3)) }
+                    catch { return }
+                    pairingStore.dismissInstallerImportConfirmation()
+                }
+        }
+    }
 
     private var canAwaitLaunchFix: Bool {
         !launchCenterFinished && !camera.positionedByUser && !tutorialPending && !isAwaitingRestoreLocation &&
@@ -379,7 +406,12 @@ struct PhoneRootView: View {
                     .presentationBackgroundInteraction(.enabled(upThrough: expanded))
                     .interactiveDismissDisabled()
                     // Presented from inside the always-open panel: a cover on the root would be blocked by it.
-                    .showsTutorialOnFirstLaunch()
+                    .overlay(alignment: .top) { installerPairingConfirmation }
+                    .showsTutorialOnFirstLaunch { tutorialPresentation = $0 }
+                    .alert("The Mac sent a new pairing file. Use it?", isPresented: installerPairingPrompt) {
+                        Button("Use") { pairingStore.resolveInstallerPairing(use: true) }
+                        Button("Keep current", role: .cancel) { pairingStore.resolveInstallerPairing(use: false) }
+                    }
                     .sheet(item: $modal, onDismiss: session.cancelGoHomeDialog) { modal in
                         switch modal {
                         case .settings: SettingsView(model: session, settings: session.settings)
@@ -403,6 +435,7 @@ struct PhoneRootView: View {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 ParrotLog.write(.ui, "Scene phase: \(phase)")
                 session.setBackgrounded(phase == .background)
+                if phase == .active { pairingStore.checkInstallerPairing() }
                 if phase == .background {
                     backgroundedAt = .now
                 } else if phase == .active, let backgroundedAt {

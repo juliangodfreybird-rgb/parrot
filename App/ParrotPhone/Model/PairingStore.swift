@@ -87,6 +87,9 @@ final class PairingStore {
     private var kind: PairingFile.Kind?
     private(set) var revision = 0
     var errorMessage: String?
+    private var stagedReplacement: Data?
+    var hasStagedReplacement: Bool { stagedReplacement != nil }
+    private(set) var installerImportConfirmationPending = false
 
     init(keychain: PairingKeychain = SystemPairingKeychain()) {
         self.keychain = keychain
@@ -144,7 +147,7 @@ final class PairingStore {
                     }
                     let handle = try FileHandle(forReadingFrom: readableURL)
                     defer { try? handle.close() }
-                    return try handle.read(upToCount: 1_048_577) ?? Data()
+                    return try handle.read(upToCount: InstallerPairingHandoff.maximumBytes + 1) ?? Data()
                 }
             }
             guard coordinationError == nil, let data = try? readResult?.get() else {
@@ -172,6 +175,76 @@ final class PairingStore {
         errorMessage = nil
     }
 
+    static nonisolated func stagingDecision(
+        for candidate: InstallerPairingHandoff.Candidate, existing: @autoclosure () throws -> Data?
+    ) rethrows -> InstallerPairingHandoff.Decision {
+        if candidate == .missing { return .none }
+        guard case .file(let data) = candidate,
+              (try? parse(data, filenameID: nil)) != nil else { return .reject }
+        guard let existing = try existing() else { return .importFile }
+        return existing == data ? .discardDuplicate : .askToReplace
+    }
+
+    func checkInstallerPairing() {
+        guard !hasStagedReplacement else { return }
+        processInstallerPairing()
+    }
+
+    func resolveInstallerPairing(use: Bool) {
+        guard let replacement = stagedReplacement else { return }
+        stagedReplacement = nil
+        processInstallerPairing(response: (replacement, use))
+    }
+
+    func dismissInstallerImportConfirmation() {
+        installerImportConfirmationPending = false
+    }
+
+    private func processInstallerPairing(response: (data: Data, use: Bool)? = nil) {
+        do {
+            try InstallerPairingHandoff.withDirectory { directory in
+                let candidate = try InstallerPairingHandoff.read(in: directory)
+                if let response, candidate == .file(response.data) {
+                    if response.use {
+                        try saveInstallerPairing(response.data)
+                    } else {
+                        ParrotLog.write(.pairing, "Kept current pairing after installer offer")
+                    }
+                } else {
+                    // Read the raw Keychain item. A read failure must never look like an empty store.
+                    switch try Self.stagingDecision(for: candidate, existing: keychain.read()?.data) {
+                    case .none:
+                        return
+                    case .reject:
+                        ParrotLog.write(.pairing, "Rejected staged pairing", level: .error)
+                    case .discardDuplicate:
+                        ParrotLog.write(.pairing, "Discarded duplicate staged pairing")
+                    case .importFile:
+                        if case .file(let data) = candidate { try saveInstallerPairing(data) }
+                    case .askToReplace:
+                        if case .file(let data) = candidate { stagedReplacement = data }
+                        ParrotLog.write(.pairing, "Staged pairing awaits approval")
+                        return
+                    }
+                }
+                try InstallerPairingHandoff.remove(in: directory)
+            }
+        } catch {
+            ParrotLog.write(.pairing, "Could not finish staged pairing handoff", level: .error)
+        }
+    }
+
+    private func saveInstallerPairing(_ data: Data) throws {
+        do {
+            try importData(data)
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+        installerImportConfirmationPending = true
+        ParrotLog.write(.pairing, "Imported staged pairing")
+    }
+
     func forget() throws {
         let previousKind = kind
         var succeeded = false
@@ -197,8 +270,8 @@ final class PairingStore {
         return candidates.first { $0.wholeMatch(of: pattern) != nil }.map(String.init)
     }
 
-    private static func parse(_ data: Data, filenameID: String?) throws -> (file: PairingFile, identity: Identity) {
-        guard data.count <= 1_048_576,
+    private static nonisolated func parse(_ data: Data, filenameID: String?) throws -> (file: PairingFile, identity: Identity) {
+        guard data.count <= InstallerPairingHandoff.maximumBytes,
               let fields = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
         else { throw PairingStoreError.invalid }
 

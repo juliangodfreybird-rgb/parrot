@@ -61,6 +61,23 @@ private func simulatorHostHasKeychainAccess() -> Bool {
         try PropertyListSerialization.data(fromPropertyList: value, format: format, options: 0)
     }
 
+    @Test func stagedPairingDecision() throws {
+        let valid = try encode(remote, format: .binary)
+        let existing = try encode(lockdown)
+
+        #expect(PairingStore.stagingDecision(for: .missing, existing: nil) == .none)
+        #expect(PairingStore.stagingDecision(for: .file(valid), existing: nil) == .importFile)
+        #expect(PairingStore.stagingDecision(for: .file(valid), existing: valid) == .discardDuplicate)
+        #expect(PairingStore.stagingDecision(for: .file(valid), existing: existing) == .askToReplace)
+        #expect(PairingStore.stagingDecision(for: .file(Data("invalid".utf8)), existing: existing) == .reject)
+        #expect(PairingStore.stagingDecision(for: .oversized, existing: nil) == .reject)
+        #expect(PairingStore.stagingDecision(for: .symlink, existing: nil) == .reject)
+        #expect(PairingStore.stagingDecision(for: .nonRegular, existing: nil) == .reject)
+        #expect(PairingStore.stagingDecision(for: .file(Data(count: InstallerPairingHandoff.maximumBytes + 1)),
+                                             existing: nil) == .reject)
+        #expect(PairingStore.stagingDecision(for: .file(existing), existing: nil) == .importFile)
+    }
+
     @Test func importsOriginalRemoteBytesAndRecoversDeviceIDOnRelaunch() throws {
         let keychain = MemoryPairingKeychain()
         let data = try encode(remote, format: .binary)

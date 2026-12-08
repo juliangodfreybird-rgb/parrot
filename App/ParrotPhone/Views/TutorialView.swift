@@ -27,20 +27,26 @@ enum TutorialPolicy {
 struct TutorialLauncher: ViewModifier {
     @AppStorage(TutorialPolicy.seenKey) private var hasSeen = false
     @State private var presented = false
+    let onPresentationChange: (Bool) -> Void
 
     func body(content: Content) -> some View {
         content
             .onAppear {
                 if TutorialPolicy.shouldAutoShow(hasSeen: hasSeen, environment: ProcessInfo.processInfo.environment) {
+                    onPresentationChange(true)
                     presented = true
                 }
             }
-            .fullScreenCover(isPresented: $presented) { TutorialView() }
+            .fullScreenCover(isPresented: $presented, onDismiss: { onPresentationChange(false) }) {
+                TutorialView()
+            }
     }
 }
 
 extension View {
-    func showsTutorialOnFirstLaunch() -> some View { modifier(TutorialLauncher()) }
+    func showsTutorialOnFirstLaunch(onPresentationChange: @escaping (Bool) -> Void) -> some View {
+        modifier(TutorialLauncher(onPresentationChange: onPresentationChange))
+    }
 }
 
 private struct TutorialRow: Identifiable {

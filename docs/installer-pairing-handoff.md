@@ -1,0 +1,12 @@
+# Installer pairing handoff
+
+After the user consents to the pairing transfer, open House Arrest `VendContainer` on the trusted USB device using the exact installed bundle identifier. Use the resulting AFC session to stage the record at `/Documents/ParrotInstaller/pairing.staged`, relative to the app container root.
+
+Use `VendContainer` for the development-signed build with `get-task-allow`. `VendDocuments` requires `UIFileSharingEnabled`, which exposes the app's Documents through Finder File Sharing and, with the existing open-in-place setting, through Files. Leave file sharing disabled. If House Arrest refuses container access, report “Installed. Finish pairing on iPhone” and use the manual importer. Verify container access on the supported iOS versions with a development-signed build. [libimobiledevice House Arrest client](https://github.com/libimobiledevice/libimobiledevice/blob/master/tools/afcclient.c)
+
+1. Create `/Documents/ParrotInstaller` if needed. Keep one transfer in flight per app and device. If `pairing.staged` already exists, leave it for the app to process.
+2. Write one complete regular file to `/Documents/ParrotInstaller/pairing.incoming`. The limit is 1,048,576 bytes (1 MiB). The app uses the manual importer's property-list validation for remote pairing (`.rppairing`) and Lockdown (`.mobiledevicepairing` or `.plist`) records. Stage the target device's remote pairing record for the rppairing flow. Include the `UDID` field if the record relies on a device ID from its original filename. The staged filename carries no device ID.
+3. Close the AFC write handle, then atomically rename `pairing.incoming` to `pairing.staged` in the same directory. Remove abandoned incoming files when cleaning up an interrupted transfer. The app reads only `pairing.staged`.
+4. The app checks the handoff on launch and when it becomes active, and marks the staging folder excluded from backup. It saves a new record to Keychain and deletes the staged file after a successful save, a duplicate, or a final rejection. If a different record is already saved, the staged file stays pending until the user chooses **Use** or **Keep current**. A transient read or Keychain failure leaves the file available for retry on a later foreground. A missing staged file can also indicate rejection, so AFC deletion alone does not confirm pairing.
+
+If the Mac creates the folder before the first launch, the backup exclusion takes effect when ParrotPhone first runs. Open ParrotPhone promptly after staging.
