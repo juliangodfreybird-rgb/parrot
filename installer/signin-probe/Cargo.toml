@@ -3,6 +3,7 @@ name = "parrot-signin-probe"
 version = "0.1.0"
 edition = "2024"
 publish = false
+autobins = false
 
 [dependencies]
 apple-codesign-quick = "0.1"
@@ -25,9 +26,11 @@ rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
@@ -35,4 +38,12 @@ http = "1"
 
 [[bin]]
 name = "parrot-provision-probe"
-path = "src/bin/parrot-provision-probe.rs"
+path = "src/bin/provision.rs"
+
+[[bin]]
+name = "parrot-install-probe"
+path = "src/bin/install.rs"
+
+[[bin]]
+name = "parrot-signin-probe"
+path = "src/main.rs"

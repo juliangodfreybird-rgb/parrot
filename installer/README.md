@@ -35,6 +35,22 @@ Step 2 uses Apple’s Personal Team metadata to distinguish free provisioning fr
 
 Run `./scripts/build-signin-probe.sh --test` to run the staged `cargo test --offline --locked` suite before building the release binaries. The unit tests use local fixtures and a transient RSA key. The build still needs access to its pinned sources or an existing cache.
 
+## Steps 3 and 4 signing and USB installation
+
+After step 2, connect the same unlocked iPhone by USB and run the install probe from the same build:
+
+```sh
+./installer/build/parrot-install-probe
+```
+
+The probe uses the same Apple sign-in and 2FA flow. It checks Apple’s current certificate list, matches the existing tagged Keychain identity to the saved development profile, and checks the profile’s team, bundle ID, iPhone, certificate and expiry. If the identity or profile is missing, expired, or changed, rerun step 2. Allow macOS to use the existing signing key if Keychain prompts.
+
+The default input is `~/Downloads/Parrot-test-tools/Parrot-iPhone.ipa`, pinned to the SHA-256 of the supplied unsigned Release build. Use `--ipa PATH` for a copy elsewhere. For a different trusted Release build, pass both `--ipa PATH` and `--sha256 SHA256` with the expected hash from that build. For an unsigned build with requested entitlements, include the expanded plist as `archived-expanded-entitlements.xcent` in the app bundle. The signing probe handles frameworks and dylibs. Embedded apps, app extensions and plugins require separate signing plans and are rejected. Input stays read-only. The probe cleans up its private staging on exit.
+
+Use `--dry-run` to sign, verify and repack locally. The dry run still checks the connected iPhone, Apple account, Keychain identity and saved profile. To install, review the masked bundle ID and type `yes` when prompted. The first install creates a new app called Parrot beside any iloader copy. Import the pairing file in the new app. A repeat install for the same bundle ID upgrades that app in place. Free Apple accounts allow up to three sideloaded apps on the device.
+
+The probe uploads the signed IPA over AFC, requests installation or upgrade through Installation Proxy and looks up the installed bundle and version. On the iPhone, Developer Mode must be enabled. If iOS says Untrusted Developer, open **Settings → General → VPN & Device Management** and trust your Apple ID.
+
 ## Pinned dependency adaptation
 
 The build stages isideload at the revision in `signin-probe/Cargo.toml`, then applies a small source adaptation before compiling. The pinned trait is public, but the `AnisetteData` fields are private and there is no public constructor. The adaptation adds a constructor, wipes the verification code allocation transferred to isideload, confines the GrandSlam client to direct HTTPS requests and checks dynamic endpoints from Apple’s URL bag. The build script copies the checked-in `signin-probe/Cargo.lock` into the staged layout and builds with `--locked`. Use the build script so the staged dependency and transport restrictions are present.

@@ -1,4 +1,4 @@
-mod auth;
+use parrot_signin_probe::auth;
 
 use auth::{Failure, ProbeError, sign_in};
 use isideload::dev::teams::TeamsApi;

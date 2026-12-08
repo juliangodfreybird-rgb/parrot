@@ -1,5 +1,4 @@
-#[path = "../auth.rs"]
-mod auth;
+use crate::auth;
 
 use std::{
     cell::Cell,
@@ -72,8 +71,8 @@ use x509_cert::{
     request::CertReq,
 };
 
-const BUNDLE_PREFIX: &str = "app.parrot.ParrotPhone.";
-const NOT_FOUND: i32 = -25300;
+pub(crate) const BUNDLE_PREFIX: &str = "app.parrot.ParrotPhone.";
+pub(crate) const NOT_FOUND: i32 = -25300;
 const DUPLICATE_ITEM: i32 = -25299;
 const INTERNAL_COMPONENT: i32 = -2070;
 const DECODE_ERROR: i32 = -26275;
@@ -86,7 +85,7 @@ unsafe extern "C" {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
+pub(crate) enum Failure {
     NoDevice,
     DevicePreflight,
     NoPersonalTeam,
@@ -104,11 +103,11 @@ enum Failure {
 }
 
 impl Failure {
-    fn keychain(step: &'static str, status: i32) -> Self {
+    pub(crate) fn keychain(step: &'static str, status: i32) -> Self {
         Self::Keychain { step, status }
     }
 
-    fn message(self) -> std::borrow::Cow<'static, str> {
+    pub(crate) fn message(self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::NoDevice => "no_device — Connect your iPhone by USB and unlock it.",
             Self::DevicePreflight => {
@@ -160,7 +159,7 @@ fn prompt(message: &str) -> Result<String, Failure> {
     Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-fn consent(action: &str) -> Result<(), Failure> {
+pub(crate) fn consent(action: &str) -> Result<(), Failure> {
     eprintln!("{action}");
     if prompt("Type yes to proceed [default no]: ")? == "yes" {
         Ok(())
@@ -169,7 +168,7 @@ fn consent(action: &str) -> Result<(), Failure> {
     }
 }
 
-fn select(count: usize) -> Result<usize, Failure> {
+pub(crate) fn select(count: usize) -> Result<usize, Failure> {
     prompt("Enter a number or press Return to cancel: ")?
         .parse::<usize>()
         .ok()
@@ -178,14 +177,14 @@ fn select(count: usize) -> Result<usize, Failure> {
         .ok_or(Failure::Cancelled)
 }
 
-fn mask(id: &str, edge: usize) -> String {
+pub(crate) fn mask(id: &str, edge: usize) -> String {
     if id.len() <= edge * 2 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return "…".into();
     }
     format!("{}…{}", &id[..edge], &id[id.len() - edge..])
 }
 
-fn same_udid(a: &str, b: &str) -> bool {
+pub(crate) fn same_udid(a: &str, b: &str) -> bool {
     a.bytes()
         .filter(|&b| b != b'-')
         .map(|b| b.to_ascii_lowercase())
@@ -195,12 +194,12 @@ fn same_udid(a: &str, b: &str) -> bool {
             .map(|b| b.to_ascii_lowercase()))
 }
 
-struct Phone {
-    udid: String,
+pub(crate) struct Phone {
+    pub(crate) udid: String,
     installed_bundles: Vec<String>,
 }
 
-async fn discover_phones() -> Result<Vec<Phone>, Failure> {
+pub(crate) async fn discover_phones() -> Result<Vec<Phone>, Failure> {
     let address = UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into());
     let mut mux = address.connect(1).await.map_err(|_| Failure::NoDevice)?;
     let devices = mux.get_devices().await.map_err(|_| Failure::NoDevice)?;
@@ -254,7 +253,7 @@ async fn discover_phones() -> Result<Vec<Phone>, Failure> {
     Ok(phones)
 }
 
-fn personal_team(team: &DeveloperTeam) -> bool {
+pub(crate) fn personal_team(team: &DeveloperTeam) -> bool {
     if team.team_id.len() < 5
         || !team.team_id.bytes().all(|b| b.is_ascii_alphanumeric())
         || team
@@ -294,7 +293,7 @@ fn personal_team(team: &DeveloperTeam) -> bool {
     }
 }
 
-fn private_directory(home: &Path) -> Result<(PathBuf, File), Failure> {
+pub(crate) fn private_directory(home: &Path) -> Result<(PathBuf, File), Failure> {
     let path = home.join("Library/Application Support/Parrot/installer");
     fs::create_dir_all(path.parent().ok_or(Failure::LocalStorage)?)
         .map_err(|_| Failure::LocalStorage)?;
@@ -721,14 +720,14 @@ fn local_certificates(keychain: &SecKeychain, label: &str) -> Result<Vec<SecCert
         .collect()
 }
 
-fn certificate_public_key(cert: &Certificate) -> Option<&[u8]> {
+pub(crate) fn certificate_public_key(cert: &Certificate) -> Option<&[u8]> {
     cert.tbs_certificate
         .subject_public_key_info
         .subject_public_key
         .as_bytes()
 }
 
-fn matching_certificate<'a>(
+pub(crate) fn matching_certificate<'a>(
     certificates: &'a [DevelopmentCertificate],
     public_keys: &[impl AsRef<[u8]>],
     now: SystemTime,
@@ -772,7 +771,7 @@ fn add_certificate(
     Ok(certificate)
 }
 
-fn verify_identity(
+pub(crate) fn verify_identity(
     keychain: &SecKeychain,
     certificate: &SecCertificate,
     public: &[u8],
@@ -951,6 +950,20 @@ async fn offer_revocation(
     Ok(())
 }
 
+fn certificate_tag(team: &str) -> String {
+    format!("app.parrot.installer.{:x}", Sha256::digest(team.as_bytes()))
+}
+
+pub(crate) fn tagged_public_keys(
+    keychain: &SecKeychain,
+    team: &str,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    tagged_keys(keychain, certificate_tag(team).as_bytes())?
+        .into_iter()
+        .map(|key| KeychainSigner::new(key).map(|signer| signer.public))
+        .collect()
+}
+
 async fn ensure_certificate(
     session: &mut DeveloperSession,
     team: &DeveloperTeam,
@@ -961,10 +974,7 @@ async fn ensure_certificate(
     let keychain = SecKeychain::default()
         .map_err(|error| Failure::keychain("open_default_keychain", error.code()))?;
     let label = format!("Parrot Installer ({})", mask(&team.team_id, 2));
-    let tag = format!(
-        "app.parrot.installer.{:x}",
-        Sha256::digest(team.team_id.as_bytes())
-    );
+    let tag = certificate_tag(&team.team_id);
     let mut keys = tagged_keys(&keychain, tag.as_bytes())?
         .into_iter()
         .map(KeychainSigner::new)
@@ -1049,7 +1059,7 @@ async fn ensure_certificate(
     Err(Failure::Unconfirmed)
 }
 
-fn verify_profile(
+pub(crate) fn verify_profile(
     plist: &Dictionary,
     team: &str,
     bundle: &str,
@@ -1103,10 +1113,14 @@ fn verify_profile(
     Ok(expiry)
 }
 
-fn save_profile(directory: &Path, team: &str, udid: &str, bytes: &[u8]) -> Result<(), Failure> {
+pub(crate) fn profile_path(directory: &Path, team: &str, udid: &str) -> PathBuf {
     let fingerprint =
         Sha256::digest(format!("{team}/{}", udid.to_ascii_lowercase().replace('-', "")).as_bytes());
-    let path = directory.join(format!("{fingerprint:x}.mobileprovision"));
+    directory.join(format!("{fingerprint:x}.mobileprovision"))
+}
+
+fn save_profile(directory: &Path, team: &str, udid: &str, bytes: &[u8]) -> Result<(), Failure> {
+    let path = profile_path(directory, team, udid);
     let mut file = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o600))
         .tempfile_in(directory)
@@ -1326,8 +1340,7 @@ fn keychain_selftest() -> Result<(), Failure> {
     result.and(cleanup)
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+pub async fn entry() -> ExitCode {
     std::panic::set_hook(Box::new(|_| {
         eprintln!("other — The provision probe could not complete.")
     }));

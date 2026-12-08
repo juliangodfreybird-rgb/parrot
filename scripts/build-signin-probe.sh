@@ -176,3 +176,4 @@ cargo build --locked --release --manifest-path "$stage/probe/Cargo.toml" --targe
 install -m 755 "$stage/parrot-anisette" "$build/parrot-anisette"
 install -m 755 "$build/rust/release/parrot-signin-probe" "$build/parrot-signin-probe"
 install -m 755 "$build/rust/release/parrot-provision-probe" "$build/parrot-provision-probe"
+install -m 755 "$build/rust/release/parrot-install-probe" "$build/parrot-install-probe"

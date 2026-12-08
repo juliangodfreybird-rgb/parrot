@@ -445,7 +445,7 @@ impl ProbeError {
     }
 }
 
-fn safe_apple_message(message: &str, secrets: &[&str]) -> Zeroizing<String> {
+pub(crate) fn safe_apple_message(message: &str, secrets: &[&str]) -> Zeroizing<String> {
     let cleaned = Zeroizing::new(
         message
             .chars()
