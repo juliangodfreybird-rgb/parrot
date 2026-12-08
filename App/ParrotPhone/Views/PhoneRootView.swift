@@ -39,6 +39,8 @@ struct PhoneRootView: View {
     @State private var sheetSize = SheetSize.collapsed
     @State private var measuredCollapsedHeight: CGFloat?
     @State private var measuredPlaybackHeaderHeight: CGFloat?
+    @State private var calibratedPlaybackHeight: CGFloat?
+    @State private var playbackCalibration: PlaybackGapCalibration?
     @State private var attributionCoverage: CGFloat?
     @State private var measuredSheetHeight: CGFloat?
     @State private var routePlaybackButtonsFrame: CGRect?
@@ -112,29 +114,26 @@ struct PhoneRootView: View {
         }
         return measuredCollapsedHeight ?? baseHeight
     }
-    #if DEBUG
     private static let debugCollapsedAdjust: CGFloat = {
+        #if DEBUG
         guard let rawValue = ProcessInfo.processInfo.environment["PARROT_DEBUG_COLLAPSED_ADJUST"],
               let points = Double(rawValue), points.isFinite else { return 0 }
         return CGFloat(points)
+        #else
+        return 0
+        #endif
     }()
-    #endif
 
     private var smallHeight: CGFloat {
+        if session.hasPlayback, let calibratedPlaybackHeight { return calibratedPlaybackHeight }
         var height = collapsedContentHeight - rootInsets.bottom
         if #available(iOS 26, *), !session.hasPlayback {
             // Keep the calibrated iPhone 17 correction at 34 pt of bottom safe area.
             // With no home indicator, remove the roughly 24 pt of extra space seen on SE.
             let insetFraction = min(34, max(0, rootInsets.bottom)) / 34
             height += -4 + 24 * insetFraction
-        } else if session.hasPlayback {
-            // Calibrated on iPhone 17 by pixel measurement: gap from sheet top to the buttons equals the gap below them.
-            height -= 16
         }
-        #if DEBUG
-        height += Self.debugCollapsedAdjust
-        #endif
-        return max(1, height)
+        return max(1, height + Self.debugCollapsedAdjust)
     }
     private var small: PresentationDetent { .height(smallHeight) }
     private var mediumHeight: CGFloat {
@@ -301,8 +300,15 @@ struct PhoneRootView: View {
             }
             // Watched here (not in RouteTab) so a change made from any tab re-plans the draft.
             .onChange(of: session.settings.realRoadsChoice) { _, _ in routeDraft.replan() }
+            .onChange(of: isCompact) { _, compact in
+                if !compact { playbackCalibration?.settled = false }
+            }
             .onChange(of: session.hasPlayback) { _, playing in
-                if !playing { library.reportLoad(nil) }
+                if !playing {
+                    library.reportLoad(nil)
+                    calibratedPlaybackHeight = nil
+                    playbackCalibration = nil
+                }
             }
             .onOpenURL { url in
                 guard url.isFileURL else { return }
@@ -340,10 +346,14 @@ struct PhoneRootView: View {
 
     private var sheet: some View {
         // This layout includes the bottom safe area outside the detent height.
-        let collapsed = smallHeight + rootInsets.bottom
+        let collapsedDetent = smallHeight
+        let collapsed = collapsedDetent + rootInsets.bottom
         let medium = attributionLimit
         let settled = settledCoveredBottom
         let tracksJoystick = joystickVisible
+        let rootWidth = mapWidth
+        let playbackHeaderHeight = measuredPlaybackHeaderHeight
+        let bottomInset = rootInsets.bottom
         let sheetSpace = "PhoneRootView.sheet"
 
         return Color.clear
@@ -372,9 +382,9 @@ struct PhoneRootView: View {
             .overlay(alignment: .bottom) {
                 VStack(spacing: Self.playbackSpacing) {
                     if session.hasPlayback {
-                        statusHeader(showsPlaybackButtons: true)
+                        statusHeader(showsPlaybackButtons: true, measuresPlaybackButtons: isCompact)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                measuredPlaybackHeaderHeight = height
+                                measuredPlaybackHeaderHeight = PlaybackGapSample.quarterPoint(height)
                             }
                             .padding(.horizontal, PhoneTabBar.edgeGap)
                             .visualEffect { content, geometry in
@@ -388,6 +398,9 @@ struct PhoneRootView: View {
                     PhoneTabBar(tab: $tab, selection: tabSelection)
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
                             tabBarTop = top
+                        }
+                        .anchorPreference(key: PlaybackGapAnchors.self, value: .bounds) { bounds in
+                            PlaybackGapAnchors(capsule: bounds)
                         }
                         .padding([.horizontal, .bottom], PhoneTabBar.edgeGap)
                         .background {
@@ -411,6 +424,31 @@ struct PhoneRootView: View {
                 // The fixed-size stack measures its content independently of the current detent.
                 .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
                     if !session.hasPlayback { measuredCollapsedHeight = height }
+                }
+            }
+            .overlayPreferenceValue(PlaybackGapAnchors.self) { anchors in
+                if isCompact, session.hasPlayback, let buttons = anchors.buttons, let capsule = anchors.capsule {
+                    GeometryReader { geometry in
+                        let buttonFrame = geometry[buttons]
+                        let capsuleFrame = geometry[capsule]
+                        let sample = PlaybackGapSample(
+                            top: buttonFrame.minY,
+                            mid: capsuleFrame.minY - buttonFrame.maxY,
+                            detent: collapsedDetent,
+                            context: .init(width: rootWidth,
+                                           inset: bottomInset,
+                                           headerHeight: playbackHeaderHeight,
+                                           buttonHeight: PlaybackGapSample.quarterPoint(buttonFrame.height))
+                        )
+                        Color.clear.task(id: sample) {
+                            // Cancel samples while the presentation or its content is moving.
+                            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                            guard !Task.isCancelled else { return }
+                            settlePlaybackGap(sample)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
             }
             .coordinateSpace(.named(sheetSpace))
@@ -448,6 +486,41 @@ struct PhoneRootView: View {
                 if measuredSheetHeight != height { measuredSheetHeight = height }
             }
             .ignoresSafeArea(.container, edges: .bottom)
+    }
+
+    private func settlePlaybackGap(_ sample: PlaybackGapSample) {
+        guard isCompact, session.hasPlayback, sample.detent == smallHeight,
+              sample.context.width > 0, sample.mid >= 0 else { return }
+        var calibration = PlaybackGapCalibration(context: sample.context)
+        if let previous = playbackCalibration, previous.context == sample.context {
+            calibration = previous
+        }
+        guard !calibration.settled else { return }
+
+        // The stack is bottom-aligned and fixed-height, so the detent changes only the top gap.
+        // Bound corrections even if the system clamps or rounds the requested detent.
+        if calibration.corrections < 2,
+           let height = CollapsedPlaybackDetent.correction(
+               detent: sample.detent, top: sample.top, mid: sample.mid, adjustment: Self.debugCollapsedAdjust
+           ) {
+            calibration.corrections += 1
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                playbackCalibration = calibration
+                calibratedPlaybackHeight = height
+            }
+            return
+        }
+
+        calibration.settled = true
+        playbackCalibration = calibration
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1" {
+            print(String(format: "PARROT_GAP top=%.2f mid=%.2f detent=%.2f inset=%.2f",
+                         Double(sample.top), Double(sample.mid), Double(sample.detent), Double(sample.context.inset)))
+        }
+        #endif
     }
 
     @ViewBuilder private var tabContent: some View {
@@ -565,7 +638,7 @@ struct PhoneRootView: View {
         }
     }
 
-    private func statusHeader(showsPlaybackButtons: Bool) -> some View {
+    private func statusHeader(showsPlaybackButtons: Bool, measuresPlaybackButtons: Bool = false) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "iphone.gen3")
                 .font(.system(size: 16, weight: .semibold))
@@ -586,7 +659,11 @@ struct PhoneRootView: View {
                 Button("Setup") { modal = .setup }
                     .font(.subheadline.weight(.semibold))
             }
-            if showsPlaybackButtons { playbackButtons }
+            if showsPlaybackButtons {
+                playbackButtons.anchorPreference(key: PlaybackGapAnchors.self, value: .bounds) { bounds in
+                    PlaybackGapAnchors(buttons: measuresPlaybackButtons ? bounds : nil)
+                }
+            }
         }
     }
 
@@ -797,6 +874,50 @@ struct PhoneRootView: View {
         }
         #endif
     }
+}
+
+private struct PlaybackGapAnchors: PreferenceKey {
+    var buttons: Anchor<CGRect>?
+    var capsule: Anchor<CGRect>?
+
+    static var defaultValue: Self { Self() }
+
+    static func reduce(value: inout Self, nextValue: () -> Self) {
+        let next = nextValue()
+        value.buttons = next.buttons ?? value.buttons
+        value.capsule = next.capsule ?? value.capsule
+    }
+}
+
+private struct PlaybackGapSample: Equatable {
+    struct Context: Equatable {
+        let width: CGFloat
+        let inset: CGFloat
+        let headerHeight: CGFloat?
+        let buttonHeight: CGFloat
+    }
+
+    let top: CGFloat
+    let mid: CGFloat
+    let detent: CGFloat
+    let context: Context
+
+    // Quantize the task identity while keeping the measured gaps for correction and logging.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.context == rhs.context && lhs.detent == rhs.detent
+            && quarterPoint(lhs.top) == quarterPoint(rhs.top)
+            && quarterPoint(lhs.mid) == quarterPoint(rhs.mid)
+    }
+
+    static func quarterPoint(_ points: CGFloat) -> CGFloat {
+        (points * 4).rounded() / 4
+    }
+}
+
+private struct PlaybackGapCalibration {
+    let context: PlaybackGapSample.Context
+    var corrections = 0
+    var settled = false
 }
 
 private struct PhoneTabBar: View {
