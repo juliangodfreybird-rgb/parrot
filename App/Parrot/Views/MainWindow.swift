@@ -36,6 +36,9 @@ struct MainWindow: View {
     @State private var searchFocusRequest = 0
     @State private var mapDestination: MapDestination?
     @State private var showingSetup = false
+    #if DEBUG
+    @State private var showedInstallerDemo = false
+    #endif
     @AppStorage("acceptedLocationNotice") private var acceptedLocationNotice = false
 
     var body: some View {
@@ -99,6 +102,12 @@ struct MainWindow: View {
         .onAppear {
             let open = openWindow
             windowReady { open(id: "main") }
+            #if DEBUG
+            if !showedInstallerDemo, ProcessInfo.processInfo.environment["PARROT_DEMO_SHEET"] == "installer" {
+                showedInstallerDemo = true
+                installer.show()
+            }
+            #endif
         }
         .onChange(of: setupTrigger, initial: true) { _, trigger in
             if !acceptedLocationNotice || !trigger.ready { showingSetup = true }
@@ -108,7 +117,7 @@ struct MainWindow: View {
             set: { if !$0 { showingSetup = false; installer.dismiss() } }
         )) {
             if installer.presented {
-                InstallerSheet(installer: installer)
+                InstallerSheet(installer: installer, hasUSBPhone: !ServiceFactory.isDemoMode && !model.phones.isEmpty)
             } else if acceptedLocationNotice {
                 SetupWizard(model: model, installOnIPhone: { installer.show() }) { showingSetup = false }
                     .allowsQuitWhilePresented()
