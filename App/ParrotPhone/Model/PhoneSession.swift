@@ -713,12 +713,14 @@ final class PhoneSession {
         }
     }
 
-    func restore() async {
+    @discardableResult
+    func restore() async -> Bool {
         cancelDeveloperImageDownload()
-        await withCommand { await restoreLocation() }
+        return await withCommand { await restoreLocation() }
     }
 
-    private func restoreLocation() async {
+    @discardableResult
+    private func restoreLocation() async -> Bool {
         cancelDeveloperImageDownload()
         ParrotLog.write(.location, "Restore real location requested")
         resetGoHome()
@@ -733,10 +735,12 @@ final class PhoneSession {
             try await service.clearLocation(udid: PhoneLocationService.udid)
             ParrotLog.write(.location, "Restore real location succeeded")
             finishRestore()
+            return true
         } catch {
             ParrotLog.write(.location, "Restore failed (\(error.code)): \(error.message)", level: .error)
             isLocationUncertain = true
             message = "Couldn't restore your real location. Try Restore again."
+            return false
         }
     }
 

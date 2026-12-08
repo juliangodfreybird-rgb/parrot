@@ -15,6 +15,7 @@ struct PhoneMap: View {
     let session: PhoneSession
     let onDrop: (Coordinate) -> Void
     let onFavorite: (Place) -> Void
+    let onRealLocation: (CLLocation, Date?) -> Void
     /// Height of the map hidden behind the bottom sheet. The map centres in the part above it.
     var coveredBottom: CGFloat = 0
 
@@ -176,6 +177,9 @@ struct PhoneMap: View {
                     }
                     #endif
                     realLocation = (location, tracking.restoredAt)
+                    if location.sourceInformation?.isSimulatedBySoftware != true {
+                        onRealLocation(location, tracking.restoredAt)
+                    }
                 }
                 if !Task.isCancelled, tracking == realLocationTracking, realLocation == nil {
                     logRealLocationHidden("location updates ended before a fix")

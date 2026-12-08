@@ -327,10 +327,11 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(!model.showsRealLocation)
 
         control.failClear = true
-        await model.restore()
+        #expect(await !model.restore())
         #expect(!model.showsRealLocation)
+        #expect(model.realLocationRestoredAt == nil)
         control.failClear = false
-        await model.restore()
+        #expect(await model.restore())
         #expect(model.showsRealLocation)
         #expect(model.realLocationRestoredAt != nil)
     }

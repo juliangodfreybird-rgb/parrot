@@ -1,3 +1,4 @@
+import CoreLocation
 import MapKit
 import ParrotCore
 import SwiftUI
@@ -54,6 +55,9 @@ struct PhoneRootView: View {
     @State private var mapHeight: CGFloat = 800
     @State private var mapWidth: CGFloat = 0
     @State private var mapScalePerCameraMeter: Double?
+    @State private var mapCameraDistance: Double?
+    @State private var lastRealFix: RestoreMapCenter.Fix?
+    @State private var restoreCenter: RestoreMapCenter?
     @State private var rootInsets = EdgeInsets()
     @State private var searchShowingResults = false
     @State private var searchReset = 0
@@ -233,9 +237,11 @@ struct PhoneRootView: View {
             PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
                      favorites: places.favorites, current: session.current,
                      confirmed: session.isConnected && !session.isLocationUncertain, session: session,
-                     onDrop: dropPin, onFavorite: chooseFavorite, coveredBottom: liveCoveredBottom)
+                     onDrop: dropPin, onFavorite: chooseFavorite, onRealLocation: receivedRealLocation,
+                     coveredBottom: liveCoveredBottom)
                 .onMapCameraChange { context in
-                    guard mapWidth > 0, context.camera.distance > 0 else { return }
+                    guard mapWidth > 0, context.camera.distance > 0, context.rect.width > 0 else { return }
+                    mapCameraDistance = context.camera.distance
                     let metersPerMapPoint = MKMetersPerMapPointAtLatitude(context.camera.centerCoordinate.latitude)
                     mapScalePerCameraMeter = context.rect.width * metersPerMapPoint / (mapWidth * context.camera.distance)
                 }
@@ -251,6 +257,13 @@ struct PhoneRootView: View {
 
     var body: some View {
         map
+            .task(id: restoreCenter) { [request = restoreCenter] in
+                guard let request else { return }
+                do { try await Task.sleep(for: .seconds(5)) }
+                catch { return }
+                guard restoreCenter == request else { return }
+                finishRestoreCenter(request, at: request.target(fix: lastRealFix, timedOut: true))
+            }
             .overlay(alignment: .bottomLeading) { joystickOverlay }
             .overlay(alignment: .topTrailing) {
                 mapControls.padding(.top, 8).padding(.trailing, sheetSize == .expanded ? 8 : 16)
@@ -750,7 +763,7 @@ struct PhoneRootView: View {
             roundButton("Go home", icon: "house", iconTint: ParrotPalette.parrotOrange) { session.requestGoHome() }
                 .disabled(!session.canGoHome)
             roundButton("Restore real location", icon: "arrow.uturn.backward") {
-                Task { await session.restore() }
+                Task { await restoreAndRecenter() }
             }
             .disabled((!session.isFaking && !session.hasPlayback && !session.isLocationUncertain) || session.isRestoring)
             roundButton("Center on current spot", icon: "location") {
@@ -762,6 +775,38 @@ struct PhoneRootView: View {
             .accessibilityValue(joystickVisible ? "On" : "Off")
             connectionStatus
         }
+    }
+
+    private func restoreAndRecenter() async {
+        let startSpot = session.startSpots.startSpot
+        guard await session.restore(), let restoredAt = session.realLocationRestoredAt else { return }
+        pin = nil
+        let request = RestoreMapCenter(restoredAt: restoredAt, startSpot: startSpot)
+        restoreCenter = request
+        centerOnFreshFix()
+    }
+
+    private func receivedRealLocation(_ location: CLLocation, restoredAt: Date?) {
+        if let lastRealFix, lastRealFix.restoredAt == restoredAt, lastRealFix.timestamp > location.timestamp {
+            return
+        }
+        let coordinate = Coordinate(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude)
+        lastRealFix = .init(coordinate: coordinate, timestamp: location.timestamp, restoredAt: restoredAt)
+        centerOnFreshFix()
+    }
+
+    private func centerOnFreshFix() {
+        guard let request = restoreCenter, let target = request.target(fix: lastRealFix, timedOut: false) else { return }
+        finishRestoreCenter(request, at: target)
+    }
+
+    private func finishRestoreCenter(_ request: RestoreMapCenter, at coordinate: Coordinate?) {
+        restoreCenter = nil
+        guard pin == nil, session.showsRealLocation, session.realLocationRestoredAt == request.restoredAt,
+              scenePhase == .active, let coordinate else { return }
+        let metersPerCameraMeter = mapScalePerCameraMeter.map { $0 * mapWidth }
+        let distance = RestoreMapCenter.cameraDistance(current: mapCameraDistance, metersPerCameraMeter: metersPerCameraMeter)
+        center(on: coordinate, distance: distance)
     }
 
     private func roundButton(_ title: String, icon: String, iconTint: Color? = nil, selected: Bool = false, action: @escaping () -> Void) -> some View {
