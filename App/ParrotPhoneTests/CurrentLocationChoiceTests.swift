@@ -104,7 +104,10 @@ struct RealLocationFixPolicyTests {
         #expect(!accepts(distant, timestamp: old, elapsed: 1))
         #expect(accepts(distant, timestamp: old))
         #expect(accepts(nearby, timestamp: old, elapsed: 0, simulated: false))
-        #expect(accepts(nearby, timestamp: restoredAt))
+        #expect(!accepts(nearby, timestamp: restoredAt))
+        #expect(accepts(distant, timestamp: restoredAt))
+        #expect(accepts(nearby, timestamp: restoredAt, simulated: false))
+        #expect(!accepts(lastSimulated, timestamp: restoredAt, simulated: false))
         #expect(!accepts(distant, timestamp: restoredAt, simulated: true))
         #expect(accepts(nearby, timestamp: old, simulated: true, demo: true))
     }

@@ -58,6 +58,8 @@ struct PhoneRootView: View {
     @State private var mapCameraDistance: Double?
     @State private var lastRealFix: RestoreMapCenter.Fix?
     @State private var restoreCenter: RestoreMapCenter?
+    @State private var restoreCommandPending = false
+    @State private var restoreFallback: (restoredAt: Date, coordinate: Coordinate?)?
     @State private var rootInsets = EdgeInsets()
     @State private var searchShowingResults = false
     @State private var searchReset = 0
@@ -135,13 +137,15 @@ struct PhoneRootView: View {
         TutorialPolicy.shouldAutoShow(hasSeen: hasSeenTutorial, environment: ProcessInfo.processInfo.environment)
     }
 
+    private var isAwaitingRestoreLocation: Bool { restoreCommandPending || restoreCenter != nil }
+
     private var canAwaitLaunchFix: Bool {
-        !launchCenterFinished && !camera.positionedByUser && !tutorialPending &&
+        !launchCenterFinished && !camera.positionedByUser && !tutorialPending && !isAwaitingRestoreLocation &&
             launchLocation.isAuthorized && session.showsRealLocation && scenePhase == .active
     }
 
     private func receivedLaunchLocation(_ location: CLLocation) {
-        guard !launchCenterFinished, !camera.positionedByUser else { return }
+        guard !launchCenterFinished, !camera.positionedByUser, !isAwaitingRestoreLocation else { return }
         guard let deadline = launchDeadline else {
             // The marker may deliver a fix before SwiftUI observes the authorization change.
             earlyLaunchFix = location
@@ -297,10 +301,11 @@ struct PhoneRootView: View {
     private var map: some View {
         ZStack {
             PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
-                     favorites: places.favorites, current: session.current,
+                     favorites: places.favorites, current: isAwaitingRestoreLocation ? nil : session.current,
                      confirmed: session.isConnected && !session.isLocationUncertain, session: session,
                      onDrop: dropPin, onFavorite: chooseFavorite, onLaunchLocation: receivedLaunchLocation,
                      onRealLocation: receivedRealLocation,
+                     isAwaitingRestoreLocation: isAwaitingRestoreLocation, restoreFallback: restoreFallback,
                      coveredBottom: liveCoveredBottom)
                 .onMapCameraChange { context in
                     guard mapWidth > 0, context.camera.distance > 0, context.rect.width > 0 else { return }
@@ -359,7 +364,7 @@ struct PhoneRootView: View {
                 do { try await Task.sleep(for: .seconds(5)) }
                 catch { return }
                 guard restoreCenter == request else { return }
-                finishRestoreCenter(request, at: request.target(fix: lastRealFix, timedOut: true))
+                finishRestoreCenter(request, at: request.target(fix: lastRealFix, timedOut: true), timedOut: true)
             }
             .overlay(alignment: .bottomLeading) { joystickOverlay }
             .overlay(alignment: .topTrailing) {
@@ -860,9 +865,10 @@ struct PhoneRootView: View {
             roundButton("Go home", icon: "house", iconTint: ParrotPalette.parrotOrange) { session.requestGoHome() }
                 .disabled(!session.canGoHome)
             roundButton("Restore real location", icon: "arrow.uturn.backward") {
+                restoreCommandPending = true
                 Task { await restoreAndRecenter() }
             }
-            .disabled((!session.isFaking && !session.hasPlayback && !session.isLocationUncertain) || session.isRestoring)
+            .disabled((!session.isFaking && !session.hasPlayback && !session.isLocationUncertain) || session.isRestoring || restoreCommandPending)
             roundButton("Center on current spot", icon: "location") {
                 center(on: session.current ?? pin?.coordinate ?? Self.initialCenter)
             }
@@ -875,10 +881,12 @@ struct PhoneRootView: View {
     }
 
     private func restoreAndRecenter() async {
+        defer { restoreCommandPending = false }
         let startSpot = session.startSpots.startSpot
         guard await session.restore(), let restoredAt = session.realLocationRestoredAt else { return }
         pin = nil
-        let request = RestoreMapCenter(restoredAt: restoredAt, startSpot: startSpot)
+        let request = RestoreMapCenter(restoredAt: restoredAt, startSpot: startSpot,
+                                       simulated: session.lastSimulatedLocationBeforeRestore)
         restoreCenter = request
         centerOnFreshFix()
     }
@@ -894,16 +902,19 @@ struct PhoneRootView: View {
 
     private func centerOnFreshFix() {
         guard let request = restoreCenter, let target = request.target(fix: lastRealFix, timedOut: false) else { return }
-        finishRestoreCenter(request, at: target)
+        finishRestoreCenter(request, at: target, timedOut: false)
     }
 
-    private func finishRestoreCenter(_ request: RestoreMapCenter, at coordinate: Coordinate?) {
-        restoreCenter = nil
-        guard pin == nil, session.showsRealLocation, session.realLocationRestoredAt == request.restoredAt,
-              scenePhase == .active, let coordinate else { return }
-        let metersPerCameraMeter = mapScalePerCameraMeter.map { $0 * mapWidth }
-        let distance = RestoreMapCenter.cameraDistance(current: mapCameraDistance, metersPerCameraMeter: metersPerCameraMeter)
-        center(on: coordinate, distance: distance)
+    private func finishRestoreCenter(_ request: RestoreMapCenter, at coordinate: Coordinate?, timedOut: Bool) {
+        withAnimation(.easeInOut(duration: 0.3)) {
+            if timedOut { restoreFallback = (request.restoredAt, coordinate) }
+            restoreCenter = nil
+            guard pin == nil, session.showsRealLocation, session.realLocationRestoredAt == request.restoredAt,
+                  scenePhase == .active, let coordinate else { return }
+            let metersPerCameraMeter = mapScalePerCameraMeter.map { $0 * mapWidth }
+            let distance = RestoreMapCenter.cameraDistance(current: mapCameraDistance, metersPerCameraMeter: metersPerCameraMeter)
+            center(on: coordinate, distance: distance)
+        }
     }
 
     private func roundButton(_ title: String, icon: String, iconTint: Color? = nil, selected: Bool = false, action: @escaping () -> Void) -> some View {

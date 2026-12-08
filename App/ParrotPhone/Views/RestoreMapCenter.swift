@@ -11,13 +11,21 @@ struct RestoreMapCenter: Equatable {
 
     let restoredAt: Date
     let startSpot: Coordinate?
+    var simulated: Coordinate? = nil
 
     func target(fix: Fix?, timedOut: Bool) -> Coordinate? {
-        if let fix, fix.restoredAt == restoredAt {
-            // The marker can display a cached fix while the camera waits for a fresh one.
-            return timedOut || fix.timestamp >= restoredAt ? fix.coordinate : nil
+        let safeFix: Fix? = fix.flatMap { $0.coordinate == simulated ? nil : $0 }
+        if let safeFix, safeFix.restoredAt == restoredAt {
+            return timedOut || safeFix.timestamp >= restoredAt ? safeFix.coordinate : nil
         }
-        return timedOut ? startSpot ?? fix?.coordinate : nil
+        guard timedOut else { return nil }
+        if let startSpot, startSpot != simulated { return startSpot }
+        return safeFix?.coordinate
+    }
+
+    static func showsMarker(trackingAllowed: Bool, awaitingRestore: Bool,
+                            locationRestoredAt: Date?, restoredAt: Date?) -> Bool {
+        trackingAllowed && !awaitingRestore && locationRestoredAt == restoredAt
     }
 
     static func cameraDistance(current: Double?, metersPerCameraMeter: Double?) -> Double {

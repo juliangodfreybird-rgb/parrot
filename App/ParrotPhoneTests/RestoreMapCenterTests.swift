@@ -32,6 +32,27 @@ struct RestoreMapCenterTests {
         #expect(withoutStartSpot.target(fix: nil, timedOut: true) == nil)
     }
 
+    @Test func hidesMarkerUntilRestoreAcceptsALocation() {
+        #expect(!RestoreMapCenter.showsMarker(trackingAllowed: true, awaitingRestore: true,
+                                              locationRestoredAt: restoredAt, restoredAt: restoredAt))
+        #expect(!RestoreMapCenter.showsMarker(trackingAllowed: true, awaitingRestore: false,
+                                              locationRestoredAt: nil, restoredAt: restoredAt))
+        #expect(!RestoreMapCenter.showsMarker(trackingAllowed: false, awaitingRestore: false,
+                                              locationRestoredAt: restoredAt, restoredAt: restoredAt))
+        #expect(RestoreMapCenter.showsMarker(trackingAllowed: true, awaitingRestore: false,
+                                             locationRestoredAt: restoredAt, restoredAt: restoredAt))
+    }
+
+    @Test func skipsSimulatedCoordinateForFreshFixAndFallback() {
+        let request = RestoreMapCenter(restoredAt: restoredAt, startSpot: startSpot, simulated: real)
+        let fix = RestoreMapCenter.Fix(coordinate: real, timestamp: restoredAt, restoredAt: restoredAt)
+        #expect(request.target(fix: fix, timedOut: false) == nil)
+        #expect(request.target(fix: fix, timedOut: true) == startSpot)
+
+        let unsafeStartSpot = RestoreMapCenter(restoredAt: restoredAt, startSpot: real, simulated: real)
+        #expect(unsafeStartSpot.target(fix: fix, timedOut: true) == nil)
+    }
+
     @Test func zoomsToOneKilometerOfMapWidth() {
         #expect(RestoreMapCenter.cameraDistance(current: 8_000, metersPerCameraMeter: 0.5) == 2_000)
     }

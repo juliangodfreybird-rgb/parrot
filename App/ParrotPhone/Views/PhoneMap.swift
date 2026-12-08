@@ -17,6 +17,8 @@ struct PhoneMap: View {
     let onFavorite: (Place) -> Void
     let onLaunchLocation: (CLLocation) -> Void
     let onRealLocation: (CLLocation, Date?) -> Void
+    let isAwaitingRestoreLocation: Bool
+    let restoreFallback: (restoredAt: Date, coordinate: Coordinate?)?
     /// Height of the map hidden behind the bottom sheet. The map centres in the part above it.
     var coveredBottom: CGFloat = 0
 
@@ -58,9 +60,22 @@ struct PhoneMap: View {
 
     private var visibleRealLocation: CLLocation? {
         let tracking = realLocationTracking
-        guard tracking.hiddenReason == nil, let realLocation,
-              realLocation.restoredAt == tracking.restoredAt else { return nil }
-        return realLocation.location
+        let live = realLocation.flatMap { $0.restoredAt == tracking.restoredAt ? $0.location : nil }
+        let candidate: (location: CLLocation, restoredAt: Date?)?
+        if let restoreFallback, restoreFallback.restoredAt == tracking.restoredAt,
+           live.map({ $0.timestamp >= restoreFallback.restoredAt }) != true {
+            candidate = restoreFallback.coordinate.map {
+                (CLLocation(coordinate: $0.mapCoordinate, altitude: 0, horizontalAccuracy: -1,
+                            verticalAccuracy: -1, timestamp: restoreFallback.restoredAt), restoreFallback.restoredAt)
+            }
+        } else {
+            candidate = realLocation
+        }
+        guard let candidate, RestoreMapCenter.showsMarker(
+            trackingAllowed: tracking.hiddenReason == nil, awaitingRestore: isAwaitingRestoreLocation,
+            locationRestoredAt: candidate.restoredAt, restoredAt: tracking.restoredAt
+        ) else { return nil }
+        return candidate.location
     }
 
     private static var allowsDemoLocation: Bool {
@@ -110,7 +125,7 @@ struct PhoneMap: View {
                             .foregroundStyle(ParrotPalette.parrotOrange.opacity(0.13))
                     }
                     Annotation("Your real location", coordinate: location.coordinate, anchor: .center) {
-                        realLocationDot
+                        RealLocationDot(fadesIn: session.realLocationRestoredAt != nil)
                     }
                     .annotationTitles(.hidden)
                 }
@@ -183,6 +198,7 @@ struct PhoneMap: View {
                         ParrotLog.write(.location, "Real-location marker received its first fix")
                     }
                     #endif
+                    if let realLocation, realLocation.location.timestamp > location.timestamp { continue }
                     realLocation = (location, tracking.restoredAt)
                     onLaunchLocation(location)
                     if location.sourceInformation?.isSimulatedBySoftware != true {
@@ -215,19 +231,28 @@ struct PhoneMap: View {
         #endif
     }
 
-    private var realLocationDot: some View {
-        let orange = ParrotPalette.parrotOrange
-        return Circle()
-            .fill(orange)
-            .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
-            .frame(width: 16, height: 16)
-            .background {
-                Circle()
-                    .fill(RadialGradient(colors: [orange.opacity(0.28), .clear],
-                                         center: .center, startRadius: 8, endRadius: 21))
-                    .frame(width: 42, height: 42)
-            }
-            .accessibilityLabel("Your real location")
+    private struct RealLocationDot: View {
+        let fadesIn: Bool
+        @State private var appeared = false
+
+        var body: some View {
+            let orange = ParrotPalette.parrotOrange
+            Circle()
+                .fill(orange)
+                .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+                .frame(width: 16, height: 16)
+                .background {
+                    Circle()
+                        .fill(RadialGradient(colors: [orange.opacity(0.28), .clear],
+                                             center: .center, startRadius: 8, endRadius: 21))
+                        .frame(width: 42, height: 42)
+                }
+                .accessibilityLabel("Your real location")
+                .opacity(fadesIn && !appeared ? 0 : 1)
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 0.3)) { appeared = true }
+                }
+        }
     }
 
     private func drop(at point: CGPoint, proxy: MapProxy) {
@@ -309,12 +334,13 @@ enum RealLocationFixPolicy {
                         restoredAt: Date?, receivedAt: Date, lastSimulated: Coordinate?,
                         allowsDemoLocation: Bool) -> Bool {
         if isSimulated == true { return allowsDemoLocation }
+        guard let restoredAt else { return true }
+        guard coordinate != lastSimulated else { return false }
         if isSimulated == false { return true }
-        guard let restoredAt, timestamp < restoredAt else { return true }
-        // A stationary phone may only supply a cached fix. Give Core Location time
-        // to settle and require separation from the last known software override.
-        guard receivedAt.timeIntervalSince(restoredAt) >= 2, let lastSimulated else { return false }
-        return coordinate.distance(to: lastSimulated) > 30
+        if let lastSimulated, coordinate.distance(to: lastSimulated) <= 30 { return false }
+        if timestamp >= restoredAt { return true }
+        // A stationary phone may only supply a cached fix. Give Core Location time to settle.
+        return receivedAt.timeIntervalSince(restoredAt) >= 2 && lastSimulated != nil
     }
 }
 
