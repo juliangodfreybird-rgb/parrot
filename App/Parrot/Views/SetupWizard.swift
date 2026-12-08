@@ -4,6 +4,7 @@ struct SetupWizard: View {
     let model: AppModel
     let installOnIPhone: () -> Void
     let close: () -> Void
+    @State private var hasStepsBelow = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -11,7 +12,7 @@ struct SetupWizard: View {
                 Label("Set up your iPhone", systemImage: "iphone")
                     .font(.title2.bold())
                     .accessibilityAddTraits(.isHeader)
-                Text("Follow each step to get ready to teleport.")
+                Text(ready ? "Your iPhone is ready to teleport." : "Follow each step to get ready to teleport.")
                     .foregroundStyle(.secondary)
                 if model.phones.count > 1 {
                     PhonePicker(model: model)
@@ -19,20 +20,18 @@ struct SetupWizard: View {
             }
             .padding(20)
 
-            if let uncertainty = model.locationUncertainty {
-                ErrorBanner(message: uncertainty.message)
-            }
-            if let error = model.lastError {
-                ErrorBanner(message: error.message) { model.lastError = nil }
-            }
-
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let uncertainty = model.locationUncertainty {
+                        ErrorBanner(message: uncertainty.message)
+                    }
+                    if let error = model.lastError {
+                        ErrorBanner(message: error.message) { model.lastError = nil }
+                    }
                     step(1, "Set up the iPhone connection", icon: "link",
                          complete: model.connectionReady && !model.connectionNeedsReconnect,
-                         active: !model.connectionReady || model.connectionNeedsReconnect,
-                         showDetails: model.tunnelStatus == .development || model.connectionError != nil) {
+                         active: !model.connectionReady || model.connectionNeedsReconnect) {
                         connectionInstructions
                     }
                     step(2, "Connect and unlock your iPhone", icon: "cable.connector",
@@ -42,7 +41,7 @@ struct SetupWizard: View {
                         EmptyView()
                     }
                     step(3, "Trust this Mac", icon: "hand.tap",
-                         complete: paired, active: model.selectedPhone != nil && !paired, showDetails: true) {
+                         complete: paired, active: model.selectedPhone != nil && !paired) {
                         Text("Tap Trust when your iPhone asks whether to trust this computer.")
                         Text("If you don’t see the prompt, unplug and reconnect your iPhone, then unlock it. You can also open Finder, select your iPhone in the sidebar, and click Trust.")
                         Button(model.checkingPhones ? "Checking…" : "Check again") {
@@ -59,13 +58,27 @@ struct SetupWizard: View {
                          complete: toolsReady, active: paired && modeMayBeOn && !toolsReady) {
                         toolsInstructions
                     }
-                    step(6, "Done", icon: "location.fill", complete: ready, active: false, showDetails: ready) {
-                        Text("Your iPhone is ready to teleport.")
+                    step(6, "Done", icon: "location.fill", complete: ready, active: false) {
+                        EmptyView()
                     }
                 }
-                .padding(20)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .onGeometryChange(for: Bool.self) { geometry in
+                    guard let viewport = geometry.bounds(of: .scrollView) else { return false }
+                    return geometry.size.height > viewport.maxY + 1
+                } action: { hasStepsBelow = $0 }
             }
             .scrollIndicators(.visible)
+            .overlay(alignment: .bottom) {
+                if hasStepsBelow {
+                    LinearGradient(colors: [.clear, Color(nsColor: .windowBackgroundColor)],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: 26)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             Divider()
 
             HStack {
@@ -78,7 +91,8 @@ struct SetupWizard: View {
             }
             .padding(16)
         }
-        .frame(width: 550, height: 645)
+        // Leave room for the title bar and status bar at the main window’s minimum height.
+        .frame(width: 550, height: 450)
     }
 
     private var paired: Bool { model.readiness?.paired == true }
@@ -140,10 +154,10 @@ struct SetupWizard: View {
     }
 
     private func step<Content: View>(_ number: Int, _ title: String, icon: String,
-                                     complete: Bool, active: Bool, showDetails: Bool = false,
+                                     complete: Bool, active: Bool,
                                      summary: String? = nil,
                                      @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: active ? .top : .center, spacing: 12) {
             Text("\(number)")
                 .font(.callout.monospacedDigit().weight(.semibold))
                 .foregroundStyle(active ? Color(.accent) : Color.secondary)
@@ -163,17 +177,18 @@ struct SetupWizard: View {
                             .accessibilityLabel("Complete")
                     }
                 }
-                if let summary {
-                    Text(summary)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                if active || showDetails {
+                if active && !complete {
+                    if let summary {
+                        Text(summary)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                     content().font(.callout)
                 }
             }
         }
-        .padding(11)
+        .padding(.horizontal, 11)
+        .padding(.vertical, active ? 8 : 3)
         .background {
             RoundedRectangle(cornerRadius: 10)
                 .fill(active ? Color(.accent).opacity(0.09) : Color.clear)

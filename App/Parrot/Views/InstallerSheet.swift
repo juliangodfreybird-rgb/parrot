@@ -87,7 +87,8 @@ struct InstallerSheet: View {
                 }
                 if installer.prompt == nil && !installer.busy && installer.progress < 100 {
                     Button(installer.renewing ? "Renew" : "Install") { installer.startManual() }
-                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.bordered)
+                        .keyboardShortcut(installer.canStartManual ? .defaultAction : nil)
                         .disabled(!installer.canStartManual)
                 }
             }
