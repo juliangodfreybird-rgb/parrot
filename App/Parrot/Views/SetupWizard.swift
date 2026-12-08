@@ -37,8 +37,9 @@ struct SetupWizard: View {
                     }
                     step(2, "Connect and unlock your iPhone", icon: "cable.connector",
                          complete: model.selectedPhone != nil,
-                         active: model.connectionReady && model.selectedPhone == nil) {
-                        Text("Plug in your iPhone with a cable and unlock it.")
+                         active: model.connectionReady && model.selectedPhone == nil,
+                         summary: "Plug in your iPhone with a cable and unlock it.") {
+                        EmptyView()
                     }
                     step(3, "Trust this Mac", icon: "hand.tap",
                          complete: paired, active: model.selectedPhone != nil && !paired, showDetails: true) {
@@ -50,7 +51,8 @@ struct SetupWizard: View {
                         .disabled(model.checkingPhones)
                     }
                     step(4, "Turn on Developer Mode", icon: "switch.2",
-                         complete: developerModeConfirmed, active: paired && !developerModeConfirmed) {
+                         complete: developerModeConfirmed, active: paired && !developerModeConfirmed,
+                         summary: "Open Settings → Privacy & Security → Developer Mode.") {
                         developerModeInstructions
                     }
                     step(5, "Prepare developer tools", icon: "arrow.down.circle",
@@ -63,6 +65,7 @@ struct SetupWizard: View {
                 }
                 .padding(20)
             }
+            .scrollIndicators(.visible)
             Divider()
 
             HStack {
@@ -75,7 +78,7 @@ struct SetupWizard: View {
             }
             .padding(16)
         }
-        .frame(width: 550, height: 535)
+        .frame(width: 550, height: 645)
     }
 
     private var paired: Bool { model.readiness?.paired == true }
@@ -105,9 +108,8 @@ struct SetupWizard: View {
         }
         Text("Your iPhone restarts once when you turn this on.")
         VStack(alignment: .leading, spacing: 3) {
-            Text("1. Open Settings → Privacy & Security on your iPhone.")
-            Text("2. Tap Developer Mode and turn it on.")
-            Text("3. After the restart, unlock your iPhone and tap Turn On.")
+            Text("1. Turn on Developer Mode on your iPhone.")
+            Text("2. After the restart, unlock your iPhone and tap Turn On.")
         }
         if !developerModeConfirmed {
             Button(model.revealingDeveloperMode ? "Looking for your iPhone…" : "Show the switch on my iPhone") {
@@ -139,6 +141,7 @@ struct SetupWizard: View {
 
     private func step<Content: View>(_ number: Int, _ title: String, icon: String,
                                      complete: Bool, active: Bool, showDetails: Bool = false,
+                                     summary: String? = nil,
                                      @ViewBuilder content: () -> Content) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text("\(number)")
@@ -159,6 +162,11 @@ struct SetupWizard: View {
                             .foregroundStyle(.green)
                             .accessibilityLabel("Complete")
                     }
+                }
+                if let summary {
+                    Text(summary)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
                 if active || showDetails {
                     content().font(.callout)

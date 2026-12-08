@@ -20,28 +20,39 @@ if (( ${sdk_version%%.*} >= 27 )); then
 fi
 export SDKROOT="$sdk"
 swift_args=(--package-path "$swift_package" --scratch-path "$build/swift" --sdk "$sdk" -c release)
+stage="$(mktemp -d "$build/source.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+
 if [[ ${1:-} == --universal ]]; then
-    swift_args+=(--arch arm64 --arch x86_64)
+    # Use Xcode's Intel Swift compatibility libraries and keep the selected SDK.
+    # SwiftBuild can select Xcode's bundled SDK instead of an external SDK.
+    xcode_developer_dir="${PARROT_XCODE_DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+    slices=()
+    for arch in arm64 x86_64; do
+        slice_args=(--package-path "$swift_package" --scratch-path "$build/swift-universal"
+                    --sdk "$sdk" -c release --build-system native --arch "$arch")
+        DEVELOPER_DIR="$xcode_developer_dir" \
+            swift build "${slice_args[@]}" --product parrot-anisette
+        slice_dir="$(DEVELOPER_DIR="$xcode_developer_dir" \
+            swift build "${slice_args[@]}" --show-bin-path)"
+        slices+=("$slice_dir/parrot-anisette")
+    done
+    lipo -create -output "$stage/parrot-anisette" "${slices[@]}"
+    # Sign both slices before baking the helper's digest into the Rust probes.
+    codesign --force --sign - "$stage/parrot-anisette"
+else
+    swift build "${swift_args[@]}" --product parrot-anisette
+    swift_bin="$(swift build "${swift_args[@]}" --show-bin-path)/parrot-anisette"
+    install -m 755 "$swift_bin" "$stage/parrot-anisette"
 fi
-swift build "${swift_args[@]}" --product parrot-anisette
-swift_bin="$(swift build "${swift_args[@]}" --show-bin-path)/parrot-anisette"
+helper_sha256="$(shasum -a 256 "$stage/parrot-anisette")"
+helper_sha256="${helper_sha256%% *}"
 
 # Read the pin directly from the checked-in manifest. Build an isolated copy so
 # the pinned source can accommodate a local provider without a maintained fork.
 manifest="$root/installer/signin-probe/Cargo.toml"
 upstream="$(sed -n 's/^isideload = { git = "\([^"]*\)".*/\1/p' "$manifest")"
 revision="$(sed -n 's/^isideload = .*rev = "\([^"]*\)".*/\1/p' "$manifest")"
-stage="$(mktemp -d "$build/source.XXXXXXXX")"
-trap 'rm -rf "$stage"' EXIT
-install -m 755 "$swift_bin" "$stage/parrot-anisette"
-# A universal Swift binary assembled by lipo needs a valid signature on both slices.
-# Sign before baking its digest into both Rust slices and never re-sign it in the app.
-if [[ ${1:-} == --universal ]]; then
-    codesign --force --sign - "$stage/parrot-anisette"
-fi
-helper_sha256="$(shasum -a 256 "$stage/parrot-anisette")"
-helper_sha256="${helper_sha256%% *}"
-
 git init -q "$stage/vendor"
 git -C "$stage/vendor" fetch -q --depth=1 "$upstream" "$revision"
 git -C "$stage/vendor" checkout -q --detach FETCH_HEAD

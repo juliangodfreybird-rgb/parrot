@@ -34,11 +34,29 @@ struct InstallerSheet: View {
                 challenge(prompt)
             } else if !installer.busy && installer.progress < 100 {
                 Text("Connect an unlocked iPhone by USB and trust this Mac if prompted.")
-                TextField("Apple ID", text: $installer.email)
-                    .textContentType(.username)
-                SecureField("Password", text: $installer.password)
-                    .textContentType(.password)
-                    .disabled(!installer.canAcceptCredentials)
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Apple ID").accessibilityHidden(true)
+                        TextField("", text: $installer.email)
+                            .accessibilityLabel("Apple ID")
+                            .textContentType(.username)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Password").accessibilityHidden(true)
+                        SecureField("", text: $installer.password)
+                            .accessibilityLabel("Password")
+                            .textContentType(.password)
+                    }
+                }
+                .font(.body)
+                .foregroundStyle(.primary)
+                .textFieldStyle(.roundedBorder)
+                .disabled(!installer.canAcceptCredentials)
+                .onSubmit { installer.startManual() }
+                Text("Your Apple ID is sent only to Apple. Use your normal password; app-specific passwords won't work.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("Parrot is signed with your free Apple ID and renewed every 7 days.")
                 Text("Apple will register this iPhone for development and authorize Parrot to run.")
                     .foregroundStyle(.secondary)
@@ -51,7 +69,13 @@ struct InstallerSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 if !installer.renewing {
-                    Toggle("Transfer a pairing file and enable Wi-Fi debugging", isOn: $installer.stagePairing)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Set up the iPhone connection automatically (recommended)", isOn: $installer.stagePairing)
+                        Text("Sends Parrot its pairing file and turns on Wi-Fi debugging so Parrot can connect.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
@@ -61,11 +85,10 @@ struct InstallerSheet: View {
                     Button(installer.progress == 100 ? "Done" : "Cancel") { installer.dismiss() }
                         .keyboardShortcut(.cancelAction)
                 }
-                if !installer.busy && installer.progress < 100 {
+                if installer.prompt == nil && !installer.busy && installer.progress < 100 {
                     Button(installer.renewing ? "Renew" : "Install") { installer.startManual() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled((installer.uncertainInstall && !installer.confirmedDeviceRestart) || installer.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                  || installer.password.isEmpty)
+                        .disabled(!installer.canStartManual)
                 }
             }
         }

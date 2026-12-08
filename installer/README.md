@@ -11,6 +11,12 @@ Use a Mac with Xcode or Command Line Tools and a macOS 14–26 SDK, a current st
 ./installer/build/parrot-signin-probe
 ```
 
+For a universal release, install the Rust targets with
+`rustup target add aarch64-apple-darwin x86_64-apple-darwin`. The release script
+uses full Xcode to compile both Swift slices with the macOS 26.5 SDK from
+Command Line Tools. Set `DEVELOPER_DIR` to use a different Xcode installation,
+or `SDKROOT` to select another supported SDK for the installer helpers.
+
 The probe looks for `parrot-anisette` next to its own executable. Keep the probes and helper from the same build in a directory you or root own, with group and world write access disabled on the helper and directory. The probe rejects symlinks, opens the helper through the checked directory, and hashes a copy in a private 0700 temporary directory. It executes that copy only if its SHA-256 matches the digest baked into the probe. This keeps macOS path-based execution from reopening the original helper after verification.
 
 Run the probe in a terminal and enter your own Apple ID, password and verification code when prompted. Password and verification code entry are hidden. The helper returns authentication headers through a private pipe and refuses to write to a terminal.
@@ -84,9 +90,9 @@ Test trusted-device and SMS sign-in with your own account on each intended macOS
 Use **Install on iPhone…** in the main window or the File menu. Connect an
 unlocked iPhone over USB and trust the Mac when prompted. Choose the iPhone if
 several are connected. Sign in, then select a verification method if Apple asks.
-You can also choose to transfer the pairing file during setup. Open Parrot on
-the iPhone to finish pairing. iOS may require you to enable Developer Mode and
-trust your Apple ID before you can open it.
+By default, setup transfers the pairing file and enables Wi-Fi debugging.
+Open Parrot on the iPhone to finish pairing. iOS may require you to enable
+Developer Mode and trust your Apple ID before you can open it.
 
 The **Remember for automatic renewal** checkbox saves the Apple ID and password
 in this Mac’s Keychain. Parrot checks expiry while the Mac app is running and

@@ -9,9 +9,10 @@ DD="$ROOT/build/release"
 DIST="$ROOT/dist"
 APP="$DD/Build/Products/Release/Parrot.app"
 
-# Build against the SDK supported by the pinned anisette source. Override for
-# other installations with PARROT_INSTALLER_DEVELOPER_DIR and SDKROOT.
-DEVELOPER_DIR="${PARROT_INSTALLER_DEVELOPER_DIR:-/Library/Developer/CommandLineTools}" \
+# Use the supported SDK for the installer helpers and the full Xcode Swift
+# toolchain for the universal anisette build.
+env DEVELOPER_DIR="${PARROT_INSTALLER_DEVELOPER_DIR:-/Library/Developer/CommandLineTools}" \
+  PARROT_XCODE_DEVELOPER_DIR="$DEVELOPER_DIR" \
   SDKROOT="${SDKROOT:-/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk}" \
   bash scripts/build-signin-probe.sh --universal
 

@@ -16,7 +16,7 @@ final class InstallerModel {
     var email = ""
     var password = ""
     var remember = true
-    var stagePairing = false
+    var stagePairing = true
     private(set) var renewing = false
     private(set) var busy = false
     private(set) var prompt: Prompt?
@@ -82,7 +82,7 @@ final class InstallerModel {
         email = saved?.email ?? ""
         password = saved?.password ?? ""
         remember = record?.enabled ?? true
-        stagePairing = false
+        stagePairing = record == nil
         renewing = record != nil
         progress = 0
         status = canAcceptCredentials ? "" : "Parrot couldn’t protect installer credentials on this Mac."
@@ -95,9 +95,21 @@ final class InstallerModel {
         presented = false
     }
 
+    var canStartManual: Bool {
+        guard canAcceptCredentials, !busy, prompt == nil, progress < 100,
+              !shuttingDown, !password.isEmpty,
+              !uncertainInstall || confirmedDeviceRestart else { return false }
+
+        let appleID = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        if appleID.wholeMatch(of: /[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+/) != nil {
+            return true
+        }
+        let phoneNumber = appleID.filter { !" ().-".contains($0) }
+        return phoneNumber.wholeMatch(of: /\+?[0-9]{7,15}/) != nil
+    }
+
     func startManual() {
-        guard canAcceptCredentials, !busy, (!uncertainInstall || confirmedDeviceRestart), !shuttingDown, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !password.isEmpty else { return }
+        guard canStartManual else { return }
         let previous = selectedTarget.flatMap { try? credentials.load(for: $0, enabled: remember) }
         let priorKey = previous.flatMap {
             InstallSafety.accountKey($0.email) == InstallSafety.accountKey(email) ? $0.accountKey : nil
