@@ -44,6 +44,9 @@ struct PhoneRootView: View {
     @State private var measuredPlaybackHeaderHeight: CGFloat?
     @State private var calibratedPlaybackHeight: CGFloat?
     @State private var playbackCalibration: PlaybackGapCalibration?
+    @State private var calibratedIdleHeight: CGFloat?
+    @State private var idleCalibration: IdleGapCalibration?
+    @State private var idleDragMonitor = PlaybackDragMonitor.Attachment()
     @State private var playbackDragMonitor = PlaybackDragMonitor.Attachment()
     @State private var attributionCoverage: CGFloat?
     @State private var measuredSheetHeight: CGFloat?
@@ -227,13 +230,9 @@ struct PhoneRootView: View {
 
     private var smallHeight: CGFloat {
         if session.hasPlayback, let calibratedPlaybackHeight { return calibratedPlaybackHeight }
-        var height = collapsedContentHeight - rootInsets.bottom
-        if #available(iOS 26, *), !session.hasPlayback {
-            // Keep the calibrated iPhone 17 correction at 34 pt of bottom safe area.
-            // With no home indicator, remove the roughly 24 pt of extra space seen on SE.
-            let insetFraction = min(34, max(0, rootInsets.bottom)) / 34
-            height += -4 + 24 * insetFraction
-        }
+        if !session.hasPlayback, let calibratedIdleHeight { return calibratedIdleHeight }
+        // Idle starts from the measured content height; the idle self-calibration refines it.
+        let height = collapsedContentHeight - rootInsets.bottom
         return max(1, height + Self.debugCollapsedAdjust)
     }
     private var small: PresentationDetent { .height(smallHeight) }
@@ -476,7 +475,10 @@ struct PhoneRootView: View {
             // Watched here (not in RouteTab) so a change made from any tab re-plans the draft.
             .onChange(of: session.settings.realRoadsChoice) { _, _ in routeDraft.replan() }
             .onChange(of: isCompact) { _, compact in
-                if !compact { playbackCalibration?.settled = false }
+                if !compact {
+                    playbackCalibration?.settled = false
+                    idleCalibration?.settled = false
+                }
             }
             .onChange(of: session.hasPlayback) { _, playing in
                 if !playing {
@@ -637,6 +639,37 @@ struct PhoneRootView: View {
                     .accessibilityHidden(true)
                 }
             }
+            .overlayPreferenceValue(PlaybackGapAnchors.self) { anchors in
+                if isCompact, !session.hasPlayback, let capsule = anchors.capsule {
+                    GeometryReader { geometry in
+                        let capsuleFrame = geometry[capsule]
+                        let sample = IdleGapSample(
+                            top: capsuleFrame.minY,
+                            bottom: geometry.size.height - capsuleFrame.maxY,
+                            detent: collapsedDetent,
+                            presentedHeight: geometry.size.height,
+                            context: .init(width: rootWidth, inset: bottomInset,
+                                           contentHeight: measuredCollapsedHeight)
+                        )
+                        Color.clear
+                            .background { PlaybackDragMonitor(attachment: idleDragMonitor) }
+                            .onChange(of: sample.context, initial: true) { _, context in
+                                if idleCalibration?.context != context {
+                                    idleCalibration = IdleGapCalibration(context: context)
+                                }
+                            }
+                            .task(id: sample) {
+                                repeat {
+                                    do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                                    guard !Task.isCancelled else { return }
+                                } while idleDragMonitor.isDragging
+                                settleIdleGap(sample)
+                            }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
             .coordinateSpace(.named(sheetSpace))
             .onGeometryChange(for: Bool.self) { geometry in
                 Self.detailOpacity(height: geometry.size.height, collapsed: collapsed, medium: medium) > 0.01
@@ -674,6 +707,47 @@ struct PhoneRootView: View {
             .ignoresSafeArea(.container, edges: .bottom)
     }
 
+    private func settleIdleGap(_ sample: IdleGapSample) {
+        guard isCompact, !session.hasPlayback, sample.detent == smallHeight,
+              sample.context.width > 0,
+              CollapsedPlaybackDetent.acceptsIdleSample(
+                  requestedHeight: sample.detent,
+                  inset: sample.context.inset,
+                  presentedHeight: sample.presentedHeight,
+                  top: sample.top, bottom: sample.bottom,
+                  isDragging: idleDragMonitor.isDragging
+              ) else { return }
+        var calibration = IdleGapCalibration(context: sample.context)
+        if let previous = idleCalibration, previous.context == sample.context {
+            calibration = previous
+        }
+        guard !calibration.settled else { return }
+
+        // The stack is bottom-aligned, so the detent changes only the top gap.
+        if calibration.corrections < 2,
+           let height = CollapsedPlaybackDetent.idleCorrection(
+               detent: sample.detent, top: sample.top, bottom: sample.bottom, adjustment: Self.debugCollapsedAdjust
+           ) {
+            calibration.corrections += 1
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                idleCalibration = calibration
+                calibratedIdleHeight = height
+            }
+            return
+        }
+
+        calibration.settled = true
+        idleCalibration = calibration
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1" {
+            print(String(format: "PARROT_GAP state=idle top=%.2f bottom=%.2f detent=%.2f inset=%.2f",
+                         Double(sample.top), Double(sample.bottom), Double(sample.detent), Double(sample.context.inset)))
+        }
+        #endif
+    }
+
     private func settlePlaybackGap(_ sample: PlaybackGapSample) {
         guard isCompact, session.hasPlayback, sample.detent == smallHeight,
               sample.context.width > 0,
@@ -709,7 +783,7 @@ struct PhoneRootView: View {
         playbackCalibration = calibration
         #if DEBUG
         if ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1" {
-            print(String(format: "PARROT_GAP top=%.2f mid=%.2f detent=%.2f inset=%.2f",
+            print(String(format: "PARROT_GAP state=playback top=%.2f mid=%.2f detent=%.2f inset=%.2f",
                          Double(sample.top), Double(sample.mid), Double(sample.detent), Double(sample.context.inset)))
         }
         #endif
@@ -1245,6 +1319,33 @@ private struct PlaybackGapSample: Equatable {
     static func quarterPoint(_ points: CGFloat) -> CGFloat {
         (points * 4).rounded() / 4
     }
+}
+
+private struct IdleGapSample: Equatable {
+    struct Context: Equatable {
+        let width: CGFloat
+        let inset: CGFloat
+        let contentHeight: CGFloat?
+    }
+
+    let top: CGFloat
+    let bottom: CGFloat
+    let detent: CGFloat
+    let presentedHeight: CGFloat
+    let context: Context
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.context == rhs.context && lhs.detent == rhs.detent
+            && lhs.presentedHeight == rhs.presentedHeight
+            && PlaybackGapSample.quarterPoint(lhs.top) == PlaybackGapSample.quarterPoint(rhs.top)
+            && PlaybackGapSample.quarterPoint(lhs.bottom) == PlaybackGapSample.quarterPoint(rhs.bottom)
+    }
+}
+
+private struct IdleGapCalibration {
+    let context: IdleGapSample.Context
+    var corrections = 0
+    var settled = false
 }
 
 private struct PlaybackGapCalibration {
