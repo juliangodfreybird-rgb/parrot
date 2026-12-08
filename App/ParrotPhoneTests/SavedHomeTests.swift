@@ -29,4 +29,37 @@ struct SavedHomeTests {
         settings.home = nil
         #expect(AppSettings(defaults: defaults).home == nil)
     }
+
+    @Test func formatsStreetAddressAndCoordinateFallback() {
+        #expect(SavedHome.streetAddress(number: " 123 ", street: "Main St", town: "Town") == "123 Main St, Town")
+        #expect(SavedHome.streetAddress(number: nil, street: "Main St", town: " ") == "Main St")
+        #expect(SavedHome.streetAddress(number: nil, street: nil, town: "Town") == nil)
+        #expect(SavedHome.coordinateFallback(spot) == SavedHome(coordinate: spot, name: "3.0000, 4.0000"))
+    }
+
+    @Test func onlyLegacySubtitleNeedsMigration() {
+        #expect(SavedHome(coordinate: spot, name: "Current Location").needsAddressMigration)
+        #expect(!home.needsAddressMigration)
+        #expect(!SavedHome.coordinateFallback(spot).needsAddressMigration)
+    }
+
+    @Test func migrationPersistsFallbackBeforeLookupAndAttemptsOnlyOnce() async {
+        let defaults = makeDefaults()
+        let settings = AppSettings(defaults: defaults)
+        settings.home = SavedHome(coordinate: spot, name: "Current Location")
+        let read = Suspension()
+        settings.migrateHomeAddressIfNeeded { coordinate in
+            #expect(coordinate == spot)
+            await read.pause()
+            return nil
+        }
+        await read.waitForEntry()
+        let reopened = AppSettings(defaults: defaults)
+        #expect(reopened.home == .coordinateFallback(spot))
+        reopened.migrateHomeAddressIfNeeded { _ in
+            Issue.record("The migrated coordinate should never be geocoded again")
+            return nil
+        }
+        read.resume()
+    }
 }

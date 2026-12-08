@@ -9,10 +9,12 @@ struct ParrotPhoneApp: App {
         ParrotLog.write(.ui, "Launch: \(DiagnosticsExport.deviceHeader)")
         let environment = ProcessInfo.processInfo.environment
         let demo = environment["PARROT_DEMO"] == "1"
+        let settings = AppSettings(defaults: Self.settingsDefaults(demo: demo))
+        settings.migrateHomeAddressIfNeeded()
         _session = State(initialValue: PhoneSession(
             control: Self.makeControl(environment: environment),
             startSpots: StartSpotStore(locator: demo ? DemoLocator() : CoreLocationOneShot()),
-            settings: AppSettings(defaults: Self.settingsDefaults(demo: demo)),
+            settings: settings,
             // The demo uses the real planner too (still gated by "Use real roads"), so it shows real routes.
             keepAlive: demo ? nil : KeepAlive()
         ))

@@ -365,6 +365,7 @@ final class PhoneSession {
     private(set) var isLocationUncertain = false
     private(set) var isRestoring = false
     private(set) var isSubmittingLocation = false
+    var lastRealFix: RestoreMapCenter.Fix?
     private(set) var realLocationRestoredAt: Date?
     private(set) var lastSimulatedLocationBeforeRestore: Coordinate?
     private(set) var message: String? {

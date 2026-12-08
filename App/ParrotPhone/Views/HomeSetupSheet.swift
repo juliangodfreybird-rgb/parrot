@@ -38,19 +38,14 @@ struct HomeSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var candidate: SavedHome?
+    @State private var pickedCurrentLocation = false
     @State private var showingResults = false
 
     private var currentLocation: CurrentLocationSource {
-        let hasSeen = UserDefaults.standard.bool(forKey: TutorialPolicy.seenKey)
-        let tutorialShowing = TutorialPolicy.shouldAutoShow(hasSeen: hasSeen, environment: ProcessInfo.processInfo.environment)
-        let session = session
-        return CurrentLocationSource(isFaking: session.isFaking, simulated: session.current,
-                                     isUpdating: session.isRestoring || session.isSubmittingLocation
-                                         || session.teleportDestination != nil,
-                                     isUncertain: session.isLocationUncertain,
-                                     canReadReal: session.showsRealLocation && !tutorialShowing && scenePhase == .active,
-                                     readReal: { await session.startSpots.freshLocation() })
+        CurrentLocationSource(session: session, isActive: scenePhase == .active)
     }
+
+    private var displayedHome: SavedHome? { candidate ?? settings.home }
 
     var body: some View {
         NavigationStack {
@@ -68,18 +63,17 @@ struct HomeSetupSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(candidate == nil) }
+                ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(displayedHome == nil) }
             }
         }
-        .onAppear { candidate = candidate ?? settings.home }
     }
 
     @ViewBuilder private var confirmation: some View {
-        if let candidate {
+        if let displayedHome {
             List {
                 Section("Home") {
-                    Text(candidate.name)
-                    HomeMapPreview(coordinate: candidate.coordinate)
+                    Text(displayedHome.name)
+                    HomeMapPreview(coordinate: displayedHome.coordinate)
                         .frame(height: 220)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
@@ -100,14 +94,25 @@ struct HomeSetupSheet: View {
     }
 
     private func pick(_ place: PlaceResult) {
-        let name = place.subtitle.isEmpty ? place.name : place.subtitle
-        candidate = SavedHome(coordinate: place.coordinate, name: name)
+        pickedCurrentLocation = place.isCurrentLocation
+        if pickedCurrentLocation {
+            candidate = .coordinateFallback(place.coordinate)
+        } else {
+            let name = place.subtitle.isEmpty ? place.name : place.subtitle
+            candidate = SavedHome(coordinate: place.coordinate, name: name)
+        }
     }
 
     private func save() {
-        guard let candidate else { return }
-        settings.home = candidate
-        onSaved(candidate)
+        if let candidate {
+            if pickedCurrentLocation {
+                settings.saveHomeAtCurrentLocation(candidate.coordinate)
+            } else {
+                settings.home = candidate
+            }
+        }
+        guard let saved = settings.home else { return }
+        onSaved(saved)
         dismiss()
     }
 }

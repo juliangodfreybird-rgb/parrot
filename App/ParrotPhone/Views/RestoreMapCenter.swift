@@ -3,10 +3,19 @@ import ParrotCore
 
 struct RestoreMapCenter: Equatable {
     // PhoneMap supplies fixes that pass the real-location marker's filter.
-    struct Fix {
+    struct Fix: Equatable {
         let coordinate: Coordinate
         let timestamp: Date
         let restoredAt: Date?
+
+        func isRecent(at now: Date = Date()) -> Bool {
+            abs(timestamp.timeIntervalSince(now)) <= 5
+        }
+
+        static func newest(_ first: Self?, _ second: Self?) -> Self? {
+            guard let first, let second else { return first ?? second }
+            return first.timestamp >= second.timestamp ? first : second
+        }
     }
 
     let restoredAt: Date

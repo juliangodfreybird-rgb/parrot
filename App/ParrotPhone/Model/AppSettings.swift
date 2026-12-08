@@ -1,3 +1,4 @@
+import CoreLocation
 import Foundation
 import Observation
 import ParrotCore
@@ -14,9 +15,13 @@ final class AppSettings {
             if oldValue != advancedControls { onMovementPreferencesChanged?(nil) }
         }
     }
+    @ObservationIgnored private var homeAddressLookup: Task<Void, Never>?
+
     /// The saved Home, if the user set one.
     var home: SavedHome? {
         didSet {
+            homeAddressLookup?.cancel()
+            homeAddressLookup = nil
             if let home {
                 defaults.set(home.coordinate.latitude, forKey: "homeLatitude")
                 defaults.set(home.coordinate.longitude, forKey: "homeLongitude")
@@ -26,6 +31,36 @@ final class AppSettings {
             }
         }
     }
+    func saveHomeAtCurrentLocation(
+        _ coordinate: Coordinate,
+        lookup: @escaping @MainActor (Coordinate) async -> String? = AppSettings.reverseGeocodeHome
+    ) {
+        home = .coordinateFallback(coordinate)
+        homeAddressLookup = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let address = await lookup(coordinate)
+            guard !Task.isCancelled, let self else { return }
+            self.homeAddressLookup = nil
+            if let address { self.home = SavedHome(coordinate: coordinate, name: address) }
+        }
+    }
+
+    func migrateHomeAddressIfNeeded(
+        lookup: @escaping @MainActor (Coordinate) async -> String? = AppSettings.reverseGeocodeHome
+    ) {
+        guard let home, home.needsAddressMigration else { return }
+        saveHomeAtCurrentLocation(home.coordinate, lookup: lookup)
+    }
+
+    // CLGeocoder is available on the app's iOS 17.4 deployment target.
+    static func reverseGeocodeHome(_ coordinate: Coordinate) async -> String? {
+        let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        let geocoder = CLGeocoder()
+        guard let placemark = try? await geocoder.reverseGeocodeLocation(location).first else { return nil }
+        return SavedHome.streetAddress(number: placemark.subThoroughfare, street: placemark.thoroughfare,
+                                       town: placemark.locality)
+    }
+
     var unit: SpeedUnit { didSet { defaults.set(unit.rawValue, forKey: "unit") } }
     private(set) var realRoadsChoice: Bool? {
         didSet {

@@ -7,6 +7,7 @@ struct PlaceResult: Identifiable, Hashable, Sendable {
     var name: String
     var subtitle: String
     var coordinate: Coordinate
+    var isCurrentLocation = false
 }
 
 protocol PlaceSearching: Sendable {

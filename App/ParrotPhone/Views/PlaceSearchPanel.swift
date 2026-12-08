@@ -31,11 +31,16 @@ struct PlaceSearchPanel: View {
         showsSheetDetails && currentLocation?.canReadReal == true
     }
 
+    private struct LocationReadID: Equatable {
+        let enabled: Bool
+        let restoredAt: Date?
+    }
+
     private func currentCoordinate(for state: CurrentLocationRead.State) -> Coordinate? {
         guard let currentLocation else { return nil }
         return CurrentLocationChoice.resolve(isFaking: currentLocation.isFaking,
                                              simulated: currentLocation.simulated,
-                                             real: canReadReal ? state.coordinate : nil,
+                                             real: canReadReal ? currentLocation.realCoordinate(after: state.fix) : nil,
                                              isUpdating: currentLocation.isUpdating,
                                              isUncertain: currentLocation.isUncertain)
     }
@@ -75,8 +80,9 @@ struct PlaceSearchPanel: View {
         .onChange(of: focused) { _, isFocused in
             if isFocused { onFocus() }
         }
-        .task(id: canReadReal) {
-            await locationRead.refresh(canReadReal ? currentLocation?.readReal : nil)
+        .task(id: LocationReadID(enabled: canReadReal, restoredAt: currentLocation?.restoredAt)) {
+            await locationRead.refresh(cached: currentLocation?.cachedReal,
+                                       canReadReal ? currentLocation?.readReal : nil)
         }
         .onChange(of: isCompact) { _, compact in if compact { focused = false } }
         .onChange(of: showsSheetDetails) { _, visible in if !visible { focused = false } }
@@ -190,7 +196,7 @@ struct PlaceSearchPanel: View {
 
     private func chooseCurrentLocation() {
         guard let coordinate = currentCoordinate(for: locationRead.state) else { return }
-        choose(PlaceResult(name: "Current Location", subtitle: "", coordinate: coordinate))
+        choose(PlaceResult(name: "Current Location", subtitle: "", coordinate: coordinate, isCurrentLocation: true))
     }
 
     private func resultLabel(_ result: PlaceResult) -> some View {

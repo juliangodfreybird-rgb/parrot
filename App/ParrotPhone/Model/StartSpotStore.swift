@@ -95,10 +95,13 @@ final class CoreLocationOneShot: NSObject, OneShotLocator, CLLocationManagerDele
     }
 
     func cachedRealLocation() -> Coordinate? {
-        guard isAuthorized, let fix = manager.location, fix.sourceInformation?.isSimulatedBySoftware == false else {
-            return nil
-        }
-        return Self.recentCoordinate(of: fix)
+        cachedRealFix(restoredAt: nil)?.coordinate
+    }
+
+    func cachedRealFix(restoredAt: Date?) -> RestoreMapCenter.Fix? {
+        guard isAuthorized, let fix = manager.location, fix.sourceInformation?.isSimulatedBySoftware == false,
+              let coordinate = Self.recentCoordinate(of: fix) else { return nil }
+        return .init(coordinate: coordinate, timestamp: fix.timestamp, restoredAt: restoredAt)
     }
 
     static func recentCoordinate(of fix: CLLocation) -> Coordinate? {

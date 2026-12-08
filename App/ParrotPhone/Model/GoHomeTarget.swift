@@ -1,3 +1,4 @@
+import Foundation
 import ParrotCore
 
 /// A Home the user saved on purpose (as opposed to the automatic start spot).
@@ -5,6 +6,24 @@ struct SavedHome: Equatable, Sendable {
     var coordinate: Coordinate
     /// Display name or address.
     var name: String
+
+    var needsAddressMigration: Bool { name == "Current Location" }
+
+    static func coordinateFallback(_ coordinate: Coordinate) -> Self {
+        .init(coordinate: coordinate,
+              name: String(format: "%.4f, %.4f", locale: Locale(identifier: "en_US_POSIX"),
+                           coordinate.latitude, coordinate.longitude))
+    }
+
+    static func streetAddress(number: String?, street: String?, town: String?) -> String? {
+        func nonempty(_ value: String?) -> String? {
+            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+            return value
+        }
+        guard let street = nonempty(street) else { return nil }
+        let line = [nonempty(number), street].compactMap { $0 }.joined(separator: " ")
+        return [line, nonempty(town)].compactMap { $0 }.joined(separator: ", ")
+    }
 }
 
 /// Where the Home button drives to: the saved Home, else where faking began, else nowhere.

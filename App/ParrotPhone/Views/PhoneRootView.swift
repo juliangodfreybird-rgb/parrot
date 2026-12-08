@@ -59,7 +59,7 @@ struct PhoneRootView: View {
     @State private var mapWidth: CGFloat = 0
     @State private var mapScalePerCameraMeter: Double?
     @State private var mapCameraDistance: Double?
-    @State private var lastRealFix: RestoreMapCenter.Fix?
+    private var lastRealFix: RestoreMapCenter.Fix? { session.lastRealFix }
     @State private var currentSpotDeadline: ContinuousClock.Instant?
     @State private var restoreCenter: RestoreMapCenter?
     @State private var restoreCommandPending = false
@@ -810,15 +810,7 @@ struct PhoneRootView: View {
     /// "Current Location" is offered only for adding a route stop; Teleport/Wander/House gain nothing from it.
     private var currentLocationSource: CurrentLocationSource? {
         guard tab == .route else { return nil }
-        let hasSeen = UserDefaults.standard.bool(forKey: TutorialPolicy.seenKey)
-        let tutorialShowing = TutorialPolicy.shouldAutoShow(hasSeen: hasSeen, environment: ProcessInfo.processInfo.environment)
-        let session = session
-        return CurrentLocationSource(isFaking: session.isFaking, simulated: session.current,
-                                     isUpdating: session.isRestoring || session.isSubmittingLocation
-                                         || session.teleportDestination != nil,
-                                     isUncertain: session.isLocationUncertain,
-                                     canReadReal: session.showsRealLocation && !tutorialShowing && scenePhase == .active,
-                                     readReal: { await session.startSpots.freshLocation() })
+        return CurrentLocationSource(session: session, isActive: scenePhase == .active)
     }
 
     /// The "Home" row under "Current Location" on the Route tab.
@@ -1067,7 +1059,7 @@ struct PhoneRootView: View {
             return
         }
         let coordinate = Coordinate(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude)
-        lastRealFix = .init(coordinate: coordinate, timestamp: location.timestamp, restoredAt: restoredAt)
+        session.lastRealFix = .init(coordinate: coordinate, timestamp: location.timestamp, restoredAt: restoredAt)
         centerOnFreshFix()
 
         guard let deadline = currentSpotDeadline else { return }
