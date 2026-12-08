@@ -1,5 +1,6 @@
 mod ipa;
 mod pairing;
+mod wwdr;
 
 use std::{
     env,
@@ -438,6 +439,7 @@ async fn run() -> Result<()> {
     })?;
     let fingerprint = format!("{:X}", Sha1::digest(certificate.to_der()));
 
+    wwdr::ensure_signing_chain(&certificate, &fingerprint)?;
     let signed = ipa::sign(
         &input,
         &hash,
@@ -472,7 +474,10 @@ async fn run() -> Result<()> {
         expiry.to_xml_format()
     );
     if let Err(error) = pairing::after_install(&provider, &bundle).await {
-        eprintln!("Installed. Finish pairing on iPhone. {error}");
+        eprintln!("Installed. Pairing handoff did not finish. {error}");
+        eprintln!(
+            "To retry the USB handoff, run ./installer/build/parrot-install-probe --stage-pairing-only."
+        );
     }
     println!(
         "Open Parrot on your iPhone. If iOS says Untrusted Developer: Settings → General → VPN & Device Management → trust your Apple ID."

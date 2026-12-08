@@ -53,7 +53,7 @@ The probe uploads the signed IPA over AFC, requests installation or upgrade thro
 
 ## Step 5 pairing transfer
 
-After installation, approve the separate pairing transfer prompt. The probe uses the trusted USB pairing record from usbmuxd or the readable macOS Lockdown cache. For a new USB trust relationship, open the unlocked iPhone in Finder and approve **Trust** on the Mac and iPhone before retrying. It enables Wi-Fi debugging and uses the USB remote-pairing service to generate a record for Parrot. If remote pairing is unavailable, it transfers a compatible Lockdown record. Both formats include the iPhone’s device ID and are transferred over House Arrest. The probe keeps the export in memory and leaves any pending transfer for Parrot to process.
+After installation, approve the separate pairing transfer prompt. The probe uses the trusted USB pairing record from usbmuxd or the readable macOS Lockdown cache. For a new USB trust relationship, open the unlocked iPhone in Finder and approve **Trust** on the Mac and iPhone before retrying. It uses the USB remote-pairing service to generate a remote record for Parrot and transfers it over House Arrest. The probe enables Wi-Fi debugging if needed and restores the previous setting if the transfer fails. If remote pairing is unavailable, retry the USB handoff or import a remote pairing file manually in Parrot. The probe keeps the export in memory and leaves any pending transfer for Parrot to process.
 
 Open Parrot on the iPhone to import the file. If a different record is already saved, choose **Use** or **Keep current**. If the container is unavailable, finish with Parrot’s manual pairing importer.
 

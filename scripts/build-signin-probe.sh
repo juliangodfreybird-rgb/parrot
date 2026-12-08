@@ -41,12 +41,28 @@ test "$(git -C "$stage/vendor" rev-parse HEAD)" = "$revision"
 
 mkdir "$stage/probe"
 cp -R "$root/installer/signin-probe/src" "$stage/probe/"
-python3 - "$stage" "$manifest" <<'PY'
+# Work from the registry archive, checking the pin before patching a scratch copy.
+idevice_version=0.1.68
+idevice_archive="idevice-$idevice_version.crate"
+cached_archives=("${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/"$idevice_archive")
+if [[ -f "${cached_archives[0]}" ]]; then
+    cp "${cached_archives[0]}" "$stage/$idevice_archive"
+else
+    curl --fail --silent --show-error --location \
+        "https://static.crates.io/crates/idevice/$idevice_archive" -o "$stage/$idevice_archive"
+fi
+lockfile="$root/installer/signin-probe/Cargo.lock"
+expected="$(sed -n '/^name = "idevice"$/,+3 s/^checksum = "\([a-f0-9]*\)"$/\1/p' "$lockfile")"
+actual="$(shasum -a 256 "$stage/$idevice_archive")"
+test "${actual%% *}" = "$expected"
+tar -xf "$stage/$idevice_archive" -C "$stage/vendor"
+python3 - "$stage" "$manifest" "$lockfile" "$idevice_version" <<'PY'
 from pathlib import Path
 import re
 import sys
 
-stage, manifest = map(Path, sys.argv[1:])
+stage, manifest, lockfile = map(Path, sys.argv[1:4])
+idevice_version = sys.argv[4]
 
 
 def replace(path, old, new, expected=1):
@@ -64,7 +80,25 @@ source, count = re.subn(
 )
 if count != 1:
     raise SystemExit("Expected one pinned git dependency")
-probe.write_text(source)
+probe.write_text(source + f'\n[patch.crates-io]\nidevice = {{ path = "../vendor/idevice-{idevice_version}" }}\n')
+
+# Preserve the checked-in resolution while reflecting the staged path sources
+# and the additional dependency in isideload's patched manifest.
+lock = lockfile.read_text()
+for package in ("idevice", "isideload"):
+    pattern = rf'(\[\[package\]\]\nname = "{package}"\nversion = "[^"]+"\n)source = "[^"]+"\n(?:checksum = "[^"]+"\n)?'
+    lock, count = re.subn(pattern, r'\1', lock)
+    if count != 1:
+        raise SystemExit(f"Expected one locked {package} package")
+lock, count = re.subn(
+    r'(name = "isideload"\nversion = "[^"]+"\ndependencies = \[\n(?: "[^"]+",\n)* "zip",\n)(\])',
+    r'\1 "zeroize",\n\2',
+    lock,
+)
+if count != 1:
+    raise SystemExit("Unexpected locked isideload dependencies")
+probe.with_name("Cargo.lock").write_text(lock)
+
 
 crate = stage / "vendor/isideload"
 replace(crate / "src/anisette/mod.rs", "impl AnisetteData {", """impl AnisetteData {
@@ -165,9 +199,64 @@ replace(two_factor, "    ) -> Result<LoginState, Report> {\n        let anisette
         "    ) -> Result<LoginState, Report> {\n        let code = zeroize::Zeroizing::new(code);\n        let anisette_data", expected=2)
 replace(two_factor, '"code": code', '"code": code.as_str()')
 replace(two_factor, '.header("security-code", code)', '.header("security-code", code.as_str())')
-PY
+# Device protocol payloads include pairing identifiers and credentials.
+idevice = stage / f"vendor/idevice-{idevice_version}/src"
+replace(idevice / "lib.rs", "use plist_macro::{plist, pretty_print_dictionary, pretty_print_plist};",
+        "use plist_macro::plist;")
+replace(idevice / "lib.rs", 'debug!("Sending plist: {}", pretty_print_plist(&message));',
+        'debug!("Sending plist");', expected=2)
+replace(idevice / "lib.rs", 'debug!("Received plist: {}", pretty_print_dictionary(&res));',
+        'debug!("Received plist");')
+replace(idevice / "usbmuxd/mod.rs", 'debug!("Getting pair record for {udid}");',
+        'debug!("Getting USB pair record");')
+replace(idevice / "usbmuxd/mod.rs", 'debug!("Read from muxer: {}", crate::pretty_print_dictionary(&res));',
+        'debug!("Read response from muxer");')
+replace(idevice / "remote_pairing/rp_pairing_file.rs", 'debug!("Read dictionary for rppairingfile: {p:#?}");',
+        'debug!("Read remote pairing record");')
+# Lockdown may return either spelling even in builds without the pair feature.
+replace(idevice / "lib.rs",
+        '            #[cfg(feature = "pair")]\n            "PasswordProtected" => Some(Self::PasswordProtected),',
+        '            #[cfg(feature = "pair")]\n            "PasswordProtected" => Some(Self::PasswordProtected),\n'
+        '            #[cfg(not(feature = "pair"))]\n            "PasswordProtected" => Some(Self::DeviceLocked),')
+remote = idevice / "remote_pairing/mod.rs"
+for label, field in [
+    ("Verify TLV", "data:#?"),
+    ("Received pairingData response", "tlv:#?"),
+    ("Proof response", "response:#?"),
+    ("Decrypted plaintext TLV", "tlv:?"),
+]:
+    replace(remote, f'debug!("{label}: {{{field}}}");', f'debug!("{label}");')
 
-cp "$root/installer/signin-probe/Cargo.lock" "$stage/probe/Cargo.lock"
+# This helper is used by pair setup and by the installer regression test.
+replace(remote, """        let nonce = Nonce::from_slice(b"\\x00\\x00\\x00\\x00PS-Msg06");
+
+        let plaintext = cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &encrypted_data,
+                    aad: b"",
+                },
+            )
+            .expect("decryption failure!");""",
+        "        let plaintext = decrypt_pair_setup_response(key, &encrypted_data)?;")
+with remote.open("a") as output:
+    output.write(r"""
+#[doc(hidden)]
+pub fn decrypt_pair_setup_response(
+    key: &Key,
+    encrypted_data: &[u8],
+) -> Result<Vec<u8>, IdeviceError> {
+    ChaCha20Poly1305::new(key)
+        .decrypt(
+            Nonce::from_slice(b"\x00\x00\x00\x00PS-Msg06"),
+            Payload { msg: encrypted_data, aad: b"" },
+        )
+        .map_err(|error| RemotePairingError::ChachaEncryption(error).into())
+}
+
+""")
+PY
 export PARROT_ANISETTE_SHA256="$helper_sha256"
 if [[ ${1:-} == --test ]]; then
     cargo test --offline --locked --manifest-path "$stage/probe/Cargo.toml" --target-dir "$build/rust"

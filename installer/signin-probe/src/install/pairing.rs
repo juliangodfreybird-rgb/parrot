@@ -25,6 +25,7 @@ const DIRECTORY: &str = "/Documents/ParrotInstaller";
 const INCOMING: &str = "/Documents/ParrotInstaller/pairing.incoming";
 const STAGED: &str = "/Documents/ParrotInstaller/pairing.staged";
 const RECORD_ERROR: &str = "Could not prepare a complete pairing record for this iPhone.";
+const STAGING_ERROR: &str = "Could not stage the pairing file on this iPhone.";
 
 struct PairedUsb<'a> {
     usb: &'a UsbmuxdProvider,
@@ -107,65 +108,47 @@ fn validate_record(bytes: &[u8], udid: &str) -> Result<()> {
         return Err(RECORD_ERROR.into());
     }
     let data = |key| fields.get(key).and_then(Value::as_data);
-    let valid = if ["public_key", "private_key", "identifier"]
-        .into_iter()
-        .any(|key| fields.contains_key(key))
-    {
-        string("identifier").is_some()
-            && ["public_key", "private_key"]
-                .into_iter()
-                .all(|key| data(key).is_some_and(|d| d.len() == 32))
-            && (!fields.contains_key("alt_irk") || data("alt_irk").is_some_and(|d| d.len() == 16))
-    } else {
-        ["HostID", "SystemBUID", "WiFiMACAddress"]
+    let valid = string("identifier").is_some()
+        && ["public_key", "private_key"]
             .into_iter()
-            .all(|key| string(key).is_some())
-            && [
-                "DeviceCertificate",
-                "HostCertificate",
-                "HostPrivateKey",
-                "RootCertificate",
-                "RootPrivateKey",
-                "EscrowBag",
-            ]
-            .into_iter()
-            .all(|key| data(key).is_some_and(|d| !d.is_empty()))
-    };
+            .all(|key| data(key).is_some_and(|d| d.len() == 32))
+        && (!fields.contains_key("alt_irk") || data("alt_irk").is_some_and(|d| d.len() == 16));
     if !valid {
         return Err(RECORD_ERROR.into());
     }
     Ok(())
 }
 
-fn encode_record(mut record: PairingFile, udid: &str) -> Result<Zeroizing<Vec<u8>>> {
-    if record
-        .udid
-        .as_deref()
-        .is_some_and(|id| !valid_udid(id) || !same_udid(id, udid))
-    {
-        return Err(RECORD_ERROR.into());
+const ACCESS_ERROR: &str =
+    "Could not communicate with the USB device. Reconnect and unlock your iPhone, then try again.";
+const LOCKED_ERROR: &str = "The iPhone is locked. Unlock it and try again.";
+const REMOTE_ERROR: &str = "Could not prepare a remote pairing record over USB. You can import a remote pairing file manually in Parrot on your iPhone.";
+
+fn device_error(error: IdeviceError, fallback: &str) -> String {
+    match error {
+        IdeviceError::DeviceLocked => LOCKED_ERROR.to_owned(),
+        IdeviceError::Socket(_)
+        | IdeviceError::NoEstablishedConnection
+        | IdeviceError::DeviceNotFound
+        | IdeviceError::Timeout => ACCESS_ERROR.to_owned(),
+        _ => fallback.to_owned(),
     }
-    record.udid = Some(udid.to_owned());
-    let bytes = Zeroizing::new(record.serialize().map_err(|_| RECORD_ERROR)?);
-    validate_record(&bytes, udid)?;
-    Ok(bytes)
 }
 
 async fn paired_usb(usb: &UsbmuxdProvider) -> Result<PairedUsb<'_>> {
     let trust_error = "Could not read a trusted USB pairing record. Open the iPhone in Finder, unlock it, approve Trust on the Mac and iPhone, then retry.";
-    let record = usb
-        .get_pairing_file()
-        .await
-        .ok()
-        .or_else(|| disk_record(&usb.udid))
-        .ok_or(trust_error)?;
     let mut lockdown = LockdownClient::connect(usb)
         .await
-        .map_err(|_| trust_error)?;
+        .map_err(|error| device_error(error, ACCESS_ERROR))?;
+    let record = match usb.get_pairing_file().await {
+        Ok(record) => record,
+        Err(error) => disk_record(&usb.udid).ok_or_else(|| device_error(error, trust_error))?,
+    };
     lockdown
         .start_session(&record)
         .await
-        .map_err(|_| trust_error)?;
+        .map_err(|error| device_error(error,
+            "The iPhone denied the USB session. Unlock it and confirm that it trusts this Mac in Finder, then retry."))?;
     Ok(PairedUsb { usb, record })
 }
 
@@ -235,9 +218,10 @@ enum Staged {
 
 async fn stage(
     afc: &mut impl StageAfc,
+    wifi: &impl WifiDebugging,
     record: impl Future<Output = Result<Zeroizing<Vec<u8>>>>,
 ) -> Result<Staged> {
-    let failed = |_| "Could not stage the pairing file on this iPhone.".to_owned();
+    let failed = |error| device_error(error, STAGING_ERROR);
     match afc.mkdir(DIRECTORY).await {
         Ok(()) | Err(IdeviceError::Afc(AfcError::ObjectExists)) => {}
         Err(error) => return Err(failed(error)),
@@ -246,7 +230,27 @@ async fn stage(
     if afc.exists(STAGED).await.map_err(failed)? {
         return Ok(Staged::Pending);
     }
-    let bytes = record.await?;
+    let changed = !wifi.enabled().await?;
+    let result = async {
+        if changed {
+            wifi.set_enabled(true).await?;
+        }
+        publish_record(afc, record.await?).await
+    }
+    .await;
+    if let Err(error) = result {
+        // A failed set can still have reached the phone before losing its reply.
+        if changed && wifi.set_enabled(false).await.is_err() {
+            return Err(format!(
+                "{error} Could not restore Wi-Fi debugging. Reconnect and unlock the iPhone to check its setting."
+            ));
+        }
+        return Err(error);
+    }
+    Ok(Staged::Published)
+}
+
+async fn publish_record(afc: &mut impl StageAfc, bytes: Zeroizing<Vec<u8>>) -> Result<()> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err(RECORD_ERROR.into());
     }
@@ -261,65 +265,91 @@ async fn stage(
     if result.is_err() {
         let _ = afc.unlink(INCOMING).await;
     }
-    result.map_err(failed)?;
-    Ok(Staged::Published)
+    result.map_err(|error| device_error(error, STAGING_ERROR))
 }
 
 async fn remote_record(usb: &PairedUsb<'_>) -> Result<Zeroizing<Vec<u8>>> {
     let name = format!("Parrot-{:016x}", rand::random::<u64>());
     let mut client = RemotePairingLockdownService::connect(usb)
         .await
-        .map_err(|_| RECORD_ERROR)?
+        .map_err(|error| device_error(error, REMOTE_ERROR))?
         .into_client(&name)
-        .map_err(|_| RECORD_ERROR)?;
+        .map_err(|_| REMOTE_ERROR)?;
     let mut record = RpPairingFile::generate(&name);
     // The USB remote-pairing service uses this PIN over the trusted Lockdown connection.
     client
         .connect(&mut record, async || "000000".to_owned())
         .await
-        .map_err(|_| RECORD_ERROR)?;
+        .map_err(|error| device_error(error, REMOTE_ERROR))?;
     let bytes = Zeroizing::new(record.to_bytes());
-    let mut fields: plist::Dictionary = plist::from_bytes(&bytes).map_err(|_| RECORD_ERROR)?;
+    let mut fields: plist::Dictionary = plist::from_bytes(&bytes).map_err(|_| REMOTE_ERROR)?;
     fields.insert("UDID".into(), usb.usb.udid.clone().into());
     let mut bytes = Zeroizing::new(Vec::new());
-    plist::to_writer_xml(&mut *bytes, &fields).map_err(|_| RECORD_ERROR)?;
-    validate_record(&bytes, &usb.usb.udid)?;
+    plist::to_writer_xml(&mut *bytes, &fields).map_err(|_| REMOTE_ERROR)?;
+    validate_record(&bytes, &usb.usb.udid).map_err(|_| REMOTE_ERROR)?;
     Ok(bytes)
 }
 
-async fn prepare_record(usb: &PairedUsb<'_>) -> Result<Zeroizing<Vec<u8>>> {
-    let wifi_error = "Could not enable Wi-Fi debugging. Unlock your iPhone and try again.";
-    let mut lockdown = LockdownClient::connect(usb).await.map_err(|_| wifi_error)?;
-    lockdown
-        .start_session(&usb.record)
-        .await
-        .map_err(|_| wifi_error)?;
-    lockdown
-        .set_value(
-            "EnableWifiDebugging",
-            true.into(),
-            Some("com.apple.mobile.wireless_lockdown"),
-        )
-        .await
-        .map_err(|_| wifi_error)?;
-    drop(lockdown);
-    if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(30), remote_record(usb)).await {
-        return Ok(bytes);
+const WIFI_KEY: &str = "EnableWifiDebugging";
+const WIFI_DOMAIN: &str = "com.apple.mobile.wireless_lockdown";
+const WIFI_ERROR: &str =
+    "Could not read or change Wi-Fi debugging. Unlock your iPhone and try again.";
+
+trait WifiDebugging {
+    async fn enabled(&self) -> Result<bool>;
+    async fn set_enabled(&self, enabled: bool) -> Result<()>;
+}
+
+impl PairedUsb<'_> {
+    async fn wifi_session(&self) -> Result<LockdownClient> {
+        let mut lockdown = LockdownClient::connect(self)
+            .await
+            .map_err(|error| device_error(error, WIFI_ERROR))?;
+        lockdown
+            .start_session(&self.record)
+            .await
+            .map_err(|error| device_error(error, WIFI_ERROR))?;
+        Ok(lockdown)
     }
-    encode_record(usb.record.clone(), &usb.usb.udid)
+}
+
+impl WifiDebugging for PairedUsb<'_> {
+    async fn enabled(&self) -> Result<bool> {
+        self.wifi_session()
+            .await?
+            .get_value(Some(WIFI_KEY), Some(WIFI_DOMAIN))
+            .await
+            .map_err(|error| device_error(error, WIFI_ERROR))?
+            .as_boolean()
+            .ok_or_else(|| WIFI_ERROR.to_owned())
+    }
+
+    async fn set_enabled(&self, enabled: bool) -> Result<()> {
+        self.wifi_session()
+            .await?
+            .set_value(WIFI_KEY, enabled.into(), Some(WIFI_DOMAIN))
+            .await
+            .map_err(|error| device_error(error, WIFI_ERROR))
+    }
 }
 
 async fn transfer(usb: &PairedUsb<'_>, bundle: &str) -> Result<()> {
-    let container_error =
-        "Parrot’s app container is unavailable. Import the pairing file manually on your iPhone.";
     let house = HouseArrestClient::connect(usb)
         .await
-        .map_err(|_| container_error)?;
+        .map_err(|error| device_error(error,
+            "Could not start the iPhone’s app-container service. Reconnect and unlock your iPhone, then retry."))?;
     let mut afc = house
         .vend_container(bundle)
         .await
-        .map_err(|_| container_error)?;
-    match stage(&mut afc, prepare_record(usb)).await? {
+        .map_err(|error| device_error(error,
+            "The iPhone denied access to Parrot’s app container. Unlock the iPhone and retry, or import a remote pairing file manually in Parrot."))?;
+    match stage(&mut afc, usb, async {
+        tokio::time::timeout(Duration::from_secs(30), remote_record(usb))
+            .await
+            .map_err(|_| REMOTE_ERROR.to_owned())?
+    })
+    .await?
+    {
         Staged::Published => {
             println!("Pairing file transferred. Open Parrot on your iPhone to finish pairing.")
         }
@@ -331,7 +361,7 @@ async fn transfer(usb: &PairedUsb<'_>, bundle: &str) -> Result<()> {
 }
 
 fn confirm_transfer() -> Result<()> {
-    consent("Transfer this Mac’s trusted pairing record to Parrot over USB and enable Wi-Fi debugging on this iPhone?")
+    consent("Create and transfer a remote pairing record to Parrot over USB and enable Wi-Fi debugging on this iPhone?")
         .map_err(|error| error.message().into_owned())
 }
 
@@ -342,10 +372,12 @@ pub(super) async fn after_install(usb: &UsbmuxdProvider, bundle: &str) -> Result
 
 pub(super) async fn standalone() -> Result<()> {
     let address = usb_address();
-    let no_device = |_| "Connect your iPhone over USB and try again.".to_owned();
-    let mut mux = address.connect(1).await.map_err(no_device)?;
+    let inaccessible_usb = |error| device_error(error, ACCESS_ERROR);
+    let mut mux = address.connect(1).await.map_err(inaccessible_usb)?;
     let mut phones = Vec::new();
-    for device in mux.get_devices().await.map_err(no_device)? {
+    let mut inaccessible = false;
+    let mut locked = false;
+    for device in mux.get_devices().await.map_err(inaccessible_usb)? {
         if device.connection_type != Connection::Usb || !valid_udid(&device.udid) {
             continue;
         }
@@ -357,12 +389,17 @@ pub(super) async fn standalone() -> Result<()> {
                 .await
         })
         .await;
-        if matches!(product, Ok(Ok(Value::String(product))) if product.starts_with("iPhone")) {
-            phones.push(usb);
+        match product {
+            Ok(Ok(Value::String(product))) if product.starts_with("iPhone") => phones.push(usb),
+            Ok(Ok(Value::String(_))) => {}
+            Ok(Err(IdeviceError::DeviceLocked)) => locked = true,
+            _ => inaccessible = true,
         }
     }
     let usb = match phones.as_slice() {
-        [] => return Err("Connect and unlock your iPhone over USB, then try again.".into()),
+        [] if locked => return Err(LOCKED_ERROR.into()),
+        [] if inaccessible => return Err(ACCESS_ERROR.into()),
+        [] => return Err("Connect your iPhone over USB and try again.".into()),
         [usb] => usb,
         phones => {
             for (index, usb) in phones.iter().enumerate() {
@@ -378,11 +415,11 @@ pub(super) async fn standalone() -> Result<()> {
         "Could not look up the installed Parrot app. Unlock your iPhone and try again.";
     let mut proxy = InstallationProxyClient::connect(&paired)
         .await
-        .map_err(|_| lookup_error)?;
+        .map_err(|error| device_error(error, lookup_error))?;
     let mut bundles: Vec<_> = proxy
         .get_apps(Some("User"), None)
         .await
-        .map_err(|_| lookup_error)?
+        .map_err(|error| device_error(error, lookup_error))?
         .into_keys()
         .filter(|bundle| {
             bundle.strip_prefix(BUNDLE_PREFIX).is_some_and(|team| {
@@ -417,24 +454,10 @@ mod tests {
 
     fn record() -> Dictionary {
         let mut fields = Dictionary::new();
-        for (key, value) in [
-            ("HostID", "fixture-host"),
-            ("SystemBUID", "fixture-system"),
-            ("WiFiMACAddress", "00:11:22:33:44:55"),
-            ("UDID", UDID),
-        ] {
-            fields.insert(key.into(), value.into());
-        }
-        for key in [
-            "DeviceCertificate",
-            "HostCertificate",
-            "HostPrivateKey",
-            "RootCertificate",
-            "RootPrivateKey",
-            "EscrowBag",
-        ] {
-            fields.insert(key.into(), Value::Data(vec![1]));
-        }
+        fields.insert("UDID".into(), UDID.into());
+        fields.insert("identifier".into(), "fixture-identifier".into());
+        fields.insert("public_key".into(), Value::Data(vec![1; 32]));
+        fields.insert("private_key".into(), Value::Data(vec![2; 32]));
         fields
     }
 
@@ -494,6 +517,99 @@ mod tests {
         fields.insert("private_key".into(), Value::Data(vec![2; 32]));
         fields.remove("UDID");
         assert!(validate_record(&serialize(fields), UDID).is_err());
+    }
+
+    #[test]
+    fn distinguishes_locked_and_disconnected_devices_without_displaying_payloads() {
+        assert_eq!(
+            device_error(IdeviceError::DeviceLocked, REMOTE_ERROR),
+            LOCKED_ERROR
+        );
+        assert_eq!(
+            device_error(IdeviceError::DeviceNotFound, REMOTE_ERROR),
+            ACCESS_ERROR
+        );
+        assert_eq!(
+            device_error(
+                IdeviceError::UnexpectedResponse("private response".into()),
+                REMOTE_ERROR
+            ),
+            REMOTE_ERROR,
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_pair_setup_ciphertext() {
+        use idevice::remote_pairing::{decrypt_pair_setup_response, errors::RemotePairingError};
+
+        for ciphertext in [&[][..], &[0; 32][..]] {
+            assert!(matches!(
+                decrypt_pair_setup_response((&[0; 32]).into(), ciphertext),
+                Err(IdeviceError::RemotePairing(
+                    RemotePairingError::ChachaEncryption(_)
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_lockdown_records() {
+        let mut fields = Dictionary::new();
+        fields.insert("UDID".into(), UDID.into());
+        for key in ["HostID", "SystemBUID", "WiFiMACAddress"] {
+            fields.insert(key.into(), "fixture".into());
+        }
+        for key in [
+            "DeviceCertificate",
+            "HostCertificate",
+            "HostPrivateKey",
+            "RootCertificate",
+            "RootPrivateKey",
+            "EscrowBag",
+        ] {
+            fields.insert(key.into(), Value::Data(vec![1]));
+        }
+        assert!(validate_record(&serialize(fields), UDID).is_err());
+    }
+
+    struct MockWifi {
+        enabled: bool,
+        writes: std::cell::RefCell<Vec<bool>>,
+    }
+
+    impl MockWifi {
+        fn new(enabled: bool) -> Self {
+            Self {
+                enabled,
+                writes: Default::default(),
+            }
+        }
+    }
+
+    impl WifiDebugging for MockWifi {
+        async fn enabled(&self) -> Result<bool> {
+            Ok(self.enabled)
+        }
+
+        async fn set_enabled(&self, enabled: bool) -> Result<()> {
+            self.writes.borrow_mut().push(enabled);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn restores_wifi_after_remote_pairing_failure_only_if_changed() {
+        for enabled in [false, true] {
+            let mut afc = MockAfc::default();
+            let wifi = MockWifi::new(enabled);
+            assert_eq!(
+                stage(&mut afc, &wifi, async { Err(REMOTE_ERROR.into()) }).await,
+                Err(REMOTE_ERROR.into()),
+            );
+            assert_eq!(afc.calls, ["mkdir", "unlink", "exists"]);
+            let expected: &[bool] = if enabled { &[] } else { &[true, false] };
+            assert_eq!(*wifi.writes.borrow(), expected);
+        }
     }
 
     #[derive(Default)]
@@ -561,12 +677,16 @@ mod tests {
     #[tokio::test]
     async fn closes_before_publishing() {
         let mut afc = MockAfc::default();
+        let wifi = MockWifi::new(false);
         assert_eq!(
-            stage(&mut afc, async { Ok(Zeroizing::new(b"record".to_vec())) })
-                .await
-                .unwrap(),
+            stage(&mut afc, &wifi, async {
+                Ok(Zeroizing::new(b"record".to_vec()))
+            })
+            .await
+            .unwrap(),
             Staged::Published
         );
+        assert_eq!(*wifi.writes.borrow(), [true]);
         assert_eq!(
             afc.calls,
             [
@@ -581,14 +701,16 @@ mod tests {
             pending: true,
             ..Default::default()
         };
+        let wifi = MockWifi::new(false);
         assert_eq!(
-            stage(&mut afc, async {
+            stage(&mut afc, &wifi, async {
                 panic!("a pending transfer must not generate another record")
             })
             .await
             .unwrap(),
             Staged::Pending
         );
+        assert!(wifi.writes.borrow().is_empty());
         assert_eq!(afc.calls, ["mkdir", "unlink", "exists"]);
     }
 
@@ -599,11 +721,15 @@ mod tests {
                 fail: Some(fail),
                 ..Default::default()
             };
+            let wifi = MockWifi::new(false);
             assert!(
-                stage(&mut afc, async { Ok(Zeroizing::new(b"record".to_vec())) })
-                    .await
-                    .is_err()
+                stage(&mut afc, &wifi, async {
+                    Ok(Zeroizing::new(b"record".to_vec()))
+                })
+                .await
+                .is_err()
             );
+            assert_eq!(*wifi.writes.borrow(), [true, false]);
             let mut expected = vec!["mkdir", "unlink", "exists", "create", "write", "close"];
             if fail == "rename" {
                 expected.push("rename");
@@ -616,8 +742,9 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversize_before_opening_file() {
         let mut afc = MockAfc::default();
+        let wifi = MockWifi::new(false);
         assert!(
-            stage(&mut afc, async {
+            stage(&mut afc, &wifi, async {
                 Ok(Zeroizing::new(vec![0; MAX_BYTES + 1]))
             })
             .await
