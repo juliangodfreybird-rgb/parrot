@@ -26,3 +26,13 @@ struct RestoreMapCenter: Equatable {
         return min(current ?? cityBlockDistance, cityBlockDistance)
     }
 }
+
+enum LaunchMapCenter {
+    static func target(isFaking: Bool, simulated: Coordinate?, realFix: Coordinate?,
+                       authorized: Bool, tutorialPending: Bool, userMoved: Bool) -> Coordinate? {
+        guard !userMoved else { return nil }
+        if isFaking { return simulated.flatMap { $0.isValid ? $0 : nil } }
+        guard authorized, !tutorialPending else { return nil }
+        return realFix.flatMap { $0.isValid ? $0 : nil }
+    }
+}

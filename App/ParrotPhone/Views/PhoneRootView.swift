@@ -63,10 +63,12 @@ struct PhoneRootView: View {
     @State private var searchReset = 0
     @State private var panelPresented = false
     @State private var modal: Modal?
-    @State private var camera = MapCameraPosition.region(
-        MKCoordinateRegion(center: Self.initialCenter.mapCoordinate,
-                           latitudinalMeters: 5_000, longitudinalMeters: 5_000)
-    )
+    @AppStorage(TutorialPolicy.seenKey) private var hasSeenTutorial = false
+    @State private var launchLocation: CoreLocationOneShot
+    @State private var launchCenterFinished: Bool
+    @State private var launchDeadline: ContinuousClock.Instant?
+    @State private var earlyLaunchFix: CLLocation?
+    @State private var camera: MapCameraPosition
     @State private var pin: PlaceResult?
     @State private var pinHaptic = 0
     @State private var places: PlacesStore
@@ -91,6 +93,19 @@ struct PhoneRootView: View {
         self.session = session
         self.search = search
         _routeDraft = State(initialValue: RouteTab.makeDraft(for: session))
+        let locator = session.startSpots.coreLocation ?? CoreLocationOneShot()
+        _launchLocation = State(initialValue: locator)
+        let environment = ProcessInfo.processInfo.environment
+        let tutorialPending = TutorialPolicy.shouldAutoShow(
+            hasSeen: UserDefaults.standard.bool(forKey: TutorialPolicy.seenKey), environment: environment
+        )
+        let target = Self.allowsLaunchCenter ? LaunchMapCenter.target(
+            isFaking: session.isFaking, simulated: session.current,
+            realFix: session.showsRealLocation && !tutorialPending ? locator.cachedRealLocation() : nil,
+            authorized: locator.isAuthorized, tutorialPending: tutorialPending, userMoved: false
+        ) : nil
+        _camera = State(initialValue: Self.launchRegion(at: target))
+        _launchCenterFinished = State(initialValue: !Self.allowsLaunchCenter || target != nil)
         #if DEBUG
         if ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1" {
             _places = State(initialValue: PlacesStore(file: URL.temporaryDirectory
@@ -99,6 +114,53 @@ struct PhoneRootView: View {
         }
         #endif
         _places = State(initialValue: PlacesStore())
+    }
+
+    private static var allowsLaunchCenter: Bool {
+        #if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        return environment["PARROT_DEMO"] != "1" || environment["PARROT_DEMO_LAUNCH_CENTER"] == "1"
+        #else
+        return true
+        #endif
+    }
+
+    private static func launchRegion(at target: Coordinate?) -> MapCameraPosition {
+        let span: CLLocationDistance = target == nil ? 5_000 : 1_000
+        return .region(MKCoordinateRegion(center: (target ?? initialCenter).mapCoordinate,
+                                          latitudinalMeters: span, longitudinalMeters: span))
+    }
+
+    private var tutorialPending: Bool {
+        TutorialPolicy.shouldAutoShow(hasSeen: hasSeenTutorial, environment: ProcessInfo.processInfo.environment)
+    }
+
+    private var canAwaitLaunchFix: Bool {
+        !launchCenterFinished && !camera.positionedByUser && !tutorialPending &&
+            launchLocation.isAuthorized && session.showsRealLocation && scenePhase == .active
+    }
+
+    private func receivedLaunchLocation(_ location: CLLocation) {
+        guard !launchCenterFinished, !camera.positionedByUser else { return }
+        guard let deadline = launchDeadline else {
+            // The marker may deliver a fix before SwiftUI observes the authorization change.
+            earlyLaunchFix = location
+            return
+        }
+        guard canAwaitLaunchFix, ContinuousClock.now < deadline,
+              let coordinate = CoreLocationOneShot.recentCoordinate(of: location) else { return }
+        let simulated = location.sourceInformation?.isSimulatedBySoftware == true
+        finishLaunchCenter(LaunchMapCenter.target(
+            isFaking: simulated, simulated: simulated ? coordinate : nil, realFix: coordinate,
+            authorized: launchLocation.isAuthorized, tutorialPending: tutorialPending,
+            userMoved: camera.positionedByUser
+        ))
+    }
+
+    private func finishLaunchCenter(_ target: Coordinate?) {
+        guard !launchCenterFinished, !camera.positionedByUser, let target else { return }
+        launchCenterFinished = true
+        withAnimation(.easeInOut(duration: 0.3)) { camera = Self.launchRegion(at: target) }
     }
 
     private var route: PlannedRoute? { session.pendingRoute ?? session.playingRoute ?? (tab == .route ? routeDraft.plannedRoute : nil) }
@@ -237,7 +299,8 @@ struct PhoneRootView: View {
             PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
                      favorites: places.favorites, current: session.current,
                      confirmed: session.isConnected && !session.isLocationUncertain, session: session,
-                     onDrop: dropPin, onFavorite: chooseFavorite, onRealLocation: receivedRealLocation,
+                     onDrop: dropPin, onFavorite: chooseFavorite, onLaunchLocation: receivedLaunchLocation,
+                     onRealLocation: receivedRealLocation,
                      coveredBottom: liveCoveredBottom)
                 .onMapCameraChange { context in
                     guard mapWidth > 0, context.camera.distance > 0, context.rect.width > 0 else { return }
@@ -255,8 +318,42 @@ struct PhoneRootView: View {
         }
     }
 
-    var body: some View {
+    private var launchMap: some View {
         map
+            .onChange(of: camera.positionedByUser) { _, moved in
+                if moved { launchCenterFinished = true }
+            }
+            .onChange(of: session.isFaking, initial: true) { _, faking in
+                guard faking, launchDeadline.map({ ContinuousClock.now < $0 }) ?? true else { return }
+                finishLaunchCenter(LaunchMapCenter.target(
+                    isFaking: true, simulated: session.current, realFix: nil,
+                    authorized: launchLocation.isAuthorized, tutorialPending: tutorialPending,
+                    userMoved: camera.positionedByUser
+                ))
+            }
+            .onChange(of: canAwaitLaunchFix, initial: true) { _, canAwait in
+                guard canAwait, launchDeadline == nil else { return }
+                launchDeadline = ContinuousClock.now + .seconds(5)
+                if let fix = earlyLaunchFix {
+                    earlyLaunchFix = nil
+                    receivedLaunchLocation(fix)
+                }
+                guard !launchCenterFinished else { return }
+                finishLaunchCenter(LaunchMapCenter.target(
+                    isFaking: false, simulated: nil, realFix: launchLocation.cachedRealLocation(),
+                    authorized: true, tutorialPending: false, userMoved: camera.positionedByUser
+                ))
+            }
+            .task(id: launchDeadline) { [deadline = launchDeadline] in
+                guard let deadline, !launchCenterFinished else { return }
+                do { try await ContinuousClock().sleep(until: deadline) }
+                catch { return }
+                launchCenterFinished = true
+            }
+    }
+
+    var body: some View {
+        launchMap
             .task(id: restoreCenter) { [request = restoreCenter] in
                 guard let request else { return }
                 do { try await Task.sleep(for: .seconds(5)) }
@@ -867,6 +964,7 @@ struct PhoneRootView: View {
     }
 
     private func center(on coordinate: Coordinate, distance: Double = 2_100) {
+        launchCenterFinished = true
         var target = MKMapPoint(coordinate.mapCoordinate)
         // Above the attribution limit, move the search target to the center of the
         // visible map using the resting detent and the map's current projection scale.

@@ -15,6 +15,7 @@ struct PhoneMap: View {
     let session: PhoneSession
     let onDrop: (Coordinate) -> Void
     let onFavorite: (Place) -> Void
+    let onLaunchLocation: (CLLocation) -> Void
     let onRealLocation: (CLLocation, Date?) -> Void
     /// Height of the map hidden behind the bottom sheet. The map centres in the part above it.
     var coveredBottom: CGFloat = 0
@@ -163,6 +164,12 @@ struct PhoneMap: View {
                 for try await update in CLLocationUpdate.liveUpdates() {
                     guard !Task.isCancelled, tracking == realLocationTracking else { return }
                     guard let location = update.location, location.horizontalAccuracy >= 0 else { continue }
+                    #if !targetEnvironment(simulator)
+                    // A system override can outlive the in-memory session.
+                    if location.sourceInformation?.isSimulatedBySoftware == true {
+                        onLaunchLocation(location)
+                    }
+                    #endif
                     guard RealLocationFixPolicy.accepts(
                         timestamp: location.timestamp,
                         isSimulated: location.sourceInformation?.isSimulatedBySoftware,
@@ -177,6 +184,7 @@ struct PhoneMap: View {
                     }
                     #endif
                     realLocation = (location, tracking.restoredAt)
+                    onLaunchLocation(location)
                     if location.sourceInformation?.isSimulatedBySoftware != true {
                         onRealLocation(location, tracking.restoredAt)
                     }

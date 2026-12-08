@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import Observation
 import ParrotCore
 
 /// Takes exactly one location reading on request.
@@ -26,6 +27,8 @@ final class StartSpotStore {
             startSpot = try? JSONDecoder().decode(Coordinate.self, from: data)
         }
     }
+
+    var coreLocation: CoreLocationOneShot? { locator as? CoreLocationOneShot }
 
     /// Read before the first fake write. A previously saved spot survives relaunch.
     func readForFake() async -> Coordinate? {
@@ -74,12 +77,35 @@ final class StartSpotStore {
 
 /// Real CoreLocation one-shot (requestLocation once, then nothing).
 @MainActor
+@Observable
 final class CoreLocationOneShot: NSObject, OneShotLocator, CLLocationManagerDelegate {
     private let manager = CLLocationManager()
     private var continuation: CheckedContinuation<Coordinate?, Never>?
     private var requestedLocation = false
 
-    override init() { super.init(); manager.delegate = self }
+    private(set) var authorization: CLAuthorizationStatus = .notDetermined
+    var isAuthorized: Bool {
+        authorization == .authorizedWhenInUse || authorization == .authorizedAlways
+    }
+
+    override init() {
+        super.init()
+        authorization = manager.authorizationStatus
+        manager.delegate = self
+    }
+
+    func cachedRealLocation() -> Coordinate? {
+        guard isAuthorized, let fix = manager.location, fix.sourceInformation?.isSimulatedBySoftware == false else {
+            return nil
+        }
+        return Self.recentCoordinate(of: fix)
+    }
+
+    static func recentCoordinate(of fix: CLLocation) -> Coordinate? {
+        guard fix.horizontalAccuracy >= 0, abs(fix.timestamp.timeIntervalSinceNow) <= 5 else { return nil }
+        let coordinate = Coordinate(latitude: fix.coordinate.latitude, longitude: fix.coordinate.longitude)
+        return coordinate.isValid ? coordinate : nil
+    }
 
     func currentLocation() async -> Coordinate? {
         guard continuation == nil else { return nil }
@@ -122,6 +148,9 @@ final class CoreLocationOneShot: NSObject, OneShotLocator, CLLocationManagerDele
         Task { @MainActor in self.finish(nil) }
     }
     nonisolated func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
-        Task { @MainActor in self.handleAuthorization() }
+        Task { @MainActor in
+            self.authorization = self.manager.authorizationStatus
+            self.handleAuthorization()
+        }
     }
 }

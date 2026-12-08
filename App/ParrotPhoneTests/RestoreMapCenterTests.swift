@@ -44,3 +44,39 @@ struct RestoreMapCenterTests {
         #expect(RestoreMapCenter.cameraDistance(current: nil, metersPerCameraMeter: nil) == 1_000)
     }
 }
+
+struct LaunchMapCenterTests {
+    private let simulated = Coordinate(latitude: 1, longitude: 2)
+    private let real = Coordinate(latitude: 3, longitude: 4)
+
+    @Test func usesTheActiveFakeBeforeConsideringRealLocation() {
+        #expect(LaunchMapCenter.target(isFaking: true, simulated: simulated, realFix: real,
+                                      authorized: false, tutorialPending: true, userMoved: false) == simulated)
+        #expect(LaunchMapCenter.target(isFaking: true, simulated: nil, realFix: real,
+                                      authorized: true, tutorialPending: false, userMoved: false) == nil)
+    }
+
+    @Test func usesCachedRealFixWhenAuthorized() {
+        #expect(LaunchMapCenter.target(isFaking: false, simulated: nil, realFix: real,
+                                      authorized: true, tutorialPending: false, userMoved: false) == real)
+    }
+
+    @Test func keepsDefaultWithoutAFixOrPermission() {
+        #expect(LaunchMapCenter.target(isFaking: false, simulated: nil, realFix: nil,
+                                      authorized: true, tutorialPending: false, userMoved: false) == nil)
+        #expect(LaunchMapCenter.target(isFaking: false, simulated: nil, realFix: real,
+                                      authorized: false, tutorialPending: false, userMoved: false) == nil)
+    }
+
+    @Test func keepsUserCameraEvenWhenALocationArrives() {
+        #expect(LaunchMapCenter.target(isFaking: false, simulated: nil, realFix: real,
+                                      authorized: true, tutorialPending: false, userMoved: true) == nil)
+        #expect(LaunchMapCenter.target(isFaking: true, simulated: simulated, realFix: real,
+                                      authorized: true, tutorialPending: false, userMoved: true) == nil)
+    }
+
+    @Test func defersRealLocationUntilTheTutorialFinishes() {
+        #expect(LaunchMapCenter.target(isFaking: false, simulated: nil, realFix: real,
+                                      authorized: true, tutorialPending: true, userMoved: false) == nil)
+    }
+}
