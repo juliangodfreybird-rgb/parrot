@@ -17,4 +17,19 @@ import Testing
         #expect(CollapsedPlaybackDetent.correction(detent: 4, top: 20, mid: 12, adjustment: 0) == 1)
         #expect(CollapsedPlaybackDetent.correction(detent: 1, top: 17, mid: 12, adjustment: 0) == nil)
     }
+
+    @Test func rejectsLiftedOrInteractiveSamples() {
+        #expect(CollapsedPlaybackDetent.acceptsSample(
+            requestedHeight: 120, presentedHeight: 121, top: 36, mid: 12, isDragging: false
+        ))
+        #expect(!CollapsedPlaybackDetent.acceptsSample(
+            requestedHeight: 120, presentedHeight: 121.01, top: 12, mid: 12, isDragging: false
+        ))
+        #expect(!CollapsedPlaybackDetent.acceptsSample(
+            requestedHeight: 120, presentedHeight: 120, top: 36.01, mid: 12, isDragging: false
+        ))
+        #expect(!CollapsedPlaybackDetent.acceptsSample(
+            requestedHeight: 120, presentedHeight: 120, top: 12, mid: 12, isDragging: true
+        ))
+    }
 }

@@ -1,6 +1,7 @@
 import MapKit
 import ParrotCore
 import SwiftUI
+import UIKit
 
 enum PhoneTab: String, CaseIterable {
     case teleport = "Teleport"
@@ -41,6 +42,7 @@ struct PhoneRootView: View {
     @State private var measuredPlaybackHeaderHeight: CGFloat?
     @State private var calibratedPlaybackHeight: CGFloat?
     @State private var playbackCalibration: PlaybackGapCalibration?
+    @State private var playbackDragMonitor = PlaybackDragMonitor.Attachment()
     @State private var attributionCoverage: CGFloat?
     @State private var measuredSheetHeight: CGFloat?
     @State private var routePlaybackButtonsFrame: CGRect?
@@ -435,17 +437,28 @@ struct PhoneRootView: View {
                             top: buttonFrame.minY,
                             mid: capsuleFrame.minY - buttonFrame.maxY,
                             detent: collapsedDetent,
+                            presentedHeight: geometry.size.height,
                             context: .init(width: rootWidth,
                                            inset: bottomInset,
                                            headerHeight: playbackHeaderHeight,
                                            buttonHeight: PlaybackGapSample.quarterPoint(buttonFrame.height))
                         )
-                        Color.clear.task(id: sample) {
-                            // Cancel samples while the presentation or its content is moving.
-                            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                            guard !Task.isCancelled else { return }
-                            settlePlaybackGap(sample)
-                        }
+                        Color.clear
+                            .background { PlaybackDragMonitor(attachment: playbackDragMonitor) }
+                            .onChange(of: sample.context, initial: true) { _, context in
+                                if playbackCalibration?.context != context {
+                                    playbackCalibration = PlaybackGapCalibration(context: context)
+                                }
+                            }
+                            .task(id: sample) {
+                                // Wait for stable geometry and let a held pan finish, even
+                                // when its release leaves the geometry at the same height.
+                                repeat {
+                                    do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                                    guard !Task.isCancelled else { return }
+                                } while playbackDragMonitor.isDragging
+                                settlePlaybackGap(sample)
+                            }
                     }
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -490,7 +503,13 @@ struct PhoneRootView: View {
 
     private func settlePlaybackGap(_ sample: PlaybackGapSample) {
         guard isCompact, session.hasPlayback, sample.detent == smallHeight,
-              sample.context.width > 0, sample.mid >= 0 else { return }
+              sample.context.width > 0,
+              CollapsedPlaybackDetent.acceptsSample(
+                  requestedHeight: sample.detent + sample.context.inset,
+                  presentedHeight: sample.presentedHeight,
+                  top: sample.top, mid: sample.mid,
+                  isDragging: playbackDragMonitor.isDragging
+              ) else { return }
         var calibration = PlaybackGapCalibration(context: sample.context)
         if let previous = playbackCalibration, previous.context == sample.context {
             calibration = previous
@@ -889,6 +908,43 @@ private struct PlaybackGapAnchors: PreferenceKey {
     }
 }
 
+// Inspect UIKit's existing pans without adding a competing gesture to the sheet.
+private struct PlaybackDragMonitor: UIViewRepresentable {
+    let attachment: Attachment
+
+    @MainActor
+    final class Attachment {
+        weak var view: UIView?
+
+        var isDragging: Bool {
+            guard let window = view?.window else { return true }
+            // UIKit can attach the pan to the grabber or presentation
+            // container, outside the SwiftUI content's own view hierarchy.
+            return PlaybackDragMonitor.hasActivePan(in: window)
+        }
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        attachment.view = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        attachment.view = view
+    }
+
+    private static func hasActivePan(in view: UIView) -> Bool {
+        if view.gestureRecognizers?.contains(where: { gesture in
+            gesture is UIPanGestureRecognizer && (gesture.state == .began || gesture.state == .changed)
+        }) == true {
+            return true
+        }
+        return view.subviews.contains(where: { hasActivePan(in: $0) })
+    }
+}
+
 private struct PlaybackGapSample: Equatable {
     struct Context: Equatable {
         let width: CGFloat
@@ -900,11 +956,18 @@ private struct PlaybackGapSample: Equatable {
     let top: CGFloat
     let mid: CGFloat
     let detent: CGFloat
+    let presentedHeight: CGFloat
     let context: Context
 
-    // Quantize the task identity while keeping the measured gaps for correction and logging.
+    private var hasPlausibleGaps: Bool {
+        CollapsedPlaybackDetent.hasPlausibleGaps(top: top, mid: mid)
+    }
+
+    // Quantize the gap measurements in the task identity while keeping the measured gaps for correction and logging.
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.context == rhs.context && lhs.detent == rhs.detent
+            && lhs.presentedHeight == rhs.presentedHeight
+            && lhs.hasPlausibleGaps == rhs.hasPlausibleGaps
             && quarterPoint(lhs.top) == quarterPoint(rhs.top)
             && quarterPoint(lhs.mid) == quarterPoint(rhs.mid)
     }
