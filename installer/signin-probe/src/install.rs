@@ -1,6 +1,7 @@
 mod ipa;
 mod machine;
 mod pairing;
+mod remote;
 mod wwdr;
 
 use std::{
@@ -30,8 +31,9 @@ use crate::{
     auth,
     provision::{
         BUNDLE_PREFIX, Failure, NOT_FOUND, Phone, certificate_public_key, consent, discover_phones,
-        mask, matching_certificate, personal_team, private_directory, profile_path, same_udid,
-        select, tagged_public_keys, verify_identity, verify_profile,
+        installer_label, mask, matching_certificate, personal_team, preferred_devices,
+        private_directory, profile_path, same_udid, select, tagged_public_keys, verify_identity,
+        verify_profile,
     },
 };
 
@@ -89,11 +91,11 @@ async fn provider_for(phone: &Phone) -> Result<UsbmuxdProvider> {
     let address = usb_address();
     let mut mux = address.connect(1).await.map_err(|_| no_device())?;
     let devices = mux.get_devices().await.map_err(|_| no_device())?;
-    let device = devices
+    let device = preferred_devices(devices)
         .into_iter()
         .find(|d| d.connection_type == phone.connection && same_udid(&d.udid, &phone.udid))
         .ok_or_else(no_device)?;
-    Ok(device.to_provider(address, "Parrot Installer"))
+    Ok(device.to_provider(address, installer_label(&device.connection_type)))
 }
 
 async fn lookup(
@@ -142,7 +144,7 @@ fn new_staging_path() -> String {
 }
 
 async fn install_ipa(
-    provider: &impl IdeviceProvider,
+    provider: &dyn IdeviceProvider,
     file: &Path,
     bundle: &str,
     expiry: plist::Date,
@@ -376,7 +378,7 @@ async fn run() -> Result<()> {
         let (_directory, _lock) = private_directory(&home).map_err(report)?;
         return pairing::standalone().await;
     };
-    let phones = discover_phones().await.map_err(|error| {
+    let phones = discover_phones(false).await.map_err(|error| {
         if error == Failure::DevicePreflight {
             "device_locked — Unlock your iPhone and trust this Mac, then retry.".into()
         } else {
@@ -387,12 +389,12 @@ async fn run() -> Result<()> {
         0
     } else {
         for (index, phone) in phones.iter().enumerate() {
-            eprintln!("{}. USB iPhone {}", index + 1, mask(&phone.udid, 4));
+            eprintln!("{}. iPhone {}", index + 1, mask(&phone.udid, 4));
         }
         select(phones.len()).map_err(report)?
     };
     let udid = &phones[index].udid;
-    eprintln!("USB iPhone {}", mask(udid, 4));
+    eprintln!("iPhone {}", mask(udid, 4));
     let (directory, _lock) = private_directory(&home).map_err(report)?;
     let (mut session, email) = auth::sign_in().await.map_err(|error| {
         error.print(false);
@@ -520,7 +522,9 @@ async fn run() -> Result<()> {
         "Installed {masked_bundle}\nVersion {version}\nProfile expiry {}",
         expiry.to_xml_format()
     );
-    if let Err(error) = pairing::after_install(&provider, &bundle).await {
+    if phones[index].connection != Connection::Usb {
+        eprintln!("Connect by USB to transfer a pairing file with --stage-pairing-only.");
+    } else if let Err(error) = pairing::after_install(&provider, &bundle).await {
         eprintln!("Installed. Pairing handoff did not finish. {error}");
         eprintln!(
             "To retry the USB handoff, run ./installer/build/parrot-install-probe --stage-pairing-only."

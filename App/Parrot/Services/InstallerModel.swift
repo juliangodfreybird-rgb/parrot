@@ -17,6 +17,8 @@ final class InstallerModel {
     var password = ""
     var remember = true
     var stagePairing = true
+    var address = ""
+    private(set) var savedAddress = ""
     private(set) var renewing = false
     private(set) var busy = false
     private(set) var prompt: Prompt?
@@ -46,6 +48,7 @@ final class InstallerModel {
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private let credentials = InstallCredentialStore()
+    @ObservationIgnored private let addressKey = "iphoneInstallAddress"
     @ObservationIgnored private let recordsKey = "iphoneInstallRenewals"
     @ObservationIgnored private var records: [InstallRenewal] = []
     @ObservationIgnored private var selectedTarget: InstallTarget?
@@ -77,6 +80,12 @@ final class InstallerModel {
         if presented && targetDevice == nil { return }
         let record = records.first { $0.target.device == targetDevice }
         selectedTarget = record?.target
+        savedAddress = if let record {
+            record.address ?? ""
+        } else {
+            UserDefaults.standard.string(forKey: addressKey) ?? ""
+        }
+        address = savedAddress
         let saved = canAcceptCredentials ? record.flatMap { try? credentials.load(for: $0.target, enabled: $0.enabled) } : nil
         deletionError = false
         email = saved?.email ?? ""
@@ -95,9 +104,28 @@ final class InstallerModel {
         presented = false
     }
 
+    var normalizedAddress: String { InstallAddress.normalize(address) }
+
+    var addressIsValid: Bool {
+        normalizedAddress.isEmpty || InstallAddress.isValid(normalizedAddress)
+    }
+
+    func saveAddress() {
+        guard !busy, addressIsValid else { return }
+        savedAddress = normalizedAddress
+        address = savedAddress
+        let value = savedAddress.isEmpty ? nil : savedAddress
+        if let target = selectedTarget, let index = records.firstIndex(where: { $0.target == target }) {
+            records[index].address = value
+            saveRecords()
+        } else {
+            UserDefaults.standard.set(value, forKey: addressKey)
+        }
+    }
+
     var canStartManual: Bool {
         guard canAcceptCredentials, !busy, prompt == nil, progress < 100,
-              !shuttingDown, !password.isEmpty,
+              !shuttingDown, !password.isEmpty, addressIsValid,
               !uncertainInstall || confirmedDeviceRestart else { return false }
 
         let appleID = email.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -110,6 +138,7 @@ final class InstallerModel {
 
     func startManual() {
         guard canStartManual else { return }
+        saveAddress()
         let previous = selectedTarget.flatMap { try? credentials.load(for: $0, enabled: remember) }
         let priorKey = previous.flatMap {
             InstallSafety.accountKey($0.email) == InstallSafety.accountKey(email) ? $0.accountKey : nil
@@ -125,7 +154,8 @@ final class InstallerModel {
         if remember {
             Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
         }
-        launch(account: account, target: target, automatic: false, remember: remember, pair: pair)
+        launch(account: account, target: target, automatic: false, remember: remember, pair: pair,
+               address: savedAddress.isEmpty ? nil : savedAddress)
     }
 
     func select(_ index: Int) {
@@ -292,13 +322,13 @@ final class InstallerModel {
                 continue
             }
             launch(account: account, target: record.target, automatic: true, remember: true, pair: false,
-                   previousExpiry: expiry)
+                   address: record.address, previousExpiry: expiry)
             return
         }
     }
 
     private func launch(account: InstallCredentials, target: InstallTarget?, automatic: Bool,
-                        remember: Bool, pair: Bool, previousExpiry: UInt64? = nil) {
+                        remember: Bool, pair: Bool, address: String?, previousExpiry: UInt64? = nil) {
         busy = true
         let accountKey = account.accountKey ?? InstallSafety.accountKey(account.email)
         let expired = previousExpiry.map { Double($0) <= renewalTime.timeIntervalSince1970 } ?? false
@@ -314,6 +344,8 @@ final class InstallerModel {
         }
         if automatic {
             selectedTarget = target
+            self.address = address ?? ""
+            savedAddress = self.address
             email = account.email
             renewing = true
             self.remember = true
@@ -348,7 +380,8 @@ final class InstallerModel {
                     initialCredentials = nil
                     try probe.send(InstallAnswer(type: "start", email: start.email,
                                                  password: start.password, stagePairing: pair,
-                                                 automatic: automatic, reconcile: reconcile, target: target, previousExpiry: previousExpiry,
+                                                 automatic: automatic, reconcile: reconcile, target: target, address: address,
+                                                 previousExpiry: previousExpiry,
                                                  accountKey: start.accountKey))
                 }
                 var parser = InstallEventStream()
@@ -411,7 +444,7 @@ final class InstallerModel {
                             }
                             completedAccount = verifiedAccount
                             recordInstall(target: installed, account: toSave, expires: expires,
-                                          remember: remember, automatic: automatic, pairing: pairing)
+                                          remember: remember, automatic: automatic, pairing: pairing, address: address)
                             setUncertain(false)
                             completed = true
                             sawTerminal = true
@@ -474,7 +507,7 @@ final class InstallerModel {
     }
 
     private func recordInstall(target: InstallTarget, account: InstallCredentials?, expires: Date,
-                               remember: Bool, automatic: Bool, pairing: String) {
+                               remember: Bool, automatic: Bool, pairing: String, address: String?) {
         var keychainFailure = false
         if !automatic {
             do {
@@ -487,7 +520,8 @@ final class InstallerModel {
             }
         }
         records.removeAll { $0.target.device == target.device }
-        records.append(InstallRenewal(target: target, expires: expires, enabled: remember && !keychainFailure))
+        records.append(InstallRenewal(target: target, expires: expires, enabled: remember && !keychainFailure,
+                                      address: address))
         saveRecords()
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [target.device])
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [target.device])
@@ -496,6 +530,7 @@ final class InstallerModel {
         progress = 100
         status = switch pairing {
         case "ready": "Parrot is installed. Open it on your iPhone to finish pairing."
+        case "usb_required": "Parrot is installed. Use USB to transfer the pairing file, or import a pairing file in Parrot on your iPhone."
         case "failed": "Parrot is installed. Pairing didn’t finish. Open Parrot on your iPhone to import a pairing file."
         default: "Parrot is installed through \(expires.formatted(date: .abbreviated, time: .shortened))."
         }
@@ -509,7 +544,7 @@ final class InstallerModel {
     private func disableRenewal(for target: InstallTarget) {
         guard let index = records.firstIndex(where: { $0.target == target }) else { return }
         let record = records[index]
-        records[index] = InstallRenewal(target: target, expires: record.expires, enabled: false)
+        records[index] = InstallRenewal(target: target, expires: record.expires, enabled: false, address: record.address)
         saveRecords()
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [target.device])
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [target.device])
@@ -564,7 +599,7 @@ final class InstallerModel {
 
     private static func step(_ value: String) -> String {
         switch value {
-        case "device": "Checking the USB connection…"
+        case "device": "Checking your iPhone connection…"
         case "sign_in": "Signing in to Apple…"
         case "profile": "Preparing your Apple development profile…"
         case "sign": "Signing Parrot…"
@@ -579,7 +614,11 @@ final class InstallerModel {
         case "reconciliation_required": "Reconnect the same iPhone to check the previous installation."
         case "installer_integrity": "Parrot couldn’t verify the iPhone installer. Reinstall Parrot on this Mac."
         case "installer_missing": "This build is missing the iPhone installer or its bundled app."
-        case "no_device": "Connect your iPhone by USB and try again."
+        case "no_device": "Connect your iPhone by USB, or make sure it’s unlocked and on the same Wi-Fi as this Mac."
+        case "invalid_address": "Enter an IP address or hostname without a port."
+        case "address_unreachable": "Couldn’t connect to your iPhone at that address. Check its Wi-Fi or VPN connection and unlock it."
+        case "pair_record_missing": "Pair this iPhone with this Mac over USB first. Unlock the iPhone, open it in Finder and tap Trust if asked."
+        case "device_identity_unavailable": "Your iPhone didn’t share its device ID. Install once while connected by USB or on the same Wi-Fi, then save its address for renewal."
         case "device_locked": "Unlock your iPhone and tap Trust if prompted, then try again."
         case "apple_rejected_credentials": "Apple couldn’t sign you in. Check your Apple ID and password."
         case "apple_refused_request": "Apple refused the sign-in request. Try again later."

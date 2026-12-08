@@ -212,3 +212,27 @@ func accountReservationSurvivesLostResultAndAuthRefusal(_ code: String) throws {
     #expect(renewal.shouldAttempt(at: InstallSafety.renewalTime(wall: jumped, startedAt: now,
                                                                elapsed: .seconds(60))))
 }
+
+@Test func installerAddressAcceptsOnlyIPAddressesAndHostnames() {
+    for address in ["100.64.0.10", "2001:db8::1", "phone", "iphone-1.example."] {
+        #expect(InstallAddress.isValid(address))
+    }
+    for address in [
+        "", " phone", "phone\n", "https://phone", "phone:62078", "100.64.0.10:62078",
+        "[2001:db8::1]", "fe80::1%en0", "phone/path", "user@phone", "-phone",
+        "phone-", "phone..local", "_phone.local", "999.1.2.3", "☎.local", "::1\0other",
+        String(repeating: "a", count: 64),
+    ] {
+        #expect(!InstallAddress.isValid(address))
+    }
+    #expect(InstallAddress.normalize("  phone.example  ") == "phone.example")
+}
+
+@Test func installerRenewalAddressRoundTripsAndIsOptionalForExistingRecords() throws {
+    let legacy = Data(#"{"target":{"device":"fixture-device","scope":"fixture-scope"},"expires":0,"enabled":true,"needsSignIn":false}"#.utf8)
+    var renewal = try JSONDecoder().decode(InstallRenewal.self, from: legacy)
+    #expect(renewal.address == nil)
+    renewal.address = "phone.example"
+    let encoded = try JSONEncoder().encode(renewal)
+    #expect(try JSONDecoder().decode(InstallRenewal.self, from: encoded) == renewal)
+}

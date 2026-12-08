@@ -18,7 +18,7 @@ use plist::Value;
 use zeroize::Zeroizing;
 
 use super::{Result, usb_address};
-use crate::provision::{BUNDLE_PREFIX, consent, mask, same_udid, select};
+use crate::provision::{BUNDLE_PREFIX, consent, mask, same_udid, select, valid_udid};
 
 const MAX_BYTES: usize = 1024 * 1024;
 const DIRECTORY: &str = "/Documents/ParrotInstaller";
@@ -78,15 +78,6 @@ fn disk_record(udid: &str) -> Option<PairingFile> {
         return None;
     }
     PairingFile::from_bytes(&bytes).ok()
-}
-
-fn valid_udid(udid: &str) -> bool {
-    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
-    (udid.len() == 40 && hex(udid))
-        || (udid.len() == 25
-            && udid
-                .split_once('-')
-                .is_some_and(|(a, b)| a.len() == 8 && b.len() == 16 && hex(a) && hex(b)))
 }
 
 fn validate_record(bytes: &[u8], udid: &str) -> Result<()> {
@@ -230,10 +221,19 @@ async fn stage(
     if afc.exists(STAGED).await.map_err(failed)? {
         return Ok(Staged::Pending);
     }
-    let changed = !wifi.enabled().await?;
+    let enable_debugging = !wifi.enabled(WIFI_DEBUGGING).await?;
+    let enable_connections = !wifi.enabled(WIFI_CONNECTIONS).await?;
+    let mut changed = Vec::new();
     let change = async {
-        if changed {
-            wifi.set_enabled(true).await?;
+        for (key, enable) in [
+            (WIFI_DEBUGGING, enable_debugging),
+            (WIFI_CONNECTIONS, enable_connections),
+        ] {
+            if enable {
+                // A failed set can still have reached the phone before losing its reply.
+                changed.push(key);
+                wifi.set_enabled(key, true).await?;
+            }
         }
         let bytes = record.await?;
         super::machine::check_cancellation().map_err(str::to_owned)?;
@@ -247,16 +247,16 @@ async fn stage(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), afc.unlink(INCOMING)).await;
     }
     if let Err(error) = result.unwrap_or_else(|| Err(STAGING_ERROR.into())) {
-        // A failed set can still have reached the phone before losing its reply.
-        if changed
-            && !matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(2), wifi.set_enabled(false))
-                    .await,
+        let mut restored = true;
+        for key in changed.into_iter().rev() {
+            restored &= matches!(
+                tokio::time::timeout(Duration::from_secs(2), wifi.set_enabled(key, false)).await,
                 Ok(Ok(()))
-            )
-        {
+            );
+        }
+        if !restored {
             return Err(format!(
-                "{error} Could not restore Wi-Fi debugging. Reconnect and unlock the iPhone to check its setting."
+                "{error} Could not restore Wi-Fi settings. Reconnect and unlock the iPhone to check its settings."
             ));
         }
         return Err(error);
@@ -304,14 +304,15 @@ async fn remote_record(usb: &PairedUsb<'_>) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
-const WIFI_KEY: &str = "EnableWifiDebugging";
+const WIFI_DEBUGGING: &str = "EnableWifiDebugging";
+const WIFI_CONNECTIONS: &str = "EnableWifiConnections";
 const WIFI_DOMAIN: &str = "com.apple.mobile.wireless_lockdown";
 const WIFI_ERROR: &str =
     "Could not read or change Wi-Fi debugging. Unlock your iPhone and try again.";
 
 trait WifiDebugging {
-    async fn enabled(&self) -> Result<bool>;
-    async fn set_enabled(&self, enabled: bool) -> Result<()>;
+    async fn enabled(&self, key: &'static str) -> Result<bool>;
+    async fn set_enabled(&self, key: &'static str, enabled: bool) -> Result<()>;
 }
 
 impl PairedUsb<'_> {
@@ -328,20 +329,23 @@ impl PairedUsb<'_> {
 }
 
 impl WifiDebugging for PairedUsb<'_> {
-    async fn enabled(&self) -> Result<bool> {
-        self.wifi_session()
-            .await?
-            .get_value(Some(WIFI_KEY), Some(WIFI_DOMAIN))
+    async fn enabled(&self, key: &'static str) -> Result<bool> {
+        let mut lockdown = self.wifi_session().await?;
+        let settings = lockdown
+            .get_value(None, Some(WIFI_DOMAIN))
             .await
-            .map_err(|error| device_error(error, WIFI_ERROR))?
-            .as_boolean()
-            .ok_or_else(|| WIFI_ERROR.to_owned())
+            .map_err(|error| device_error(error, WIFI_ERROR))?;
+        match settings.as_dictionary().ok_or(WIFI_ERROR)?.get(key) {
+            Some(value) => value.as_boolean().ok_or_else(|| WIFI_ERROR.to_owned()),
+            None if key == WIFI_CONNECTIONS => Ok(false),
+            None => Err(WIFI_ERROR.into()),
+        }
     }
 
-    async fn set_enabled(&self, enabled: bool) -> Result<()> {
+    async fn set_enabled(&self, key: &'static str, enabled: bool) -> Result<()> {
         self.wifi_session()
             .await?
-            .set_value(WIFI_KEY, enabled.into(), Some(WIFI_DOMAIN))
+            .set_value(key, enabled.into(), Some(WIFI_DOMAIN))
             .await
             .map_err(|error| device_error(error, WIFI_ERROR))
     }
@@ -376,7 +380,7 @@ pub(super) async fn transfer(usb: &PairedUsb<'_>, bundle: &str, interactive: boo
 }
 
 fn confirm_transfer() -> Result<()> {
-    consent("Create and transfer a remote pairing record to Parrot over USB and enable Wi-Fi debugging on this iPhone?")
+    consent("Create and transfer a remote pairing record to Parrot over USB and enable Wi-Fi connections and debugging on this iPhone?")
         .map_err(|error| error.message().into_owned())
 }
 
@@ -589,7 +593,7 @@ mod tests {
 
     struct MockWifi {
         enabled: bool,
-        writes: std::cell::RefCell<Vec<bool>>,
+        writes: std::cell::RefCell<Vec<(&'static str, bool)>>,
     }
 
     impl MockWifi {
@@ -602,12 +606,12 @@ mod tests {
     }
 
     impl WifiDebugging for MockWifi {
-        async fn enabled(&self) -> Result<bool> {
+        async fn enabled(&self, _key: &'static str) -> Result<bool> {
             Ok(self.enabled)
         }
 
-        async fn set_enabled(&self, enabled: bool) -> Result<()> {
-            self.writes.borrow_mut().push(enabled);
+        async fn set_enabled(&self, key: &'static str, enabled: bool) -> Result<()> {
+            self.writes.borrow_mut().push((key, enabled));
             Ok(())
         }
     }
@@ -622,7 +626,16 @@ mod tests {
                 Err(REMOTE_ERROR.into()),
             );
             assert_eq!(afc.calls, ["mkdir", "unlink", "exists"]);
-            let expected: &[bool] = if enabled { &[] } else { &[true, false] };
+            let expected: &[(&str, bool)] = if enabled {
+                &[]
+            } else {
+                &[
+                    (WIFI_DEBUGGING, true),
+                    (WIFI_CONNECTIONS, true),
+                    (WIFI_CONNECTIONS, false),
+                    (WIFI_DEBUGGING, false),
+                ]
+            };
             assert_eq!(*wifi.writes.borrow(), expected);
         }
     }
@@ -701,7 +714,10 @@ mod tests {
             .unwrap(),
             Staged::Published
         );
-        assert_eq!(*wifi.writes.borrow(), [true]);
+        assert_eq!(
+            *wifi.writes.borrow(),
+            [(WIFI_DEBUGGING, true), (WIFI_CONNECTIONS, true)]
+        );
         assert_eq!(
             afc.calls,
             [
@@ -744,7 +760,15 @@ mod tests {
                 .await
                 .is_err()
             );
-            assert_eq!(*wifi.writes.borrow(), [true, false]);
+            assert_eq!(
+                *wifi.writes.borrow(),
+                [
+                    (WIFI_DEBUGGING, true),
+                    (WIFI_CONNECTIONS, true),
+                    (WIFI_CONNECTIONS, false),
+                    (WIFI_DEBUGGING, false),
+                ]
+            );
             let mut expected = vec!["mkdir", "unlink", "exists", "create", "write", "close"];
             if fail == "rename" {
                 expected.push("rename");

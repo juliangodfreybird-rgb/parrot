@@ -25,13 +25,13 @@ The probe does not save credentials, session tokens or anisette data. It wipes i
 
 ## Step 2 provisioning
 
-The same build also produces `installer/build/parrot-provision-probe`. Connect an unlocked iPhone by USB, trust the Mac if prompted, then run:
+The same build also produces `installer/build/parrot-provision-probe`. Connect an unlocked iPhone by USB or use a paired iPhone on the same Wi-Fi, then run:
 
 ```sh
 ./installer/build/parrot-provision-probe
 ```
 
-The probe checks the USB connection and installed app inventory before sign-in. It uses the same local sign-in and 2FA flow as step 1 and selects an active Personal Team. If several eligible teams are available, choose by masked ID. The App ID is `app.parrot.ParrotPhone.<TEAMID>`. The terminal masks the suffix because it contains the full team ID. Step 2 leaves installed apps untouched.
+The probe checks the iPhone connection and installed app inventory before sign-in. It uses the same local sign-in and 2FA flow as step 1 and selects an active Personal Team. If several eligible teams are available, choose by masked ID. The App ID is `app.parrot.ParrotPhone.<TEAMID>`. The terminal masks the suffix because it contains the full team ID. Step 2 leaves installed apps untouched.
 
 Each portal write has its own prompt. Enter the exact text `yes` to approve that operation. The probe checks existing device, certificate and App ID records before creating anything. After an uncertain create it re-lists the corresponding records. If Apple still hasn’t confirmed the result, wait for the records to update before rerunning. The probe checks them again on the next run. At the certificate limit it lists existing certificates and their likely tools based on their names. Pick a specific certificate and type `yes` at its revocation prompt only if you want to revoke it. Apps signed with a revoked certificate may stop running.
 
@@ -41,9 +41,9 @@ Step 2 uses Apple’s Personal Team metadata to distinguish free provisioning fr
 
 Run `./scripts/build-signin-probe.sh --test` to run the staged `cargo test --offline --locked` suite before building the release binaries. The unit tests use local fixtures and a transient RSA key. The build still needs access to its pinned sources or an existing cache.
 
-## Steps 3 and 4 signing and USB installation
+## Steps 3 and 4 signing and installation
 
-After step 2, connect the same unlocked iPhone by USB and run the install probe from the same build:
+After step 2, connect the same unlocked iPhone by USB or Wi-Fi and run the install probe from the same build:
 
 ```sh
 ./installer/build/parrot-install-probe
@@ -59,7 +59,7 @@ The probe uploads the signed IPA over AFC, requests installation or upgrade thro
 
 ## Step 5 pairing transfer
 
-After installation, approve the separate pairing transfer prompt. The probe uses the trusted USB pairing record from usbmuxd or the readable macOS Lockdown cache. For a new USB trust relationship, open the unlocked iPhone in Finder and approve **Trust** on the Mac and iPhone before retrying. It uses the USB remote-pairing service to generate a remote record for Parrot and transfers it over House Arrest. The probe enables Wi-Fi debugging if needed and restores the previous setting if the transfer fails. If remote pairing is unavailable, retry the USB handoff or import a remote pairing file manually in Parrot. The probe keeps the export in memory and leaves any pending transfer for Parrot to process.
+After installation, approve the separate pairing transfer prompt. The probe uses the trusted USB pairing record from usbmuxd or the readable macOS Lockdown cache. For a new USB trust relationship, open the unlocked iPhone in Finder and approve **Trust** on the Mac and iPhone before retrying. It uses the USB remote-pairing service to generate a remote record for Parrot and transfers it over House Arrest. The probe enables Wi-Fi connections and debugging if needed and restores changed settings if the transfer fails. If remote pairing is unavailable, retry the USB handoff or import a remote pairing file manually in Parrot. The probe keeps the export in memory and leaves any pending transfer for Parrot to process.
 
 Open Parrot on the iPhone to import the file. If a different record is already saved, choose **Use** or **Keep current**. If the container is unavailable, finish with Parrot’s manual pairing importer.
 
@@ -88,15 +88,25 @@ Test trusted-device and SMS sign-in with your own account on each intended macOS
 ## Mac app installer and renewal
 
 Use **Install on iPhone…** in the main window or the File menu. Connect an
-unlocked iPhone over USB and trust the Mac when prompted. Choose the iPhone if
-several are connected. Sign in, then select a verification method if Apple asks.
-By default, setup transfers the pairing file and enables Wi-Fi debugging.
+unlocked iPhone over USB or use a paired iPhone on the same Wi-Fi. Parrot prefers
+USB when choosing a phone for a new install. Enable **Show this iPhone when on Wi-Fi**
+in Finder if wireless discovery is off. Sign in, then select a verification method
+if Apple asks. The optional pairing handoff requires USB because it uses the USB
+remote-pairing service and enables Wi-Fi connections and debugging.
 Open Parrot on the iPhone to finish pairing. iOS may require you to enable
 Developer Mode and trust your Apple ID before you can open it.
 
+For direct installation, open **Connect over Wi-Fi or VPN…** and save an IP
+address or hostname. Trust this Mac on the iPhone over USB first. Parrot reads
+the Mac’s existing pairing record through usbmuxd and connects directly to
+Lockdown on TCP 62078 and to the service ports it returns. The address must
+reach those ports on the iPhone. If iOS withholds the device identifier before
+authentication, install once over USB or same-network Wi-Fi so a later renewal
+can identify the pairing record from the saved provisioning profile.
+
 The **Remember for automatic renewal** checkbox saves the Apple ID and password
 in this Mac’s Keychain. Parrot checks expiry while the Mac app is running and
-starts checking over USB 48 hours before expiry. Disconnected phones do not
+starts checking 48 hours before expiry using USB, same-network Wi-Fi or the address saved for that iPhone. Disconnected phones do not
 consume an Apple sign-in attempt. The budget covers all phones enrolled with
 the same Apple account, including phones enrolled under different aliases.
 Parrot allows one automatic retry after a known transient provisioning result
@@ -122,7 +132,7 @@ release script builds universal helpers and requires Rust targets
 `aarch64-apple-darwin` and `x86_64-apple-darwin` on the build machine.
 
 The installer starts the probe with `--json`. The first stdin line is a
-`start` object containing `email`, `password`, and optional `stage_pairing`,
+`start` object containing `email`, `password`, and optional `stage_pairing`, `address`,
 `automatic`, `target`, `previous_expiry`, `account_key` and `reconcile` fields.
 Automatic jobs require a target, the last installed expiry in Unix seconds
 and the opaque account key from the last successful sign-in. A target contains opaque `device` and `scope`

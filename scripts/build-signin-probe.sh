@@ -232,6 +232,49 @@ replace(idevice / "usbmuxd/mod.rs", 'debug!("Read from muxer: {}", crate::pretty
         'debug!("Read response from muxer");')
 replace(idevice / "remote_pairing/rp_pairing_file.rs", 'debug!("Read dictionary for rppairingfile: {p:#?}");',
         'debug!("Read remote pairing record");')
+# A network peer can send Lockdown frames before its identity is verified.
+replace(idevice / "lib.rs",
+        "            let len = u32::from_be_bytes(buf);\n            let mut buf = vec![0; len as usize];",
+        """            let len = u32::from_be_bytes(buf);
+            if self.label == "Parrot Installer (network)" && len > 16 * 1024 * 1024 {
+                return Err(IdeviceError::UnexpectedResponse("device plist exceeds 16 MiB".into()));
+            }
+            let mut buf = vec![0; len as usize];""")
+# Network connections can cross untrusted links. Authenticate the peer against the device
+# certificate from the local pairing record and verify handshake signatures.
+replace(idevice / "lib.rs",
+        "let config = sni::create_client_config(pairing_file)?;",
+        'let config = sni::create_client_config(pairing_file, self.label == "Parrot Installer (network)")?;')
+sni = idevice / "sni.rs"
+replace(sni, "    inner: Arc<WebPkiServerVerifier>,",
+        "    inner: Arc<WebPkiServerVerifier>,\n    pinned: Option<CertificateDer<'static>>,")
+replace(sni, "        Self { inner }", "        Self { inner, pinned: None }")
+replace(sni, "        _end_entity: &CertificateDer<'_>,", "        end_entity: &CertificateDer<'_>,")
+replace(sni, "        Ok(ServerCertVerified::assertion())",
+        """        if self.pinned.as_ref().is_some_and(|cert| cert != end_entity) {
+            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure));
+        }
+        Ok(ServerCertVerified::assertion())""")
+for version in (12, 13):
+    start = f"    fn verify_tls{version}_signature("
+    path = sni.read_text()
+    offset = path.index(start)
+    end = path.index("    }", offset)
+    block = path[offset:end]
+    replace(sni, block, block.replace("_message", "message").replace("_cert", "cert").replace("_dss", "dss")
+        .replace("        Ok(HandshakeSignatureValid::assertion())", f"""        if self.pinned.is_some() {{
+            let algorithms = &rustls::crypto::CryptoProvider::get_default().unwrap().signature_verification_algorithms;
+            return rustls::crypto::verify_tls{version}_signature(message, cert, dss, algorithms);
+        }}
+        Ok(HandshakeSignatureValid::assertion())"""))
+replace(sni, "pub fn create_client_config(pairing_file: &PairingFile)",
+        "pub fn create_client_config(pairing_file: &PairingFile, verify_peer: bool)")
+replace(sni, "let verifier = Arc::new(NoServerNameVerification::new(inner));",
+        """let mut verifier = NoServerNameVerification::new(inner);
+    if verify_peer {
+        verifier.pinned = Some(pairing_file.device_certificate.clone());
+    }
+    let verifier = Arc::new(verifier);""")
 # Lockdown may return either spelling even in builds without the pair feature.
 replace(idevice / "lib.rs",
         '            #[cfg(feature = "pair")]\n            "PasswordProtected" => Some(Self::PasswordProtected),',
