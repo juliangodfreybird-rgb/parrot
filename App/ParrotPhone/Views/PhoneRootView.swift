@@ -127,6 +127,9 @@ struct PhoneRootView: View {
             // With no home indicator, remove the roughly 24 pt of extra space seen on SE.
             let insetFraction = min(34, max(0, rootInsets.bottom)) / 34
             height += -4 + 24 * insetFraction
+        } else if session.hasPlayback {
+            // Calibrated on iPhone 17 and SE: matches the gap above the status row to the 12 pt below it.
+            height -= 10
         }
         #if DEBUG
         height += Self.debugCollapsedAdjust
