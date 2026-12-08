@@ -6,6 +6,8 @@ struct FloatingJoystick: View {
     @Binding var expanded: Bool
     let sizing: Sizing
     @State private var thumb = CGSize.zero
+    @GestureState private var dragging = false
+    @Namespace private var padSpace
 
     nonisolated static let regularDiameter: CGFloat = 128
     nonisolated static let expandedDiameter: CGFloat = 230
@@ -115,25 +117,32 @@ struct FloatingJoystick: View {
                 .offset(x: thumb.width * travel, y: thumb.height * travel)
         }
         .frame(width: diameter, height: diameter)
-        .contentShape(Circle())
-        .gesture(DragGesture(minimumDistance: 0)
+        .coordinateSpace(name: padSpace)
+        .contentShape(.interaction, Circle())
+        .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(padSpace))
+            .updating($dragging) { _, active, _ in active = true }
             .onChanged { value in
-                guard radius > 0 else { return }
+                guard travel > 0, session.canTrackStick else { return }
                 let dx = value.location.x - radius
                 let dy = value.location.y - radius
-                let magnitude = JoystickMath.magnitude(dx: dx, dy: dy, radius: radius)
-                let length = max(0.001, hypot(dx, dy))
-                thumb = CGSize(width: dx / length * magnitude, height: dy / length * magnitude)
+                let magnitude = JoystickMath.magnitude(dx: dx, dy: dy, radius: travel)
+                let scale = max(travel, hypot(dx, dy))
+                thumb = CGSize(width: dx / scale, height: dy / scale)
                 session.setStick(heading: JoystickMath.heading(dx: dx, dy: dy), magnitude: magnitude)
             }
-            .onEnded { _ in
-                if !session.isLocked { withAnimation(.spring) { thumb = .zero } }
-                session.releaseStick()
-            })
-        .allowsHitTesting(session.canMoveStick)
-        .opacity(session.canMoveStick ? 1 : 0.45)
+            .onEnded { _ in releaseStick() })
+        .onChange(of: dragging) { _, active in
+            if !active, session.magnitude > 0 { releaseStick() }
+        }
+        .allowsHitTesting(session.canTrackStick)
+        .opacity(session.canTrackStick ? 1 : 0.45)
         .accessibilityLabel("Joystick")
-        .disabled(!session.canMoveStick)
+        .disabled(!session.canTrackStick)
+    }
+
+    private func releaseStick() {
+        if !session.isLocked { withAnimation(.spring) { thumb = .zero } }
+        session.releaseStick()
     }
 
     private var expandButton: some View {

@@ -394,6 +394,7 @@ final class PhoneSession {
     @ObservationIgnored private var candidateStartSpot: Coordinate?
     @ObservationIgnored private var keepAliveID: UUID?
     private var pendingCommands = 0
+    private var stickCommandInFlight = false
     /// True while a start/stop/restore command is queued or running; Start buttons stay disabled.
     var isRunningCommand: Bool { pendingCommands > 0 }
     // Input gate supplied by the view. Visibility belongs to the user's preference.
@@ -868,8 +869,17 @@ final class PhoneSession {
 
     // MARK: Joystick
 
+    private var stickInputAvailable: Bool {
+        joystickActive && isConnected && isFaking && !isLocationUncertain && !hasPlayback && goHomePhase == .idle
+    }
+
     var canMoveStick: Bool {
-        joystickActive && isConnected && isFaking && !isLocationUncertain && !hasPlayback && goHomePhase == .idle && pendingCommands == 0
+        stickInputAvailable && pendingCommands == 0
+    }
+
+    var canTrackStick: Bool {
+        // The stick's own location write must not disable its gesture.
+        stickInputAvailable && pendingCommands == (stickCommandInFlight ? 1 : 0)
     }
 
     func setJoystickActive(_ active: Bool) {
@@ -878,7 +888,7 @@ final class PhoneSession {
     }
 
     func setStick(heading: Double, magnitude: Double) {
-        guard canMoveStick else { return }
+        guard canTrackStick else { return }
         self.heading = heading
         self.magnitude = magnitude
         if magnitude > JoystickMath.deadZone { startMoveLoop() }
@@ -906,6 +916,8 @@ final class PhoneSession {
         }
         if actualSpeed < 0.05 && speed == 0 { actualSpeed = 0 }
         let position = current.moved(meters: (before + actualSpeed) / 2 * dt, heading: heading)
+        stickCommandInFlight = true
+        defer { stickCommandInFlight = false }
         await withCommand {
             do throws(ParrotError) {
                 _ = try await service.setLocation(position, udid: PhoneLocationService.udid)

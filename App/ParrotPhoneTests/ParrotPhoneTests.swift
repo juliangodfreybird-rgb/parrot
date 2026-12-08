@@ -214,6 +214,27 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(JoystickMath.magnitude(dx: 300, dy: 400, radius: 100) == 1)
         #expect(abs(JoystickMath.magnitude(dx: 30, dy: 40, radius: 100) - 0.5) < 1e-9)
     }
+    @Test(arguments: [128.0, 230.0])
+    func deflectionTracksAroundAndBeyondRim(diameter: Double) {
+        let padRadius = diameter / 2
+        let travel = padRadius - min(42, diameter * 0.4) / 2
+        #expect(JoystickMath.magnitude(dx: 0, dy: 0, radius: travel) == 0)
+        #expect(JoystickMath.magnitude(dx: travel, dy: 0, radius: travel) == 1)
+
+        var previousHeading = 355.0
+        for degrees in stride(from: 0.0, through: 360.0, by: 5.0) {
+            let radians = degrees * .pi / 180
+            let distance = padRadius + (degrees.truncatingRemainder(dividingBy: 10) == 0 ? 0 : 12)
+            let dx = distance * sin(radians)
+            let dy = -distance * cos(radians)
+            let heading = JoystickMath.heading(dx: dx, dy: dy)
+            let step = (heading - previousHeading + 360).truncatingRemainder(dividingBy: 360)
+            #expect(JoystickMath.magnitude(dx: dx, dy: dy, radius: travel) == 1)
+            #expect(abs(step - 5) < 1e-9)
+            previousHeading = heading
+        }
+    }
+
     @Test(arguments: [52.0, 64.0, 115.0])
     func radiusScalesDeflectionAndSpeed(radius: Double) {
         let half = JoystickMath.magnitude(dx: radius * 0.3, dy: radius * 0.4, radius: radius)
@@ -284,6 +305,32 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         m.releaseStick()
         #expect(m.current!.latitude > spot.latitude)
         #expect(control.setCount >= 2)
+    }
+
+    @Test @MainActor func stickTracksDuringItsLocationWrite() async {
+        let control = ControlledLocation()
+        let model = PhoneSession(control: control,
+                                 startSpots: StartSpotStore(locator: FakeLocator(), defaults: makeDefaults()),
+                                 settings: AppSettings(defaults: makeDefaults()), planner: SlowPlanner())
+        await model.teleport(to: spot, name: nil)
+        model.setJoystickActive(true)
+        model.setStick(heading: 0, magnitude: 1)
+        let write = Suspension()
+        control.write = write
+
+        let tick = Task { await model.tick() }
+        await write.waitForEntry()
+        #expect(model.isRunningCommand)
+        #expect(model.canTrackStick)
+        model.setStick(heading: 90, magnitude: 0.5)
+        #expect(model.heading == 90 && model.magnitude == 0.5)
+
+        model.setJoystickActive(false)
+        #expect(!model.canTrackStick)
+        model.setStick(heading: 180, magnitude: 1)
+        #expect(model.magnitude == 0)
+        write.resume()
+        await tick.value
     }
 
     @Test @MainActor func backgroundCancelsTickLoopAndUnlocksStick() async throws {

@@ -10,7 +10,7 @@ enum JoystickMath {
         return deg < 0 ? deg + 360 : deg
     }
 
-    /// Stick deflection 0...1 (clamped to the pad radius).
+    /// Stick deflection 0...1 (clamped to the knob’s travel radius).
     static func magnitude(dx: Double, dy: Double, radius: Double) -> Double {
         guard radius > 0 else { return 0 }
         return min(1, (dx * dx + dy * dy).squareRoot() / radius)
