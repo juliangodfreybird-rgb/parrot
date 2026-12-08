@@ -1,9 +1,24 @@
 #if !targetEnvironment(simulator)
 import Darwin
 import Foundation
+import Network
+import os
 
 enum LoopbackEndpoint {
     private static let address = "10.7.0.1"
+    private static let onWiFi = OSAllocatedUnfairLock(initialState: false)
+    private static let wifiMonitor: NWPathMonitor = {
+        let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
+        monitor.pathUpdateHandler = { path in
+            onWiFi.withLock { $0 = path.status == .satisfied && path.usesInterfaceType(.wifi) }
+        }
+        monitor.start(queue: DispatchQueue(label: "app.parrot.wifi-monitor"))
+        return monitor
+    }()
+
+    static func startWiFiMonitoring() {
+        _ = wifiMonitor
+    }
 
     static func withAddress<Result>(
         port: UInt16,
@@ -23,8 +38,9 @@ enum LoopbackEndpoint {
 
     static func checkConnection(port: UInt16) throws(DeviceLinkError) {
         func failure(_ detail: String, code: Int32 = 0) -> DeviceLinkError {
-            ParrotLog.write(.connection, "VPN TCP: \(detail)", level: .error)
-            return DeviceLinkError.vpnProbeFailure(errno: code)
+            let onWiFi = Self.onWiFi.withLock { $0 }
+            ParrotLog.write(.connection, "VPN TCP: \(detail), onWiFi=\(onWiFi)", level: .error)
+            return DeviceLinkError.vpnProbeFailure(errno: code, onWiFi: onWiFi)
         }
 
         let socket = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)

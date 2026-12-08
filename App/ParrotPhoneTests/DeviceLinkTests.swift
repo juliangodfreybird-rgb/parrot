@@ -290,11 +290,16 @@ private struct ResendClock: Sendable {
         #expect(!DeviceLinkError.needsVPN.shouldRetryLocationCommand(hasPairing: true, alreadyRetried: false))
     }
 
-    @Test func vpnProbeFailureMessages() {
-        #expect(DeviceLinkError.vpnProbeFailure(errno: ECONNREFUSED).status.message ==
-                "LocalDevVPN isn't connected. If another VPN is on, turn it off, then turn on LocalDevVPN.")
-        #expect(DeviceLinkError.vpnProbeFailure(errno: ETIMEDOUT).status.message ==
-                "Turn on LocalDevVPN and try connecting again.")
+    @Test(arguments: [
+        (ECONNREFUSED, false, "You're not on Wi-Fi. Turn on Airplane Mode for a moment, keep LocalDevVPN on, then connect again."),
+        (ECONNREFUSED, true, "LocalDevVPN isn't connected. If another VPN is on, turn it off, then turn on LocalDevVPN."),
+        (ETIMEDOUT, false, "Turn on LocalDevVPN and try connecting again."),
+        (ETIMEDOUT, true, "Turn on LocalDevVPN and try connecting again."),
+    ])
+    func vpnProbeFailureMessages(code: Int32, onWiFi: Bool, message: String) {
+        let error = DeviceLinkError.vpnProbeFailure(errno: code, onWiFi: onWiFi)
+        #expect(error.localizedDescription == message)
+        #expect(error.status.message == message)
     }
 
     @Test func reconnectsAndRetriesTheLocationCommandOnce() async throws {

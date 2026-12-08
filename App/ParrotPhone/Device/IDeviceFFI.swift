@@ -12,6 +12,10 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
     private var simulation: OpaquePointer?
     private var pairingForMount: PairingFile?
 
+    init() {
+        LoopbackEndpoint.startWiFiMonitoring()
+    }
+
     func connect(pairing: PairingFile) throws(DeviceLinkError) {
         guard !pairing.data.isEmpty else { throw .needsPairing }
         idevice_set_global_timeout(8)

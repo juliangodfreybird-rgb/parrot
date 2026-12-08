@@ -29,7 +29,7 @@ enum DeviceLinkStatus: Equatable, Sendable {
 enum DeviceLinkError: LocalizedError, Equatable, Sendable {
     case disconnected
     case needsVPN
-    case vpnConnectionRefused
+    case vpnConnectionRefused(onWiFi: Bool)
     case needsPairing
     case needsDeveloperMode
     case imageUnavailable
@@ -41,7 +41,8 @@ enum DeviceLinkError: LocalizedError, Equatable, Sendable {
         switch self {
         case .disconnected: "Connect to this iPhone in Setup first."
         case .needsVPN: "Turn on LocalDevVPN and try connecting again."
-        case .vpnConnectionRefused: "LocalDevVPN isn't connected. If another VPN is on, turn it off, then turn on LocalDevVPN."
+        case .vpnConnectionRefused(onWiFi: false): "You're not on Wi-Fi. Turn on Airplane Mode for a moment, keep LocalDevVPN on, then connect again."
+        case .vpnConnectionRefused(onWiFi: true): "LocalDevVPN isn't connected. If another VPN is on, turn it off, then turn on LocalDevVPN."
         case .needsPairing: "Import a valid pairing file for this iPhone in Setup."
         case .needsDeveloperMode: "Turn on Developer Mode in Settings > Privacy & Security, restart this iPhone, then reconnect."
         case .imageUnavailable: "Parrot couldn’t mount the developer disk image. Prepare this iPhone for development in Xcode on your Mac, then reconnect."
@@ -51,8 +52,8 @@ enum DeviceLinkError: LocalizedError, Equatable, Sendable {
         }
     }
 
-    static func vpnProbeFailure(errno: Int32) -> Self {
-        errno == ECONNREFUSED ? .vpnConnectionRefused : .needsVPN
+    static func vpnProbeFailure(errno: Int32, onWiFi: Bool) -> Self {
+        errno == ECONNREFUSED ? .vpnConnectionRefused(onWiFi: onWiFi) : .needsVPN
     }
 
     func shouldRetryLocationCommand(hasPairing: Bool, alreadyRetried: Bool) -> Bool {
