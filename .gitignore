@@ -12,3 +12,8 @@ build/
 .codex-temp/
 dist/
 build/release/
+
+# Standalone installer probe
+/installer/build/
+/installer/signin-probe/target/
+/installer/anisette-helper/.build/

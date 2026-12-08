@@ -1,0 +1,13 @@
+{
+  "pins" : [
+    {
+      "identity" : "macanisette",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/SideStore/MacAnisette.git",
+      "state" : {
+        "revision" : "a27e20fb91828b7daaaf954d2549d98d7f410cc7"
+      }
+    }
+  ],
+  "version" : 2
+}
