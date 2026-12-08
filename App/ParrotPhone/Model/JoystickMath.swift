@@ -20,12 +20,25 @@ enum JoystickMath {
         min(max(speed, mode.speedRange.lowerBound), mode.speedRange.upperBound)
     }
 
+    static func speedRange(mode: TravelMode, turbo: Bool) -> ClosedRange<Double> {
+        guard turbo else { return mode.speedRange }
+        let topSpeed = 4.4704 // 10 mph in meters per second.
+        return min(mode.speedRange.lowerBound, topSpeed)...topSpeed
+    }
+
+    static func normalSliderFraction(mode: TravelMode, turboFraction: Double) -> Double {
+        let selectedSpeed = speed(mode: mode, magnitude: 1, sliderFraction: turboFraction, turbo: true)
+        let range = mode.speedRange
+        return (clamp(selectedSpeed, mode: mode) - range.lowerBound) / (range.upperBound - range.lowerBound)
+    }
+
     /// Meters/second. Automatic: distance picks speed inside the mode's range.
     /// With `sliderFraction` (Advanced): the slider picks the speed; the stick only needs to be pushed.
-    static func speed(mode: TravelMode, magnitude: Double, sliderFraction: Double? = nil) -> Double {
+    static func speed(mode: TravelMode, magnitude: Double, sliderFraction: Double? = nil,
+                      turbo: Bool = false) -> Double {
         guard magnitude > deadZone else { return 0 }
-        let r = mode.speedRange
+        let r = speedRange(mode: mode, turbo: turbo)
         let f = sliderFraction.map { min(max($0, 0), 1) } ?? min(max((magnitude - deadZone) / (1 - deadZone), 0), 1)
-        return clamp(r.lowerBound + (r.upperBound - r.lowerBound) * f, mode: mode)
+        return min(r.upperBound, r.lowerBound + (r.upperBound - r.lowerBound) * f)
     }
 }

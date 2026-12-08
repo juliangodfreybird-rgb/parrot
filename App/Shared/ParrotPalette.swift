@@ -34,6 +34,8 @@ enum ParrotPalette {
     static let signalVeryWeak = Color(red: 0.81, green: 0.25, blue: 0.30)
 
     // Joystick
+    /// Parrot's logo orange (#D63E27)
+    static let parrotOrange = Color(red: 0xD6/255, green: 0x3E/255, blue: 0x27/255)
     static let joystickRGB = (red: 0.42, green: 0.74, blue: 0.98)
     static let joystickPressedRGB = (red: 0.27, green: 0.60, blue: 0.90)
     static let joystick = Color(red: joystickRGB.red, green: joystickRGB.green, blue: joystickRGB.blue)

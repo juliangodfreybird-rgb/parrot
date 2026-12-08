@@ -260,6 +260,40 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         #expect(JoystickMath.clamp(99, mode: .walk) == 1.6)
         #expect(JoystickMath.clamp(0, mode: .drive) == 5)
     }
+
+    @Test func turboRangeAndFullDeflection() {
+        for mode in TravelMode.allCases {
+            let range = JoystickMath.speedRange(mode: mode, turbo: true)
+            #expect(range.upperBound == 4.4704)
+            #expect(JoystickMath.speedRange(mode: mode, turbo: false) == mode.speedRange)
+            #expect(JoystickMath.speed(mode: mode, magnitude: 1, sliderFraction: 1, turbo: true) == 4.4704)
+
+            let selected = range.lowerBound + (range.upperBound - range.lowerBound) * 0.25
+            let full = JoystickMath.magnitude(dx: 30, dy: 40, radius: 50)
+            #expect(JoystickMath.speed(mode: mode, magnitude: full, sliderFraction: 0.25, turbo: true) == selected)
+        }
+    }
+
+    @Test(arguments: [0.1, 0.75])
+    @MainActor func disablingTurboRemapsSelectedSpeed(fraction: Double) async {
+        let (model, _, _) = makeSession()
+        model.settings.advancedControls = true
+        await model.teleport(to: spot)
+        model.setJoystickActive(true)
+        defer { model.setJoystickActive(false) }
+        model.joystickTurbo = true
+        model.sliderFraction = fraction
+        model.setStick(heading: 0, magnitude: 1)
+
+        let selected = model.currentSpeed
+        let limit = model.mode.speedRange.upperBound
+        #expect((selected > limit) == (fraction == 0.75))
+
+        model.joystickTurbo = false
+        #expect(abs(model.currentSpeed - min(selected, limit)) < 1e-9)
+        if selected > limit { #expect(model.sliderFraction == 1) }
+    }
+
     @Test @MainActor func sessionTransitionsLeaveJoystickInactive() async throws {
         let defaults = makeDefaults()
         let (model, _, _) = makeSession(defaults: defaults)

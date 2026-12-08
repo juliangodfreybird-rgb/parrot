@@ -32,6 +32,7 @@ struct PhoneRootView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("joystickVisible") private var joystickVisible = false
     @AppStorage("joystickExpanded") private var joystickExpanded = false
+    @AppStorage("joystickTurbo") private var joystickTurbo = false
     @Namespace private var tabSelection
     @State private var tab = PhoneTab.teleport
     @State private var sheetSize = SheetSize.collapsed
@@ -200,7 +201,7 @@ struct PhoneRootView: View {
 
     @ViewBuilder private var joystickOverlay: some View {
         if let sizing = joystickSizing {
-            FloatingJoystick(session: session, expanded: $joystickExpanded, sizing: sizing)
+            FloatingJoystick(session: session, expanded: $joystickExpanded, turbo: $joystickTurbo, sizing: sizing)
                 .padding(.leading, 16)
                 .padding(.bottom, max(0, joystickCoveredBottom - rootInsets.bottom) + joystickBottomMargin)
         }
@@ -250,6 +251,9 @@ struct PhoneRootView: View {
                                 .presentationDetents([.medium, .large])
                         }
                     }
+            }
+            .onChange(of: joystickTurbo, initial: true) { _, enabled in
+                session.joystickTurbo = enabled
             }
             .onChange(of: joystickInputActive, initial: true) { _, active in
                 session.setJoystickActive(active)

@@ -382,6 +382,13 @@ final class PhoneSession {
 
     var mode: TravelMode = .walk
     var sliderFraction = 0.5
+    var joystickTurbo = false {
+        didSet {
+            guard oldValue, !joystickTurbo else { return }
+            sliderFraction = JoystickMath.normalSliderFraction(mode: mode, turboFraction: sliderFraction)
+            actualSpeed = min(actualSpeed, mode.speedRange.upperBound)
+        }
+    }
     private(set) var isLocked = false
     private(set) var heading = 0.0
     private(set) var magnitude = 0.0
@@ -492,7 +499,8 @@ final class PhoneSession {
     }
     var currentSpeed: Double {
         JoystickMath.speed(mode: mode, magnitude: magnitude,
-                           sliderFraction: settings.advancedControls ? sliderFraction : nil)
+                           sliderFraction: settings.advancedControls ? sliderFraction : nil,
+                           turbo: settings.advancedControls && joystickTurbo)
     }
     var homeETAText: String { pendingRoute.map { formatDuration($0.expectedDuration) } ?? "" }
     var homeDistanceText: String { pendingRoute.map { settings.unit.formatDistance(meters: $0.distanceMeters) } ?? "" }

@@ -4,6 +4,7 @@ import SwiftUI
 struct FloatingJoystick: View {
     @Bindable var session: PhoneSession
     @Binding var expanded: Bool
+    @Binding var turbo: Bool
     let sizing: Sizing
     @State private var thumb = CGSize.zero
     @GestureState private var dragging = false
@@ -76,13 +77,28 @@ struct FloatingJoystick: View {
             .buttonStyle(.plain)
             .foregroundStyle(ParrotPalette.accent)
             if sizing.showsSpeedSlider {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: compact ? 0 : 4) {
                     if !compact {
                         Text(session.settings.unit.format(metersPerSecond: session.currentSpeed))
                             .font(.caption.monospacedDigit())
                             .lineLimit(1)
                     }
                     Slider(value: $session.sliderFraction) { Text("Speed") }
+                        .tint(turbo ? ParrotPalette.parrotOrange : nil)
+                        .frame(height: compact ? 24 : nil)
+                    Button { turbo.toggle() } label: {
+                        Label("Turbo", systemImage: turbo ? "checkmark.square.fill" : "square")
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .frame(width: 86, height: compact ? 16 : 24, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(turbo ? ParrotPalette.parrotOrange : Color.primary)
+                    .accessibilityLabel("Turbo")
+                    .accessibilityValue(turbo ? "On" : "Off")
+                    .accessibilityHint("Raises joystick top speed to 10 mph")
                 }
                 .frame(width: 86)
             }
