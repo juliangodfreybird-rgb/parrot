@@ -128,8 +128,8 @@ struct PhoneRootView: View {
             let insetFraction = min(34, max(0, rootInsets.bottom)) / 34
             height += -4 + 24 * insetFraction
         } else if session.hasPlayback {
-            // Calibrated on iPhone 17 and SE: matches the gap above the status row to the 12 pt below it.
-            height -= 10
+            // Calibrated on iPhone 17 by pixel measurement: gap from sheet top to the buttons equals the gap below them.
+            height -= 16
         }
         #if DEBUG
         height += Self.debugCollapsedAdjust
