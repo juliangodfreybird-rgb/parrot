@@ -1,11 +1,12 @@
 import AVFoundation
 import CoreLocation
 import Foundation
+import UIKit
 import UserNotifications
 
 @MainActor
 protocol KeepAliveRuntime: AnyObject {
-    func start(wake: @escaping @MainActor () -> Void, interrupted: @escaping @MainActor () -> Void)
+    func start(wake: @escaping @MainActor () -> Void)
     func stop()
     func requestNotifications()
     func scheduleInterruptionNotification(after seconds: TimeInterval?)
@@ -54,8 +55,6 @@ final class KeepAlive {
         }
         runtime.start(wake: { [weak self] in
             self?.wake(session: id)
-        }, interrupted: { [weak self] in
-            self?.interrupt(session: id)
         })
         refreshWatchdog()
         timer = Task { [weak self, interval] in
@@ -151,6 +150,19 @@ final class KeepAlive {
     }
 }
 
+enum KeepAliveAudioInterruptionAction: Equatable {
+    case keepResending
+    case resumeAudio
+
+    static func forType(_ type: UInt) -> Self? {
+        switch AVAudioSession.InterruptionType(rawValue: type) {
+        case .began: .keepResending
+        case .ended: .resumeAudio
+        default: nil
+        }
+    }
+}
+
 @MainActor
 private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocationManagerDelegate, UNUserNotificationCenterDelegate {
     private let notifications = UNUserNotificationCenter.current()
@@ -160,7 +172,6 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
     private var audioIsActive = false
     private var audioObservers: [any NSObjectProtocol] = []
     private var wake: (@MainActor () -> Void)?
-    private var interrupted: (@MainActor () -> Void)?
 
     func requestNotifications() {
         notifications.delegate = self
@@ -178,9 +189,8 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
         [.banner, .list]
     }
 
-    func start(wake: @escaping @MainActor () -> Void, interrupted: @escaping @MainActor () -> Void) {
+    func start(wake: @escaping @MainActor () -> Void) {
         self.wake = wake
-        self.interrupted = interrupted
 
         let manager = CLLocationManager()
         self.manager = manager
@@ -192,37 +202,71 @@ private final class SystemKeepAliveRuntime: NSObject, KeepAliveRuntime, CLLocati
         updateLocationAuthorization(manager)
 
         let audio = AVAudioSession.sharedInstance()
-        do {
-            let player = try AVAudioPlayer(data: Self.silentWave())
-            player.numberOfLoops = -1
-            try audio.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try audio.setActive(true)
-            audioIsActive = true
-            self.player = player
-            let playing = player.play()
-            ParrotLog.write(.keepalive, "Keep-alive audio playing: \(playing)", level: playing ? .info : .error)
-        } catch {
-            ParrotLog.write(.keepalive, "Audio session start failed: \(ParrotLog.errorCode(error))", level: .error)
-        }
+        startAudio(reason: "start")
 
         let center = NotificationCenter.default
         audioObservers = [
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: audio, queue: .main) { [weak self] event in
-                guard let type = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
-                ParrotLog.write(.keepalive, "Audio session interruption type \(type)", level: .warning)
-                guard type == AVAudioSession.InterruptionType.began.rawValue else { return }
-                MainActor.assumeIsolated { self?.interrupted?() }
+                guard let type = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let action = KeepAliveAudioInterruptionAction.forType(type) else { return }
+                MainActor.assumeIsolated {
+                    guard let self, self.wake != nil else { return }
+                    switch action {
+                    case .keepResending:
+                        ParrotLog.write(.keepalive, "Audio session interruption began")
+                        self.audioIsActive = false
+                    case .resumeAudio:
+                        ParrotLog.write(.keepalive, "Audio session interruption ended")
+                        self.startAudio(reason: "interruption ended")
+                    }
+                }
             },
             center.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: audio, queue: .main) { [weak self] _ in
-                ParrotLog.write(.keepalive, "Audio media services lost", level: .warning)
-                MainActor.assumeIsolated { self?.interrupted?() }
+                MainActor.assumeIsolated {
+                    guard let self, self.wake != nil else { return }
+                    ParrotLog.write(.keepalive, "Audio media services lost", level: .warning)
+                    self.audioIsActive = false
+                    self.player = nil
+                }
+            },
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: audio, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.wake != nil else { return }
+                    self.audioIsActive = false
+                    self.player = nil
+                    self.startAudio(reason: "media services reset")
+                }
+            },
+            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.wake != nil, !self.audioIsActive || self.player?.isPlaying != true else { return }
+                    self.startAudio(reason: "app became active")
+                }
             },
         ]
     }
 
+    private func startAudio(reason: String) {
+        let audio = AVAudioSession.sharedInstance()
+        do {
+            if player == nil {
+                let player = try AVAudioPlayer(data: Self.silentWave())
+                player.numberOfLoops = -1
+                self.player = player
+            }
+            try audio.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try audio.setActive(true)
+            audioIsActive = true
+            let playing = player?.play() == true
+            ParrotLog.write(.keepalive, "Keep-alive audio \(reason), playing: \(playing)",
+                            level: playing ? .info : .error)
+        } catch {
+            ParrotLog.write(.keepalive, "Keep-alive audio \(reason) failed: \(ParrotLog.errorCode(error))", level: .error)
+        }
+    }
+
     func stop() {
         wake = nil
-        interrupted = nil
         manager?.stopUpdatingLocation()
         manager?.allowsBackgroundLocationUpdates = false
         manager?.delegate = nil

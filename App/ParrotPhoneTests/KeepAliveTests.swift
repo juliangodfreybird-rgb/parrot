@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import ParrotCore
 import Testing
@@ -11,18 +12,15 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
     var immediateNotifications = 0
     var pendingDelay: TimeInterval?
     var wake: (@MainActor () -> Void)?
-    var interruption: (@MainActor () -> Void)?
 
-    func start(wake: @escaping @MainActor () -> Void, interrupted: @escaping @MainActor () -> Void) {
+    func start(wake: @escaping @MainActor () -> Void) {
         starts += 1
         self.wake = wake
-        interruption = interrupted
     }
 
     func stop() {
         stops += 1
         wake = nil
-        interruption = nil
     }
 
     func requestNotifications() { permissions += 1 }
@@ -108,9 +106,10 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         #expect(runtime.wake == nil && locator.reads == 1)
     }
 
-    @Test func interruptionClearsTheSessionAfterAnInFlightTeleport() async throws {
+    @Test func missedHeartbeatClearsTheSessionAfterAnInFlightTeleport() async {
         let runtime = TestKeepAliveRuntime()
-        let keepAlive = KeepAlive(runtime: runtime)
+        var time = ContinuousClock.now
+        let keepAlive = KeepAlive(runtime: runtime, now: { time })
         let control = ControlledLocation()
         let defaults = makeDefaults()
         let locator = FakeLocator()
@@ -123,8 +122,9 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         let teleport = Task { await model.teleport(to: nearby, name: nil) }
         await write.waitForEntry()
 
-        let interrupt = try #require(runtime.interruption)
-        interrupt()
+        model.setBackgrounded(true)
+        time += .seconds(16)
+        model.setBackgrounded(false)
         for _ in 0..<10 { await Task.yield() }
         let deadline = ContinuousClock.now + .seconds(1)
         write.resume()
@@ -217,19 +217,11 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         #expect(sends == 1)
     }
 
-    @Test func audioInterruptionStopsResourcesAndPostsOnce() throws {
-        let runtime = TestKeepAliveRuntime()
-        let keepAlive = KeepAlive(runtime: runtime)
-        var interruptions = 0
-        keepAlive.start(resend: {}, interrupted: { interruptions += 1 })
-        let interrupt = try #require(runtime.interruption)
-        keepAlive.setBackgrounded(true)
-
-        interrupt()
-        interrupt()
-        #expect(interruptions == 1)
-        #expect(runtime.stops == 1 && runtime.pendingDelay == nil)
-        #expect(runtime.immediateNotifications == 1)
+    @Test func audioInterruptionPolicyKeepsResendingAndResumesOnEnd() {
+        #expect(KeepAliveAudioInterruptionAction.forType(AVAudioSession.InterruptionType.began.rawValue) == .keepResending)
+        // The end decision takes only the event type, independent of the shouldResume hint.
+        #expect(KeepAliveAudioInterruptionAction.forType(AVAudioSession.InterruptionType.ended.rawValue) == .resumeAudio)
+        #expect(KeepAliveAudioInterruptionAction.forType(UInt.max) == nil)
     }
 
     @Test func stalledForegroundResendStopsKeepAliveWithoutStartingAnotherWrite() async throws {

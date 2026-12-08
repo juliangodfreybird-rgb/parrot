@@ -1,3 +1,4 @@
+import Darwin
 import CryptoKit
 import Foundation
 import ParrotCore
@@ -282,17 +283,35 @@ private struct ResendClock: Sendable {
         #expect(ffi.calls.suffix(2) == [.location(second), .clear])
     }
 
+    @Test func locationCommandRetryPolicy() {
+        #expect(DeviceLinkError.connectionLost.shouldRetryLocationCommand(hasPairing: true, alreadyRetried: false))
+        #expect(!DeviceLinkError.connectionLost.shouldRetryLocationCommand(hasPairing: false, alreadyRetried: false))
+        #expect(!DeviceLinkError.connectionLost.shouldRetryLocationCommand(hasPairing: true, alreadyRetried: true))
+        #expect(!DeviceLinkError.needsVPN.shouldRetryLocationCommand(hasPairing: true, alreadyRetried: false))
+    }
+
+    @Test func vpnProbeFailureMessages() {
+        #expect(DeviceLinkError.vpnProbeFailure(errno: ECONNREFUSED).status.message ==
+                "LocalDevVPN isn't connected. If another VPN is on, turn it off, then turn on LocalDevVPN.")
+        #expect(DeviceLinkError.vpnProbeFailure(errno: ETIMEDOUT).status.message ==
+                "Turn on LocalDevVPN and try connecting again.")
+    }
+
     @Test func reconnectsAndRetriesTheLocationCommandOnce() async throws {
         let ffi = FakeDeviceFFI(faults: [nil, .connectionLost])
         let link = DeviceLink(ffi: ffi)
         let control = IDevicePhoneLocationControl(link: link, automaticallyResends: false)
 
         try await control.connect(pairing: pairing)
+        var statuses = await link.statuses().makeAsyncIterator()
+        #expect(await statuses.next() == .ready)
         try await control.setLocation(first)
         try await control.resendTick(at: second)
         #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 2)
         #expect(ffi.writes == [first, first, first])
         #expect(await link.status == .ready)
+        await control.disconnect()
+        #expect(await statuses.next() == .disconnected)
     }
 
     @Test func restoresAfterADropWithoutReapplyingTheFakeLocation() async throws {

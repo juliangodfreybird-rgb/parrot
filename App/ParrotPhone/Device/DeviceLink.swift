@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import ParrotCore
 
@@ -28,6 +29,7 @@ enum DeviceLinkStatus: Equatable, Sendable {
 enum DeviceLinkError: LocalizedError, Equatable, Sendable {
     case disconnected
     case needsVPN
+    case vpnConnectionRefused
     case needsPairing
     case needsDeveloperMode
     case imageUnavailable
@@ -39,6 +41,7 @@ enum DeviceLinkError: LocalizedError, Equatable, Sendable {
         switch self {
         case .disconnected: "Connect to this iPhone in Setup first."
         case .needsVPN: "Turn on LocalDevVPN and try connecting again."
+        case .vpnConnectionRefused: "LocalDevVPN isn't connected. If another VPN is on, turn it off, then turn on LocalDevVPN."
         case .needsPairing: "Import a valid pairing file for this iPhone in Setup."
         case .needsDeveloperMode: "Turn on Developer Mode in Settings > Privacy & Security, restart this iPhone, then reconnect."
         case .imageUnavailable: "Parrot couldn’t mount the developer disk image. Prepare this iPhone for development in Xcode on your Mac, then reconnect."
@@ -46,6 +49,14 @@ enum DeviceLinkError: LocalizedError, Equatable, Sendable {
         case .connectionLost: "The connection to this iPhone was lost. Check LocalDevVPN and reconnect in Setup."
         case .failure(let message): message
         }
+    }
+
+    static func vpnProbeFailure(errno: Int32) -> Self {
+        errno == ECONNREFUSED ? .vpnConnectionRefused : .needsVPN
+    }
+
+    func shouldRetryLocationCommand(hasPairing: Bool, alreadyRetried: Bool) -> Bool {
+        self == .connectionLost && hasPairing && !alreadyRetried
     }
 
     var status: DeviceLinkStatus {
@@ -81,6 +92,7 @@ actor DeviceLink {
     private var preparing = false
     private var listeners: [UUID: AsyncStream<DeviceLinkStatus>.Continuation] = [:]
     private var tunnelOpen = false
+    private var lastLocationActivity: ContinuousClock.Instant?
     private(set) var status: DeviceLinkStatus = .disconnected
 
     init(
@@ -115,13 +127,17 @@ actor DeviceLink {
     }
 
     func connect(pairing: PairingFile) async throws {
+        try await connect(pairing: pairing, recovering: false)
+    }
+
+    private func connect(pairing: PairingFile, recovering: Bool) async throws {
         try Task.checkCancellation()
         guard !preparing else { throw DDIDownloader.Failure.busy }
         preparing = true
         defer { preparing = false }
         ParrotLog.write(.connection, "Connecting with \(pairing.kind) pairing")
         closeTunnel()
-        publish(.disconnected)
+        if !recovering { publish(.disconnected) }
         do throws(DeviceLinkError) {
             try ffi.connect(pairing: pairing)
             tunnelOpen = true
@@ -129,7 +145,7 @@ actor DeviceLink {
             failConnection(error)
             throw error
         }
-        try await prepareLocationSimulation()
+        try await prepareLocationSimulation(quietly: recovering)
     }
 
     func ensureDeveloperImageMounted() async throws {
@@ -140,19 +156,21 @@ actor DeviceLink {
         guard !preparing else { throw DDIDownloader.Failure.busy }
         preparing = true
         defer { preparing = false }
-        try await prepareLocationSimulation()
+        guard status != .ready else { return }
+        try await prepareLocationSimulation(quietly: false)
     }
 
-    private func prepareLocationSimulation() async throws {
-        guard status != .ready else { return }
+    private func prepareLocationSimulation(quietly: Bool) async throws {
         do {
             guard try ffi.developerModeEnabled() else { throw DeviceLinkError.needsDeveloperMode }
             if try !ffi.developerImageMounted() {
-                try await prepareImage { fraction in await self.publishDownloadProgress(fraction) }
+                try await prepareImage { fraction in
+                    if !quietly { await self.publishDownloadProgress(fraction) }
+                }
                 let revision = await imageDownloader?.cacheRevision
                 try Task.checkCancellation()
                 guard tunnelOpen else { throw CancellationError() }
-                publish(.mountingImage)
+                if !quietly { publish(.mountingImage) }
                 do {
                     try ffi.mountDeveloperImage()
                     guard try ffi.developerImageMounted() else { throw DeviceLinkError.imageUnavailable }
@@ -162,6 +180,7 @@ actor DeviceLink {
                 }
             }
             try ffi.openLocationSimulation()
+            lastLocationActivity = .now
             publish(.ready)
         } catch {
             if tunnelOpen {
@@ -186,32 +205,62 @@ actor DeviceLink {
         publish(error.status)
     }
 
-    func setLocation(_ coordinate: Coordinate) throws {
+    func refreshLocationConnectionIfIdle(pairing: PairingFile, holding coordinate: Coordinate?) async throws {
+        guard status == .ready, let lastLocationActivity,
+              ContinuousClock.now - lastLocationActivity >= .seconds(60) else { return }
+        ParrotLog.write(.connection, "Refreshing idle location service after foregrounding")
+        if let coordinate {
+            // The service has no ping. A write of the held point checks the existing channel.
+            try await setLocation(coordinate, reconnectWith: pairing)
+        } else {
+            try await connect(pairing: pairing, recovering: true)
+        }
+    }
+
+    func setLocation(_ coordinate: Coordinate, reconnectWith pairing: PairingFile? = nil) async throws {
         try Task.checkCancellation()
         guard (-90...90).contains(coordinate.latitude),
               (-180...180).contains(coordinate.longitude) else {
             ParrotLog.write(.location, "Set location rejected: invalid coordinate", level: .error)
             throw DeviceLinkError.invalidCoordinate
         }
-        try performLocationCommand("Set location") { () throws(DeviceLinkError) in try ffi.setLocation(coordinate) }
-    }
-
-    func clear() throws {
-        try performLocationCommand("Clear location") { () throws(DeviceLinkError) in try ffi.clear() }
-    }
-
-    private func performLocationCommand(_ step: String, _ command: () throws(DeviceLinkError) -> Void) throws(DeviceLinkError) {
-        guard status == .ready else {
-            ParrotLog.write(.location, "\(step) rejected: device disconnected", level: .error)
-            throw .disconnected
+        try await performLocationCommand("Set location", pairing: pairing) { () throws(DeviceLinkError) in
+            try self.ffi.setLocation(coordinate)
         }
-        do {
-            try command()
-        } catch {
-            ParrotLog.write(.location, "\(step) failed: \(error.localizedDescription)", level: .error)
-            closeTunnel()
-            publish(error.status)
-            throw error
+    }
+
+    func clear(reconnectWith pairing: PairingFile? = nil) async throws {
+        try await performLocationCommand("Clear location", pairing: pairing) { () throws(DeviceLinkError) in
+            try self.ffi.clear()
+        }
+    }
+
+    private func performLocationCommand(
+        _ step: String, pairing: PairingFile?, _ command: () throws(DeviceLinkError) -> Void
+    ) async throws {
+        guard status == .ready, tunnelOpen, !preparing else {
+            ParrotLog.write(.location, "\(step) rejected: device disconnected", level: .error)
+            throw DeviceLinkError.disconnected
+        }
+        var alreadyRetried = false
+        while true {
+            do {
+                try command()
+                lastLocationActivity = .now
+                return
+            } catch {
+                if error.shouldRetryLocationCommand(hasPairing: pairing != nil, alreadyRetried: alreadyRetried),
+                   let pairing, !Task.isCancelled {
+                    ParrotLog.write(.connection, "Location command lost connection; attempting to reconnect", level: .warning)
+                    alreadyRetried = true
+                    try await connect(pairing: pairing, recovering: true)
+                    continue
+                }
+                ParrotLog.write(.location, "\(step) failed: \(error.localizedDescription)", level: .error)
+                closeTunnel()
+                publish(error.status)
+                throw error
+            }
         }
     }
 
@@ -228,6 +277,7 @@ actor DeviceLink {
     private func closeTunnel() {
         ffi.disconnect()
         tunnelOpen = false
+        lastLocationActivity = nil
     }
 
     private func publish(_ next: DeviceLinkStatus) {

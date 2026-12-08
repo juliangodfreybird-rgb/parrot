@@ -70,6 +70,7 @@ struct SetupView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Button("Test connection") {
+                    guard !isTesting else { return }
                     isTesting = true
                 }
                 .buttonStyle(ParrotPrimaryButtonStyle())
@@ -95,6 +96,7 @@ struct SetupView: View {
         }
         .task(id: isTesting) {
             guard isTesting else { return }
+            defer { isTesting = false }
             ParrotLog.write(.ui, "Setup connection test started")
             let revision = store.revision
             let result = await model.control.testConnection()
@@ -108,7 +110,6 @@ struct SetupView: View {
                                     level: .error)
                 }
             }
-            isTesting = false
         }
         .onChange(of: store.revision) { testResult = nil }
     }

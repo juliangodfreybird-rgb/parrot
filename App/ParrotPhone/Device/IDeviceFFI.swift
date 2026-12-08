@@ -33,7 +33,7 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
         guard let record else { throw .needsPairing }
 
         let port = try RemotePairingDiscovery(deviceID: pairing.udid).port()
-        guard LoopbackEndpoint.canConnect(port: port) else { throw .needsVPN }
+        try LoopbackEndpoint.checkConnection(port: port)
         ParrotLog.write(.connection, "Creating rppairing tunnel and RSD handshake")
         let result = LoopbackEndpoint.withAddress(port: port) { address, length in
             tunnel_create_rppairing(address, length, "Parrot", record, nil, nil, &adapter, &handshake)
@@ -50,7 +50,7 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
         defer { if let record { idevice_pairing_file_free(record) } }
         try check(parse, step: "Parse pairing record", category: .pairing, otherwise: .needsPairing)
         guard let parsedRecord = record else { throw .needsPairing }
-        guard LoopbackEndpoint.canConnect(port: UInt16(LOCKDOWN_PORT)) else { throw .needsVPN }
+        try LoopbackEndpoint.checkConnection(port: UInt16(LOCKDOWN_PORT))
 
         // In idevice 0.1.68, the provider consumes the pairing record only on success.
         var provider: OpaquePointer?

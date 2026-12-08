@@ -176,7 +176,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
 
     private func sendLocation(_ coordinate: Coordinate) async throws {
         do {
-            try await withReconnect { try await link.setLocation(coordinate) }
+            try await link.setLocation(coordinate, reconnectWith: pairing)
             current = coordinate
         } catch is CancellationError {
             throw CancellationError()
@@ -196,7 +196,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
             current = nil
             guard needsRestore else { return }
             if await link.status == .ready {
-                try await withReconnect { try await link.clear() }
+                try await link.clear(reconnectWith: pairing)
             } else {
                 guard let pairing else { throw DeviceLinkError.disconnected }
                 try await link.connect(pairing: pairing)
@@ -213,14 +213,11 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
         }
     }
 
-    private func withReconnect(_ command: () async throws -> Void) async throws {
-        do {
-            try await command()
-        } catch DeviceLinkError.connectionLost {
-            ParrotLog.write(.connection, "Location command lost connection; attempting to reconnect", level: .warning)
-            guard let pairing else { throw DeviceLinkError.connectionLost }
-            try await link.connect(pairing: pairing)
-            try await command()
+    func refreshLocationConnectionAfterBackground() async {
+        await withOperation {
+            guard !Task.isCancelled, let pairing else { return }
+            // DeviceLink publishes a failure if the idle connection cannot be recovered.
+            try? await link.refreshLocationConnectionIfIdle(pairing: pairing, holding: current)
         }
     }
 

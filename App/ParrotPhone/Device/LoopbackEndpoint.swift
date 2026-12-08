@@ -21,31 +21,33 @@ enum LoopbackEndpoint {
         }
     }
 
-    static func canConnect(port: UInt16) -> Bool {
-        func report(_ detail: String, reachable: Bool = false) -> Bool {
-            ParrotLog.write(.connection, "VPN TCP \(address):\(port): \(detail)",
-                            level: reachable ? .info : .error)
-            return reachable
+    static func checkConnection(port: UInt16) throws(DeviceLinkError) {
+        func failure(_ detail: String, code: Int32 = 0) -> DeviceLinkError {
+            ParrotLog.write(.connection, "VPN TCP: \(detail)", level: .error)
+            return DeviceLinkError.vpnProbeFailure(errno: code)
         }
 
         let socket = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard socket >= 0 else { return report("socket failed, errno \(errno)") }
+        guard socket >= 0 else { throw failure("socket failed, errno \(errno)") }
         defer { Darwin.close(socket) }
-        guard fcntl(socket, F_SETFL, O_NONBLOCK) == 0 else { return report("fcntl failed, errno \(errno)") }
+        guard fcntl(socket, F_SETFL, O_NONBLOCK) == 0 else { throw failure("fcntl failed, errno \(errno)") }
         let result = withAddress(port: port) { Darwin.connect(socket, $0, $1) }
-        if result == 0 { return report("reachable", reachable: true) }
-        guard errno == EINPROGRESS else { return report("connect failed, errno \(errno)") }
-        var descriptor = pollfd(fd: socket, events: Int16(POLLOUT), revents: 0)
-        let polled = poll(&descriptor, 1, 2_000)
-        guard polled > 0 else {
-            return report(polled == 0 ? "timed out after 2 seconds" : "poll failed, errno \(errno)")
+        if result != 0 {
+            let code = errno
+            guard code == EINPROGRESS else { throw failure("connect failed, errno \(code)", code: code) }
+            var descriptor = pollfd(fd: socket, events: Int16(POLLOUT), revents: 0)
+            let polled = poll(&descriptor, 1, 2_000)
+            guard polled > 0 else {
+                throw failure(polled == 0 ? "timed out after 2 seconds" : "poll failed, errno \(errno)")
+            }
+            var error: Int32 = 0
+            var length = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &length) == 0 else {
+                throw failure("getsockopt failed, errno \(errno)")
+            }
+            guard error == 0 else { throw failure("connect failed, SO_ERROR \(error)", code: error) }
         }
-        var error: Int32 = 0
-        var length = socklen_t(MemoryLayout<Int32>.size)
-        guard getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &length) == 0 else {
-            return report("getsockopt failed, errno \(errno)")
-        }
-        return error == 0 ? report("reachable", reachable: true) : report("connect failed, SO_ERROR \(error)")
+        ParrotLog.write(.connection, "VPN TCP: reachable")
     }
 }
 

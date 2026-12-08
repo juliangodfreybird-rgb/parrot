@@ -31,6 +31,7 @@ struct PhoneRootView: View {
     private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
 
     @Environment(\.scenePhase) private var scenePhase
+    @State private var backgroundedAt: ContinuousClock.Instant?
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("joystickVisible") private var joystickVisible = false
     @AppStorage("joystickExpanded") private var joystickExpanded = false
@@ -287,6 +288,15 @@ struct PhoneRootView: View {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 ParrotLog.write(.ui, "Scene phase: \(phase)")
                 session.setBackgrounded(phase == .background)
+                if phase == .background {
+                    backgroundedAt = .now
+                } else if phase == .active, let backgroundedAt {
+                    self.backgroundedAt = nil
+                    if ContinuousClock.now - backgroundedAt > .seconds(60),
+                       let control = session.control as? IDevicePhoneLocationControl {
+                        Task { await control.refreshLocationConnectionAfterBackground() }
+                    }
+                }
             }
             .onChange(of: session.goHomePhase) { _, phase in
                 if phase == .planning || phase == .confirming {
