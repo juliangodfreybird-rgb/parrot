@@ -214,12 +214,12 @@ func accountReservationSurvivesLostResultAndAuthRefusal(_ code: String) throws {
 }
 
 @Test func installerAddressAcceptsOnlyIPAddressesAndHostnames() {
-    for address in ["100.64.0.10", "2001:db8::1", "phone", "iphone-1.example."] {
+    for address in ["100.64.0.10", "2001:db8::1", "fe80::1%en0", "fe80::1%12", "phone", "iphone-1.example."] {
         #expect(InstallAddress.isValid(address))
     }
     for address in [
         "", " phone", "phone\n", "https://phone", "phone:62078", "100.64.0.10:62078",
-        "[2001:db8::1]", "fe80::1%en0", "phone/path", "user@phone", "-phone",
+        "[2001:db8::1]", "fe80::1%", "fe80::1%en0%1", "fe80::1%4294967296", "192.0.2.1%en0", "phone/path", "user@phone", "-phone",
         "phone-", "phone..local", "_phone.local", "999.1.2.3", "☎.local", "::1\0other",
         String(repeating: "a", count: 64),
     ] {
@@ -235,4 +235,27 @@ func accountReservationSurvivesLostResultAndAuthRefusal(_ code: String) throws {
     renewal.address = "phone.example"
     let encoded = try JSONEncoder().encode(renewal)
     #expect(try JSONDecoder().decode(InstallRenewal.self, from: encoded) == renewal)
+}
+
+@Test func installerMapsAResetToItsSpecificRecoveryMessage() throws {
+    let event = try JSONDecoder().decode(InstallEvent.self, from: Data(#"{"type":"error","code":"address_reset"}"#.utf8))
+    guard case .error(let code) = event else {
+        Issue.record("Expected an installer error")
+        return
+    }
+    #expect(InstallAddress.connectionErrorMessage(for: code) ==
+        "Your iPhone refused the connection. Make sure it's on the same Wi-Fi as this Mac (VPNs like Tailscale don't work).")
+    #expect(InstallAddress.connectionErrorMessage(for: "address_unreachable").contains("unlocked"))
+}
+
+@Test func installerDistinguishesFailedUSBPreflightFromSuccessfulDeviceDiscovery() throws {
+    var stream = InstallEventStream()
+    #expect(try stream.append(Data(("""
+        {"type":"progress","step":"device","percent":10}
+        {"type":"error","code":"device_locked"}
+        """ + "\n").utf8)) == [.progress(step: "device", percent: 10), .error("device_locked")])
+    #expect(try stream.append(Data(("""
+        {"type":"progress","step":"device","percent":10}
+        {"type":"progress","step":"sign_in","percent":25}
+        """ + "\n").utf8)) == [.progress(step: "device", percent: 10), .progress(step: "sign_in", percent: 25)])
 }

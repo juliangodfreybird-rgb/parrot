@@ -15,6 +15,10 @@ struct InstallerSheet: View {
     @State private var showingHelp = false
     @State private var resumedSignIn = false
 
+    private var showsUSBConnection: Bool {
+        hasUSBPhone && (installer.renewing || installer.normalizedAddress.isEmpty)
+    }
+
     private enum Field { case appleID, password, revealedPassword, address, code }
 
     private var dark: Bool { colorScheme == .dark }
@@ -101,9 +105,8 @@ struct InstallerSheet: View {
                 .padding(.top, 10)
 
             VStack(alignment: .leading, spacing: 11) {
-                step(1, !installer.normalizedAddress.isEmpty ? "Unlock your iPhone for Wi-Fi or VPN"
-                     : (hasUSBPhone ? "iPhone plugged in" : "Connect and unlock your iPhone"),
-                     done: hasUSBPhone && installer.normalizedAddress.isEmpty)
+                step(1, showsUSBConnection ? "iPhone plugged in" : "Unlock your iPhone and connect by USB or Wi-Fi",
+                     done: showsUSBConnection)
                 step(2, "Sign in with Apple ID", current: installer.prompt != nil || (showsSignIn && !installing),
                      done: installing)
                 step(3, installer.renewing ? "Parrot renews" : "Parrot installs",
@@ -219,7 +222,7 @@ struct InstallerSheet: View {
             heading("Sign in")
             detail("Use the Apple ID you use on your iPhone. Your normal password works. App-specific passwords don’t.")
         }
-        if hasUSBPhone && installer.normalizedAddress.isEmpty {
+        if showsUSBConnection {
             Label {
                 Text("iPhone · connected by USB")
             } icon: {
@@ -271,15 +274,15 @@ struct InstallerSheet: View {
         .disabled(!installer.canAcceptCredentials)
         .onSubmit { installer.startManual() }
 
-        DisclosureGroup("Connect over Wi-Fi or VPN…", isExpanded: $showingAddress) {
+        DisclosureGroup("Advanced", isExpanded: $showingAddress) {
             VStack(alignment: .leading, spacing: 6) {
-                field("iPhone address (optional)", focused: focus == .address) {
+                field("iPhone's Wi-Fi address (optional)", focused: focus == .address) {
                     TextField("", text: $installer.address, prompt: Text("IP address or hostname"))
-                        .accessibilityLabel("iPhone address (optional)")
+                        .accessibilityLabel("iPhone's Wi-Fi address (optional)")
                         .focused($focus, equals: .address)
                         .onSubmit { installer.saveAddress() }
                 }
-                detail("Use your iPhone's Tailscale or local IP address to install without a cable.")
+                detail("Only needed if Parrot can't find the iPhone on this Wi-Fi.")
                 detail("Pair your iPhone with this Mac over USB first.")
                 if !installer.addressIsValid {
                     detail("Enter an IP address or hostname without a port.")

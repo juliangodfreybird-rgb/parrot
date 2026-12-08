@@ -1,11 +1,17 @@
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    ffi::CString,
+    io::ErrorKind,
+    net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
+};
+
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout_at},
+};
 
 use idevice::{
-    Idevice, IdeviceError, IdeviceService,
-    heartbeat::HeartbeatClient,
-    lockdown::LockdownClient,
-    provider::{RsdProvider, TcpProvider},
-    usbmuxd::Connection,
+    Idevice, IdeviceError, IdeviceService, heartbeat::HeartbeatClient, lockdown::LockdownClient,
+    provider::TcpProvider, usbmuxd::Connection,
 };
 
 use super::{Duration, Phone, usb_address};
@@ -28,6 +34,14 @@ pub(super) fn valid_address(address: &str) -> bool {
     if address.parse::<IpAddr>().is_ok() {
         return true;
     }
+    if let Some((ip, zone)) = address.split_once('%') {
+        return ip.parse::<Ipv6Addr>().is_ok()
+            && !zone.is_empty()
+            && zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && (!zone.bytes().all(|b| b.is_ascii_digit()) || zone.parse::<u32>().is_ok());
+    }
     let hostname = address.strip_suffix('.').unwrap_or(address);
     hostname.len() <= 253
         && hostname.bytes().any(|b| b.is_ascii_alphabetic())
@@ -41,11 +55,44 @@ pub(super) fn valid_address(address: &str) -> bool {
         })
 }
 
+fn scoped_endpoint(address: &str, port: u16) -> Option<SocketAddr> {
+    let (ip, zone) = address.split_once('%')?;
+    let scope = match zone.parse::<u32>() {
+        Ok(scope) => scope,
+        Err(_) => {
+            let zone = CString::new(zone).ok()?;
+            // SAFETY: zone is a live, NUL-terminated interface name.
+            let scope = unsafe { libc::if_nametoindex(zone.as_ptr()) };
+            if scope == 0 {
+                return None;
+            }
+            scope
+        }
+    };
+    Some(SocketAddrV6::new(ip.parse().ok()?, port, 0, scope).into())
+}
+
+fn device_error(error: IdeviceError, fallback: &'static str) -> &'static str {
+    match error {
+        IdeviceError::Socket(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+            ) =>
+        {
+            "address_reset"
+        }
+        IdeviceError::DeviceLocked => "device_locked",
+        IdeviceError::InvalidHostID => "pair_record_missing",
+        _ => fallback,
+    }
+}
+
 async fn connect(
     endpoint: SocketAddr,
     known_udid: Option<&str>,
 ) -> Result<(Phone, DirectConnection), &'static str> {
-    let mut ip = endpoint.ip();
+    let ip = endpoint.ip();
     let label = installer_label(&Connection::Network(ip));
     let mut mux = usb_address()
         .connect(1)
@@ -68,21 +115,14 @@ async fn connect(
         None => {
             // Read only the device ID before trust is established. The authenticated
             // session checks it again against the record returned by usbmuxd.
-            let socket = ip
-                .connect_to_service_port(endpoint.port())
+            let socket = TcpStream::connect(endpoint)
                 .await
                 .map_err(|_| "address_unreachable")?;
-            let mut lockdown = LockdownClient::new(Idevice::new(socket, label));
+            let mut lockdown = LockdownClient::new(Idevice::new(Box::new(socket), label));
             let value = lockdown
                 .get_value(Some("UniqueDeviceID"), None)
                 .await
-                .map_err(|error| {
-                    if matches!(error, IdeviceError::DeviceLocked) {
-                        "device_locked"
-                    } else {
-                        "device_identity_unavailable"
-                    }
-                })?;
+                .map_err(|error| device_error(error, "device_identity_unavailable"))?;
             value
                 .as_string()
                 .filter(|id| valid_udid(id))
@@ -104,11 +144,7 @@ async fn connect(
         // The pinned build uses this label to require pairing-certificate verification.
         label: label.into(),
     };
-    let map_error = |error| match error {
-        IdeviceError::DeviceLocked => "device_locked",
-        IdeviceError::InvalidHostID => "pair_record_missing",
-        _ => "address_unreachable",
-    };
+    let map_error = |error| device_error(error, "address_unreachable");
     // Without usbmuxd, the installer owns the heartbeat for the life of the job.
     let mut client = HeartbeatClient::connect(&provider)
         .await
@@ -142,23 +178,37 @@ pub(super) async fn discover(
     if !valid_address(address) {
         return Err("invalid_address");
     }
-    tokio::time::timeout(Duration::from_secs(20), async {
-        let endpoints = tokio::net::lookup_host((address, LockdownClient::LOCKDOWND_PORT))
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let port = LockdownClient::LOCKDOWND_PORT;
+    let endpoints: Vec<_> = if address.contains('%') {
+        vec![scoped_endpoint(address, port).ok_or("address_unreachable")?]
+    } else {
+        timeout_at(deadline, tokio::net::lookup_host((address, port)))
             .await
-            .map_err(|_| "address_unreachable")?;
-        let mut failure = "address_unreachable";
-        for endpoint in endpoints {
-            match tokio::time::timeout(Duration::from_secs(8), connect(endpoint, known_udid)).await
-            {
-                Ok(Ok(device)) => return Ok(device),
-                Ok(Err(error)) if error != "address_unreachable" => failure = error,
-                _ => {}
-            }
+            .map_err(|_| "address_unreachable")?
+            .map_err(|_| "address_unreachable")?
+            .collect()
+    };
+    let mut failure = "address_unreachable";
+    for endpoint in endpoints {
+        if Instant::now() >= deadline {
+            break;
         }
-        Err(failure)
-    })
-    .await
-    .map_err(|_| "address_unreachable")?
+        match timeout_at(
+            deadline.min(Instant::now() + Duration::from_secs(8)),
+            connect(endpoint, known_udid),
+        )
+        .await
+        {
+            Ok(Ok(device)) => return Ok(device),
+            Ok(Err("address_reset")) => failure = "address_reset",
+            Ok(Err(error)) if error != "address_unreachable" && failure != "address_reset" => {
+                failure = error
+            }
+            _ => {}
+        }
+    }
+    Err(failure)
 }
 
 #[cfg(test)]
@@ -166,11 +216,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_address_preserves_scope_and_port() {
+        assert_eq!(
+            scoped_endpoint("fe80::1%12", 62078),
+            Some("[fe80::1%12]:62078".parse().unwrap())
+        );
+        let Some(SocketAddr::V6(loopback)) = scoped_endpoint("fe80::1%lo0", 62078) else {
+            panic!("expected the macOS loopback interface");
+        };
+        assert_ne!(loopback.scope_id(), 0);
+    }
+
+    #[test]
+    fn lockdown_reset_on_read_or_write_has_its_own_error() {
+        for fallback in ["device_identity_unavailable", "address_unreachable"] {
+            for kind in [ErrorKind::ConnectionReset, ErrorKind::BrokenPipe] {
+                assert_eq!(
+                    device_error(std::io::Error::from(kind).into(), fallback),
+                    "address_reset"
+                );
+            }
+            for kind in [ErrorKind::ConnectionRefused, ErrorKind::UnexpectedEof] {
+                assert_eq!(
+                    device_error(std::io::Error::from(kind).into(), fallback),
+                    fallback
+                );
+            }
+        }
+    }
+
+    #[test]
     fn accepts_only_ip_literals_and_dns_hostnames() {
         for valid in [
             "100.64.0.10",
             "2001:db8::1",
             "::1",
+            "fe80::1%en0",
+            "fe80::1%12",
             "phone",
             "phone.example.",
             "phone-1.example",
@@ -185,7 +267,10 @@ mod tests {
             "phone:62078",
             "100.64.0.10:62078",
             "[2001:db8::1]",
-            "fe80::1%en0",
+            "fe80::1%",
+            "fe80::1%en0%1",
+            "fe80::1%4294967296",
+            "192.0.2.1%en0",
             "phone/path",
             "user@phone",
             "-phone",

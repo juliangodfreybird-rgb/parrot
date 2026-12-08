@@ -616,7 +616,7 @@ final class InstallerModel {
         case "installer_missing": "This build is missing the iPhone installer or its bundled app."
         case "no_device": "Connect your iPhone by USB, or make sure it’s unlocked and on the same Wi-Fi as this Mac."
         case "invalid_address": "Enter an IP address or hostname without a port."
-        case "address_unreachable": "Couldn’t connect to your iPhone at that address. Check its Wi-Fi or VPN connection and unlock it."
+        case "address_unreachable", "address_reset": InstallAddress.connectionErrorMessage(for: code)
         case "pair_record_missing": "Pair this iPhone with this Mac over USB first. Unlock the iPhone, open it in Finder and tap Trust if asked."
         case "device_identity_unavailable": "Your iPhone didn’t share its device ID. Install once while connected by USB or on the same Wi-Fi, then save its address for renewal."
         case "device_locked": "Unlock your iPhone and tap Trust if prompted, then try again."

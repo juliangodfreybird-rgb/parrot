@@ -55,7 +55,7 @@ The default input is `~/Downloads/Parrot-test-tools/Parrot-iPhone.ipa`, pinned t
 
 Use `--dry-run` to sign, verify and repack locally. The dry run still checks the connected iPhone, Apple account, Keychain identity and saved profile. To install, review the masked bundle ID and type `yes` when prompted. The first install creates a new app called Parrot beside any iloader copy. The installer offers to transfer a pairing file to the new app. A repeat install for the same bundle ID upgrades that app in place. Free Apple accounts allow up to three sideloaded apps on the device.
 
-The probe uploads the signed IPA over AFC, requests installation or upgrade through Installation Proxy and looks up the installed bundle and version. On the iPhone, Developer Mode must be enabled. If iOS says Untrusted Developer, open **Settings → General → VPN & Device Management** and trust your Apple ID.
+The probe uploads the signed IPA over AFC, requests installation or upgrade through Installation Proxy and looks up the installed bundle and version. On the iPhone, Developer Mode must be enabled. If iOS says Untrusted Developer, trust your Apple ID in the iPhone’s Settings under **General**.
 
 ## Step 5 pairing transfer
 
@@ -89,24 +89,27 @@ Test trusted-device and SMS sign-in with your own account on each intended macOS
 
 Use **Install on iPhone…** in the main window or the File menu. Connect an
 unlocked iPhone over USB or use a paired iPhone on the same Wi-Fi. Parrot prefers
-USB when choosing a phone for a new install. Enable **Show this iPhone when on Wi-Fi**
+USB when choosing a phone for a new install. If USB preflight fails, Parrot can
+still find that same iPhone on Wi-Fi. To switch to a different wireless iPhone,
+disconnect the USB phone and retry. Enable **Show this iPhone when on Wi-Fi**
 in Finder if wireless discovery is off. Sign in, then select a verification method
 if Apple asks. The optional pairing handoff requires USB because it uses the USB
 remote-pairing service and enables Wi-Fi connections and debugging.
 Open Parrot on the iPhone to finish pairing. iOS may require you to enable
 Developer Mode and trust your Apple ID before you can open it.
 
-For direct installation, open **Connect over Wi-Fi or VPN…** and save an IP
-address or hostname. Trust this Mac on the iPhone over USB first. Parrot reads
-the Mac’s existing pairing record through usbmuxd and connects directly to
-Lockdown on TCP 62078 and to the service ports it returns. The address must
-reach those ports on the iPhone. If iOS withholds the device identifier before
-authentication, install once over USB or same-network Wi-Fi so a later renewal
-can identify the pairing record from the saved provisioning profile.
+If Parrot can't find your iPhone on this Wi-Fi, open **Advanced** and enter an
+IP address or hostname in **iPhone's Wi-Fi address (optional)**. A link-local
+IPv6 address can include the Mac's interface name, for example `fe80::1%en0`.
+Trust this Mac on the iPhone over USB first. If iOS withholds the device ID,
+install once over USB or on the same Wi-Fi so Parrot can use the saved
+provisioning profile to identify the iPhone on later renewals.
 
 The **Remember for automatic renewal** checkbox saves the Apple ID and password
 in this Mac’s Keychain. Parrot checks expiry while the Mac app is running and
-starts checking 48 hours before expiry using USB, same-network Wi-Fi or the address saved for that iPhone. Disconnected phones do not
+starts checking 48 hours before expiry. Parrot looks for the recorded iPhone by
+USB first, then on the same Wi-Fi, then at its saved address. USB renewal keeps
+the saved address for later use. Disconnected phones do not
 consume an Apple sign-in attempt. The budget covers all phones enrolled with
 the same Apple account, including phones enrolled under different aliases.
 Parrot allows one automatic retry after a known transient provisioning result

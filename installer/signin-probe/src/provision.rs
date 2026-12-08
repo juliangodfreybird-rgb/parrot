@@ -29,7 +29,7 @@ use idevice::{
     IdeviceError, IdeviceService,
     installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
-    provider::IdeviceProvider,
+    provider::{IdeviceProvider, UsbmuxdProvider},
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice},
 };
 use isideload::{
@@ -268,37 +268,95 @@ pub(crate) async fn inspect_phone(
     }))
 }
 
-pub(crate) async fn discover_phones(targeted: bool) -> Result<Vec<Phone>, Failure> {
+// List and inspect within one budget, retaining completed candidates if a later
+// inspection exhausts it. Targeted scans stop at the first authenticated match.
+pub(crate) async fn discover_providers(
+    target: Option<&(dyn Fn(&str) -> bool + Sync)>,
+) -> Result<Vec<(Phone, UsbmuxdProvider)>, Failure> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let address = UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into());
-    let mut mux = address.connect(1).await.map_err(|_| Failure::NoDevice)?;
-    let devices = mux.get_devices().await.map_err(|_| Failure::NoDevice)?;
-    let mut phones: Vec<Phone> = Vec::new();
+    let devices = tokio::time::timeout(Duration::from_secs(5), async {
+        address.connect(1).await?.get_devices().await
+    })
+    .await
+    .map_err(|_| Failure::NoDevice)?
+    .map_err(|_| Failure::NoDevice)?;
+    inspect_devices(
+        devices,
+        address,
+        target,
+        deadline,
+        async |provider: &UsbmuxdProvider, udid: &str, connection| {
+            inspect_phone(provider, udid, connection).await
+        },
+    )
+    .await
+}
+
+async fn inspect_devices(
+    devices: Vec<UsbmuxdDevice>,
+    address: UsbmuxdAddr,
+    target: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    deadline: tokio::time::Instant,
+    mut inspect: impl AsyncFnMut(
+        &UsbmuxdProvider,
+        &str,
+        Connection,
+    ) -> Result<Option<Phone>, IdeviceError>,
+) -> Result<Vec<(Phone, UsbmuxdProvider)>, Failure> {
+    use tokio::time::{Instant, timeout_at};
+
+    let mut phones: Vec<(Phone, UsbmuxdProvider)> = Vec::new();
+    let mut failed_usb: Vec<String> = Vec::new();
     let mut preflight_failed = false;
     for device in preferred_devices(devices) {
-        if phones
-            .iter()
-            .any(|phone| same_udid(&phone.udid, &device.udid))
+        if Instant::now() >= deadline {
+            break;
+        }
+        if target.is_some_and(|matches| !matches(&device.udid))
+            || phones
+                .iter()
+                .any(|(phone, _)| same_udid(&phone.udid, &device.udid))
         {
             continue;
         }
-        if !targeted
-            && !phones.is_empty()
-            && device.connection_type != Connection::Usb
-            && phones[0].connection == Connection::Usb
-        {
-            break;
+        let usb = device.connection_type == Connection::Usb;
+        if !usb && target.is_none() {
+            if phones
+                .first()
+                .is_some_and(|(phone, _)| phone.connection == Connection::Usb)
+            {
+                break;
+            }
+            if !failed_usb.is_empty()
+                && !failed_usb
+                    .iter()
+                    .any(|failed| same_udid(failed, &device.udid))
+            {
+                continue;
+            }
         }
         let provider =
             device.to_provider(address.clone(), installer_label(&device.connection_type));
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            inspect_phone(&provider, &device.udid, device.connection_type.clone()),
+        let result = timeout_at(
+            deadline.min(Instant::now() + Duration::from_secs(10)),
+            inspect(&provider, &device.udid, device.connection_type),
         )
         .await;
         match result {
-            Ok(Ok(Some(phone))) => phones.push(phone),
+            Ok(Ok(Some(phone))) => {
+                phones.push((phone, provider));
+                if target.is_some() {
+                    break;
+                }
+            }
             Ok(Ok(None)) => {}
-            _ => preflight_failed = true,
+            _ => {
+                preflight_failed = true;
+                if usb {
+                    failed_usb.push(device.udid);
+                }
+            }
         }
     }
     if phones.is_empty() {
@@ -309,6 +367,14 @@ pub(crate) async fn discover_phones(targeted: bool) -> Result<Vec<Phone>, Failur
         });
     }
     Ok(phones)
+}
+
+pub(crate) async fn discover_phones() -> Result<Vec<Phone>, Failure> {
+    Ok(discover_providers(None)
+        .await?
+        .into_iter()
+        .map(|(phone, _)| phone)
+        .collect())
 }
 
 pub(crate) fn personal_team(team: &DeveloperTeam) -> bool {
@@ -1499,7 +1565,7 @@ async fn run() -> Result<(), ()> {
         return Err(report(Failure::Terminal));
     }
     auth::initialize_tls().map_err(|error| eprintln!("{error}"))?;
-    let mut phones = discover_phones(false).await.map_err(report)?;
+    let mut phones = discover_phones().await.map_err(report)?;
     let index = if phones.len() == 1 {
         0
     } else {
@@ -1523,6 +1589,96 @@ async fn run() -> Result<(), ()> {
 
 #[cfg(test)]
 mod tests {
+    const TARGET_UDID: &str = "01234567-0123456789abcdef";
+    const OTHER_UDID: &str = "deadbeef-0123456789abcdef";
+
+    fn discovery_fixture() -> Vec<UsbmuxdDevice> {
+        let network = Connection::Network("192.0.2.10".parse().unwrap());
+        vec![
+            UsbmuxdDevice {
+                device_id: 1,
+                connection_type: network.clone(),
+                udid: OTHER_UDID.into(),
+            },
+            UsbmuxdDevice {
+                device_id: 2,
+                connection_type: network,
+                udid: TARGET_UDID.into(),
+            },
+            UsbmuxdDevice {
+                device_id: 3,
+                connection_type: Connection::Usb,
+                udid: TARGET_UDID.into(),
+            },
+            UsbmuxdDevice {
+                device_id: 4,
+                connection_type: Connection::Usb,
+                udid: OTHER_UDID.into(),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn recorded_device_is_inspected_on_usb_before_any_wireless_entry() {
+        let matches = |udid: &str| same_udid(udid, TARGET_UDID);
+        let phones = inspect_devices(
+            discovery_fixture(),
+            UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into()),
+            Some(&matches),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            async |provider: &UsbmuxdProvider, udid: &str, connection| {
+                assert_eq!(provider.device_id, 3);
+                Ok(Some(Phone {
+                    udid: udid.into(),
+                    connection,
+                    installed_bundles: vec![],
+                }))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(phones.len(), 1);
+        assert_eq!(phones[0].0.connection, Connection::Usb);
+    }
+
+    #[tokio::test]
+    async fn failed_usb_preflight_preserves_the_error_and_allows_only_same_udid_fallback() {
+        for same_udid_visible in [false, true] {
+            let mut devices = discovery_fixture();
+            devices.retain(|device| {
+                device.device_id != 4 && (same_udid_visible || device.device_id != 2)
+            });
+            let mut attempted = Vec::new();
+            let result = inspect_devices(
+                devices,
+                UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into()),
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                async |provider: &UsbmuxdProvider, udid: &str, connection| {
+                    attempted.push(provider.device_id);
+                    if connection == Connection::Usb {
+                        return Err(IdeviceError::DeviceLocked);
+                    }
+                    Ok(Some(Phone {
+                        udid: udid.into(),
+                        connection,
+                        installed_bundles: vec![],
+                    }))
+                },
+            )
+            .await;
+            if same_udid_visible {
+                let phones = result.unwrap();
+                assert_eq!(phones.len(), 1);
+                assert_eq!(phones[0].0.udid, TARGET_UDID);
+                assert_eq!(attempted, [3, 2]);
+            } else {
+                assert!(matches!(result, Err(Failure::DevicePreflight)));
+                assert_eq!(attempted, [3]);
+            }
+        }
+    }
+
     #[test]
     fn device_candidates_prefer_usb_and_keep_network_fallbacks() {
         let device = |device_id, connection_type| UsbmuxdDevice {
