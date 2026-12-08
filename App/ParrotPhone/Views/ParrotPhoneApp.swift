@@ -25,6 +25,15 @@ struct ParrotPhoneApp: App {
             if ProcessInfo.processInfo.environment["PARROT_DEMO_ADVANCED"] == "1" {
                 defaults.set(true, forKey: "advanced")
             }
+            // "lat,lon,name" seeds a saved Home for screenshots.
+            if let raw = ProcessInfo.processInfo.environment["PARROT_DEMO_HOME"] {
+                let parts = raw.split(separator: ",", maxSplits: 2).map { $0.trimmingCharacters(in: .whitespaces) }
+                if parts.count >= 2, let latitude = Double(parts[0]), let longitude = Double(parts[1]) {
+                    defaults.set(latitude, forKey: "homeLatitude")
+                    defaults.set(longitude, forKey: "homeLongitude")
+                    defaults.set(parts.count == 3 && !parts[2].isEmpty ? parts[2] : "Home", forKey: "homeName")
+                }
+            }
             return defaults
         }
         #endif

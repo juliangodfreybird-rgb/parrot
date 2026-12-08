@@ -70,7 +70,7 @@ struct PhoneRootView: View {
     }
 
     private enum Modal: String, Identifiable {
-        case settings, setup, goHome
+        case settings, setup, goHome, routeHome
         var id: Self { self }
     }
 
@@ -252,6 +252,9 @@ struct PhoneRootView: View {
                         switch modal {
                         case .settings: SettingsView(model: session, settings: session.settings)
                         case .setup: NavigationStack { SetupView(model: session, showsDone: true) }
+                        case .routeHome:
+                            HomeSetupSheet(session: session, settings: session.settings, search: search,
+                                           onSaved: addSavedHomeAsStop)
                         case .goHome:
                             GoHomeConfirmation(session: session)
                                 .presentationDetents([.medium, .large])
@@ -337,7 +340,7 @@ struct PhoneRootView: View {
                         .padding(.bottom, 12)
 
                     PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
-                                     currentLocation: currentLocationSource, onFocus: expandDetails, isCompact: isCompact,
+                                     currentLocation: currentLocationSource, home: homeRowSource, onFocus: expandDetails, isCompact: isCompact,
                                      showsSheetDetails: showsSheetDetails, isShowingResults: $searchShowingResults)
                         .id("\(tab.rawValue)-\(searchReset)")
                         .padding(.bottom, searchShowingResults ? 0 : 14)
@@ -452,6 +455,18 @@ struct PhoneRootView: View {
         return CurrentLocationSource(isSimulating: !session.showsRealLocation, simulated: session.current,
                                      canReadReal: !tutorialShowing && scenePhase == .active,
                                      readReal: { await session.startSpots.freshLocation() })
+    }
+
+    /// The "Home" row under "Current Location" on the Route tab.
+    private var homeRowSource: HomeRowSource? {
+        guard tab == .route else { return nil }
+        return HomeRowSource(saved: session.settings.home, onAdd: { modal = .routeHome })
+    }
+
+    private func addSavedHomeAsStop(_ home: SavedHome) {
+        searchShowingResults = false
+        searchReset += 1
+        chooseSearchResult(PlaceResult(name: "Home", subtitle: home.name, coordinate: home.coordinate))
     }
 
     private var searchPrompt: String {
@@ -598,7 +613,7 @@ struct PhoneRootView: View {
             : AnyLayout(VStackLayout(spacing: 8))
         return layout {
             roundButton("Settings", icon: "gearshape") { modal = .settings }
-            roundButton("Go home", icon: "house") { session.requestGoHome() }
+            roundButton("Go home", icon: "house", iconTint: ParrotPalette.parrotOrange) { session.requestGoHome() }
                 .disabled(!session.canGoHome)
             roundButton("Restore real location", icon: "arrow.uturn.backward") {
                 Task { await session.restore() }
@@ -615,12 +630,12 @@ struct PhoneRootView: View {
         }
     }
 
-    private func roundButton(_ title: String, icon: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
+    private func roundButton(_ title: String, icon: String, iconTint: Color? = nil, selected: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .modifier(PhoneMapControlAppearance(fill: selected ? ParrotPalette.accent : nil))
         }
-        .buttonStyle(MapButtonStyle(selected: selected))
+        .buttonStyle(MapButtonStyle(selected: selected, tint: iconTint))
         .accessibilityLabel(title)
     }
 
@@ -886,10 +901,11 @@ struct ParrotPrimaryButtonStyle: ButtonStyle {
 private struct MapButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     var selected = false
+    var tint: Color?
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(isEnabled ? (selected ? Color.white : ParrotPalette.accent) : Color.secondary)
+            .foregroundStyle(isEnabled ? (selected ? Color.white : tint ?? ParrotPalette.accent) : Color.secondary)
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
@@ -906,7 +922,7 @@ private struct GoHomeConfirmation: View {
                 if session.goHomePhase == .planning {
                     ProgressView("Planning the drive…")
                 } else if session.pendingRoute != nil {
-                    Text("Parrot will drive back to where you started, \(session.homeDistanceText) away. Estimated time \(session.homeETAText).")
+                    Text("Parrot will drive \(session.goHomeIsSavedHome ? "to Home" : "back to where you started"), \(session.homeDistanceText) away. Estimated time \(session.homeETAText).")
                     if let note = session.homePlanNote { Text(note).font(.footnote).foregroundStyle(.secondary) }
                 }
                 Button { Task { await session.confirmGoHome() } } label: {

@@ -8,6 +8,7 @@ struct PlaceSearchPanel: View {
     let prompt: String
     let onChoose: (PlaceResult) -> Void
     var currentLocation: CurrentLocationSource?
+    var home: HomeRowSource?
     let onFocus: () -> Void
     let isCompact: Bool
     let showsSheetDetails: Bool
@@ -24,7 +25,7 @@ struct PlaceSearchPanel: View {
     @FocusState private var focused: Bool
 
     private var showsCurrentLocation: Bool {
-        currentLocation != nil && focused && query.isEmpty && results.isEmpty && message == nil
+        (currentLocation != nil || home != nil) && focused && query.isEmpty && results.isEmpty && message == nil
     }
 
     private var currentCoordinate: Coordinate? {
@@ -44,7 +45,10 @@ struct PlaceSearchPanel: View {
             if showsCurrentLocation || !results.isEmpty || message != nil {
                 List {
                     if showsCurrentLocation {
-                        Section { currentLocationRow }
+                        Section {
+                            currentLocationRow
+                            if let home { homeRow(home) }
+                        }
                     }
                     if !results.isEmpty {
                         Section("Search results") {
@@ -130,6 +134,39 @@ struct PlaceSearchPanel: View {
         .accessibilityLabel("Current Location")
         .accessibilityValue(subtitle)
         .accessibilityHint("Adds a stop at where your iPhone is now")
+    }
+
+    private func homeRow(_ source: HomeRowSource) -> some View {
+        let subtitle = source.saved?.name ?? "Add a home"
+        return Button {
+            if let saved = source.saved {
+                choose(PlaceResult(name: "Home", subtitle: saved.name, coordinate: saved.coordinate))
+            } else {
+                source.onAdd()
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "house.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(ParrotPalette.parrotOrange, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Home")
+                    Text(subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Home")
+        .accessibilityValue(subtitle)
+        .accessibilityHint(source.saved == nil ? "Opens setup to save your home" : "Adds a stop at your saved home")
     }
 
     /// Reads the real location once per focus, only when not faking and the tutorial isn't showing.

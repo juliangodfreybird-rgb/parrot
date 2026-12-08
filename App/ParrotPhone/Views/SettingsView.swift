@@ -6,6 +6,9 @@ struct SettingsView: View {
     @Bindable var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
 
+    var search: any PlaceSearching = MapKitPlaceSearch()
+    @State private var showsHomeSetup = false
+    @State private var confirmsRemoveHome = false
     @State private var showsTutorial = false
     @State private var logSize: Int?
     @State private var diagnosticsError: String?
@@ -24,6 +27,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                homeSection
                 Section("General") {
                     Picker("Units", selection: $settings.unit) {
                         ForEach(SpeedUnit.allCases) { Text($0.label).tag($0) }
@@ -107,10 +111,44 @@ struct SettingsView: View {
                     catch { return }
                 }
             }
+            .sheet(isPresented: $showsHomeSetup) {
+                HomeSetupSheet(session: model, settings: settings, search: search)
+            }
+            .confirmationDialog("Remove Home?", isPresented: $confirmsRemoveHome, titleVisibility: .visible) {
+                Button("Remove Home", role: .destructive) { settings.home = nil }
+            } message: {
+                Text("The Home button will go back to where you started.")
+            }
             .fullScreenCover(isPresented: $showsTutorial) { TutorialView() }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+
+    @ViewBuilder private var homeSection: some View {
+        Section("Home") {
+            if let home = settings.home {
+                Text(home.name)
+                HomeMapPreview(coordinate: home.coordinate)
+                    .frame(height: 120)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                Button("Change") { showsHomeSetup = true }
+                Button("Remove", role: .destructive) { confirmsRemoveHome = true }
+            } else {
+                Button { showsHomeSetup = true } label: {
+                    HStack {
+                        Image(systemName: "house.fill").foregroundStyle(ParrotPalette.parrotOrange)
+                        Text("Add a home").foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .accessibilityLabel("Add a home")
+            }
         }
     }
 

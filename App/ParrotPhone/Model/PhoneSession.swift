@@ -489,8 +489,14 @@ final class PhoneSession {
     }
 
     var isConnected: Bool { control.status == .ready }
+    /// The saved Home beats the start spot; nil when neither exists.
+    var goHomeTarget: GoHomeTarget? {
+        GoHomeTarget.choose(savedHome: settings.home, startSpot: startSpots.startSpot)
+    }
+    /// True while a Go Home plan is for the saved Home (false means the start spot).
+    private(set) var goHomeIsSavedHome = false
     var canGoHome: Bool {
-        isConnected && isFaking && !isLocationUncertain && startSpots.startSpot != nil && goHomePhase == .idle && pendingCommands == 0
+        isConnected && isFaking && !isLocationUncertain && goHomeTarget != nil && goHomePhase == .idle && pendingCommands == 0
     }
     var hasPlayback: Bool {
         switch state {
@@ -831,7 +837,9 @@ final class PhoneSession {
             guard !Task.isCancelled, goHomePhase == .planning else { return nil }
             await stopPlayback()
             guard !Task.isCancelled, goHomePhase == .planning,
-                  let current, let home = startSpots.startSpot else { return nil }
+                  let current, let target = goHomeTarget else { return nil }
+            let home = target.coordinate
+            goHomeIsSavedHome = target.isSavedHome
             guard current.distance(to: home) <= 300_000 else {
                 resetGoHome()
                 message = "That's too far to drive. Use Restore to go back."

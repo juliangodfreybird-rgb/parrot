@@ -14,6 +14,18 @@ final class AppSettings {
             if oldValue != advancedControls { onMovementPreferencesChanged?(nil) }
         }
     }
+    /// The saved Home, if the user set one.
+    var home: SavedHome? {
+        didSet {
+            if let home {
+                defaults.set(home.coordinate.latitude, forKey: "homeLatitude")
+                defaults.set(home.coordinate.longitude, forKey: "homeLongitude")
+                defaults.set(home.name, forKey: "homeName")
+            } else {
+                for key in ["homeLatitude", "homeLongitude", "homeName"] { defaults.removeObject(forKey: key) }
+            }
+        }
+    }
     var unit: SpeedUnit { didSet { defaults.set(unit.rawValue, forKey: "unit") } }
     private(set) var realRoadsChoice: Bool? {
         didSet {
@@ -48,6 +60,11 @@ final class AppSettings {
         unit = SpeedUnit(rawValue: defaults.string(forKey: "unit") ?? "") ?? .mph
         realRoadsChoice = defaults.object(forKey: "followRealRoads") as? Bool
         manualBars = defaults.integer(forKey: "manualBars")
+        if let latitude = defaults.object(forKey: "homeLatitude") as? Double,
+           let longitude = defaults.object(forKey: "homeLongitude") as? Double,
+           case let coordinate = Coordinate(latitude: latitude, longitude: longitude), coordinate.isValid {
+            home = SavedHome(coordinate: coordinate, name: defaults.string(forKey: "homeName") ?? "Home")
+        }
         consent.setAllowed(realRoadsChoice == true)
     }
 }

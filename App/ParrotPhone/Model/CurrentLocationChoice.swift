@@ -16,3 +16,10 @@ struct CurrentLocationSource {
     let canReadReal: Bool
     let readReal: @MainActor () async -> Coordinate?
 }
+
+/// What the "Home" row under "Current Location" needs.
+struct HomeRowSource {
+    let saved: SavedHome?
+    /// Called when there is no saved Home yet: should open the setup sheet.
+    let onAdd: () -> Void
+}

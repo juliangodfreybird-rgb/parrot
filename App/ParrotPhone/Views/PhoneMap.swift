@@ -83,6 +83,13 @@ struct PhoneMap: View {
                     }
                     .annotationTitles(.hidden)
                 }
+                if let home = session.settings.home {
+                    Annotation("Home", coordinate: home.coordinate.mapCoordinate, anchor: .center) {
+                        symbolMarker("house.fill", color: ParrotPalette.parrotOrange, size: 24)
+                            .accessibilityLabel("Home, \(home.name)")
+                    }
+                    .annotationTitles(.hidden)
+                }
                 if let pin {
                     Marker(pin.name, systemImage: "mappin", coordinate: pin.coordinate.mapCoordinate)
                         .tint(ParrotPalette.accent)
