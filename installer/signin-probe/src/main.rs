@@ -33,22 +33,52 @@ use zeroize::Zeroizing;
 enum Failure {
     AnisetteUnavailable,
     AppleRejectedCredentials,
+    AppleRefusedRequest,
     TwoFactorFailed,
     AccountAgreementNeeded,
     Network,
     Other,
 }
 
+impl Failure {
+    fn label_and_hint(self) -> (&'static str, &'static str) {
+        match self {
+            Self::AnisetteUnavailable => (
+                "anisette_unavailable",
+                "Rebuild the probe and its sibling helper together in a trusted, non-shared directory.",
+            ),
+            Self::AppleRejectedCredentials => (
+                "apple_rejected_credentials",
+                "Check your Apple ID and password.",
+            ),
+            Self::AppleRefusedRequest => (
+                "apple_refused_request",
+                "Apple refused this Mac's sign-in request. Try again later; if it keeps happening, use iloader.",
+            ),
+            Self::TwoFactorFailed => (
+                "two_factor_failed",
+                "Check your verification code or try another trusted method.",
+            ),
+            Self::AccountAgreementNeeded => (
+                "account_agreement_needed",
+                "Review pending agreements in your Apple Developer account.",
+            ),
+            Self::Network => (
+                "network",
+                "Check your connection and try again when Apple’s services are reachable.",
+            ),
+            Self::Other => (
+                "other",
+                "The probe could not complete. Check your terminal and Apple account status.",
+            ),
+        }
+    }
+}
+
 impl std::fmt::Display for Failure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::AnisetteUnavailable => "anisette_unavailable — Rebuild the probe and its sibling helper together in a trusted, non-shared directory.",
-            Self::AppleRejectedCredentials => "apple_rejected_credentials — Check your Apple ID and password.",
-            Self::TwoFactorFailed => "two_factor_failed — Check your verification code or try another trusted method.",
-            Self::AccountAgreementNeeded => "account_agreement_needed — Review pending agreements in your Apple Developer account.",
-            Self::Network => "network — Check your connection and try again when Apple’s services are reachable.",
-            Self::Other => "other — The probe could not complete. Check your terminal and Apple account status.",
-        })
+        let (label, hint) = self.label_and_hint();
+        write!(formatter, "{label} — {hint}")
     }
 }
 
@@ -303,22 +333,26 @@ fn prompt_two_factor(params: TwoFactorCallbackParams) -> io::Result<TwoFactorCal
     }
 }
 
-fn classify(report: Report, during_login: bool, challenged: bool) -> Failure {
+fn classify(report: &Report, during_login: bool, challenged: bool) -> Failure {
     let mut two_factor = challenged;
-    let mut sms_send_failed = false;
+    let mut grandslam_response = false;
     for cause in report.iter_reports() {
         if let Some(context) = cause.downcast_current_context::<&'static str>() {
             two_factor |= context.contains("2FA");
-            // This pinned upstream context wraps only send_sms_2fa.
-            sms_send_failed |= *context == "Failed to complete SMS 2FA";
+            grandslam_response |= *context == "Received error response from grandslam";
         }
         if let Some(failure) = cause.downcast_current_context::<Failure>() {
             return *failure;
         }
         if let Some(error) = cause.downcast_current_context::<SideloadError>() {
+            if during_login && matches!(error, SideloadError::AuthWithMessage(-20970, _)) {
+                return Failure::AppleRejectedCredentials;
+            }
             let message = match error {
                 SideloadError::AuthWithMessage(_, message)
-                | SideloadError::DeveloperError(_, message) => message.to_ascii_lowercase(),
+                | SideloadError::DeveloperError(_, message) => {
+                    Zeroizing::new(message.to_ascii_lowercase())
+                }
                 _ => continue,
             };
             if message.contains("agreement") || message.contains("terms and conditions") {
@@ -345,24 +379,98 @@ fn classify(report: Report, during_login: bool, challenged: bool) -> Failure {
                 },
             );
         if let Some(error) = transport {
-            if error.is_connect()
-                || error.is_timeout()
-                || error.is_body()
-                || error
-                    .status()
-                    .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
+            if during_login
+                && grandslam_response
+                && matches!(
+                    error.status().map(|status| status.as_u16()),
+                    Some(403 | 503)
+                )
+                && error.url().and_then(|url| url.host_str()) == Some("gsa.apple.com")
             {
+                return Failure::AppleRefusedRequest;
+            }
+            if error.is_connect() || error.is_timeout() {
                 return Failure::Network;
             }
         }
     }
-    if sms_send_failed {
-        Failure::Network
-    } else if during_login && two_factor {
+    if during_login && two_factor {
         Failure::TwoFactorFailed
     } else {
         Failure::Other
     }
+}
+
+struct ProbeError {
+    failure: Failure,
+    apple: Option<(i64, Zeroizing<String>)>,
+}
+
+impl From<Failure> for ProbeError {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            apple: None,
+        }
+    }
+}
+
+impl ProbeError {
+    fn from_report(report: Report, during_login: bool, challenged: bool, secrets: &[&str]) -> Self {
+        let failure = classify(&report, during_login, challenged);
+        let apple = report.iter_reports().find_map(|cause| {
+            let SideloadError::AuthWithMessage(code, message) =
+                cause.downcast_current_context::<SideloadError>()?
+            else {
+                return None;
+            };
+            Some((*code, safe_apple_message(message, secrets)))
+        });
+        Self { failure, apple }
+    }
+}
+
+fn safe_apple_message(message: &str, secrets: &[&str]) -> Zeroizing<String> {
+    let cleaned = Zeroizing::new(
+        message
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect::<String>(),
+    );
+    let lower = Zeroizing::new(cleaned.to_lowercase());
+    if [message, cleaned.as_str()]
+        .iter()
+        .any(|text| text.contains('@'))
+        || secrets.iter().any(|secret| {
+            !secret.is_empty()
+                && (message.contains(secret)
+                    || lower.contains(Zeroizing::new(secret.to_lowercase()).as_str()))
+        })
+    {
+        return Zeroizing::new("[redacted]".into());
+    }
+
+    // Verification codes and opaque tokens can appear in server-supplied text.
+    let mut safe = Zeroizing::new(String::new());
+    for word in cleaned.split_whitespace() {
+        if !safe.is_empty() {
+            safe.push(' ');
+        }
+        let code_like = word
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|digits| digits.len() >= 6);
+        let token_like = word.len() >= 16
+            && word
+                .chars()
+                .any(|c| c.is_ascii_digit() || matches!(c, '/' | '=' | '+' | '_' | '-'))
+            || word.len() >= 24;
+        safe.push_str(if code_like || token_like {
+            "[redacted]"
+        } else {
+            word
+        });
+    }
+    safe
 }
 
 fn safe_team_field(value: Option<&str>, email: &str, ids: &[&str]) -> String {
@@ -394,7 +502,7 @@ fn masked_team_id(id: &str) -> String {
     format!("{}…{}", &id[..2], &id[id.len() - 2..])
 }
 
-async fn run() -> Result<(), Failure> {
+async fn run() -> Result<(), ProbeError> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| Failure::Other)?;
@@ -414,13 +522,13 @@ async fn run() -> Result<(), Failure> {
     let email = Zeroizing::new(email_input);
     let address = email.trim();
     if address.is_empty() {
-        return Err(Failure::Other);
+        return Err(Failure::Other.into());
     }
 
     let password =
         Zeroizing::new(rpassword::prompt_password("Password: ").map_err(|_| Failure::Other)?);
     if password.is_empty() {
-        return Err(Failure::Other);
+        return Err(Failure::Other.into());
     }
 
     let challenged = AtomicBool::new(false);
@@ -435,18 +543,24 @@ async fn run() -> Result<(), Failure> {
             )
         })
         .await;
+    let mut account = login.map_err(|error| {
+        ProbeError::from_report(
+            error,
+            true,
+            challenged.load(Ordering::Relaxed),
+            &[address, &password],
+        )
+    })?;
     drop(password);
     let redaction_email = Zeroizing::new(address.to_ascii_lowercase());
     drop(email);
-    let mut account =
-        login.map_err(|error| classify(error, true, challenged.load(Ordering::Relaxed)))?;
     let mut session = DeveloperSession::from_account(&mut account)
         .await
-        .map_err(|error| classify(error, false, false))?;
+        .map_err(|error| ProbeError::from_report(error, false, false, &[&redaction_email]))?;
     let teams = session
         .list_teams()
         .await
-        .map_err(|error| classify(error, false, false))?;
+        .map_err(|error| ProbeError::from_report(error, false, false, &[&redaction_email]))?;
     let ids: Vec<_> = teams.iter().map(|team| team.team_id.as_str()).collect();
 
     let mut stdout = io::stdout().lock();
@@ -461,7 +575,8 @@ async fn run() -> Result<(), Failure> {
         )
         .map_err(|_| Failure::Other)?;
     }
-    stdout.flush().map_err(|_| Failure::Other)
+    stdout.flush().map_err(|_| Failure::Other)?;
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -470,8 +585,12 @@ async fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| eprintln!("{}", Failure::Other)));
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(failure) => {
+        Err(ProbeError { failure, apple }) => {
             eprintln!("{failure}");
+            if let Some((code, message)) = apple {
+                let (label, _) = failure.label_and_hint();
+                eprintln!("{label} (Apple {code}: {})", message.as_str());
+            }
             ExitCode::FAILURE
         }
     }
@@ -482,16 +601,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_sms_send_is_network() {
+    fn apple_rejection_with_message() {
+        let message = "Your account information was entered incorrectly.";
+        let error = report!(SideloadError::AuthWithMessage(-20970, message.into()));
+        let diagnostic = ProbeError::from_report(error.into(), true, false, &[]);
+        assert!(matches!(
+            diagnostic.failure,
+            Failure::AppleRejectedCredentials
+        ));
+        let (code, text) = diagnostic.apple.unwrap();
+        assert_eq!(code, -20970);
+        assert_eq!(text.as_str(), message);
+    }
+
+    #[test]
+    fn grandslam_http_refusal_is_specific_to_apple_login() {
+        use reqwest::ResponseBuilderExt;
+
+        for (status, host, during_login, refused) in [
+            (503_u16, "gsa.apple.com", true, true),
+            (403, "gsa.apple.com", true, true),
+            (503, "example.invalid", true, false),
+            (503, "gsa.apple.com", false, false),
+            (429, "gsa.apple.com", true, false),
+        ] {
+            let response = http::Response::builder()
+                .status(status)
+                .url(
+                    format!("https://{host}/grandslam/GsService2")
+                        .parse()
+                        .unwrap(),
+                )
+                .body("")
+                .unwrap();
+            let error = reqwest::Response::from(response)
+                .error_for_status()
+                .unwrap_err();
+            let report = report!(error).context("Received error response from grandslam");
+            let failure = classify(&report.into(), during_login, false);
+            assert!(matches!(failure, Failure::AppleRefusedRequest) == refused);
+            assert!(!matches!(failure, Failure::Network));
+        }
+    }
+
+    #[test]
+    fn apple_message_redacts_secrets_and_controls() {
+        assert_eq!(
+            safe_apple_message("Invalid password hunter2", &["hunter2"]).as_str(),
+            "[redacted]",
+        );
+        assert_eq!(
+            safe_apple_message("Contact person@example.invalid", &[]).as_str(),
+            "[redacted]",
+        );
+        assert_eq!(
+            safe_apple_message("Code 123456 or token YWJjZGVmZ2hpamtsbW5vcA==.\u{1b}", &[])
+                .as_str(),
+            "Code [redacted] or token [redacted]",
+        );
+    }
+
+    #[test]
+    fn failed_sms_send_without_transport_error_is_two_factor_failure() {
         let error = report!("HTTP error body").context("Failed to complete SMS 2FA");
-        assert!(matches!(classify(error.into(), true, true), Failure::Network));
+        assert!(matches!(
+            classify(&error.into(), true, true),
+            Failure::TwoFactorFailed
+        ));
     }
 
     #[test]
     fn sms_send_preserves_anisette_failure() {
         let error = report!(Failure::AnisetteUnavailable).context("Failed to complete SMS 2FA");
         assert!(matches!(
-            classify(error.into(), true, true),
+            classify(&error.into(), true, true),
             Failure::AnisetteUnavailable
         ));
     }
@@ -500,7 +683,7 @@ mod tests {
     fn failed_sms_verification_is_two_factor_failure() {
         let error = report!("HTTP error body").context("Failed to verify SMS 2FA");
         assert!(matches!(
-            classify(error.into(), true, true),
+            classify(&error.into(), true, true),
             Failure::TwoFactorFailed
         ));
     }

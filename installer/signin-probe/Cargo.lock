@@ -1866,6 +1866,7 @@ name = "parrot-signin-probe"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "http",
  "isideload",
  "libc",
  "reqwest",

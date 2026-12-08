@@ -19,3 +19,6 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
 zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+http = "1"
