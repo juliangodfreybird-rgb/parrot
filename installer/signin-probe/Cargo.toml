@@ -5,9 +5,19 @@ edition = "2024"
 publish = false
 
 [dependencies]
+apple-codesign-quick = "0.1"
 async-trait = "0.1"
+core-foundation = "0.10"
+idevice = { version = "0.1.68", default-features = false, features = ["installation_proxy", "usbmuxd"] }
 isideload = { git = "https://github.com/nab138/isideload.git", rev = "9816691cd2487bcaa972b05adeacc7e80b5bf247", default-features = false, features = ["install", "tokio-mt"] }
 libc = "0.2"
+plist = "1.10"
+rand = "0.8"
+rcgen = "0.14"
+rsa = "0.9"
+security-framework = "3.7"
+security-framework-sys = "2.17"
+x509-cert = "0.2"
 reqwest = { version = "0.13.5", default-features = false }
 reqwest-middleware = "0.5.2"
 rootcause = "0.13"
@@ -22,3 +32,7 @@ zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 http = "1"
+
+[[bin]]
+name = "parrot-provision-probe"
+path = "src/bin/parrot-provision-probe.rs"

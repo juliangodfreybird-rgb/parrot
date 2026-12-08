@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $# -gt 1 || ( $# -eq 1 && "${1:-}" != --test ) ]]; then
+    echo 'Usage: build-signin-probe.sh [--test]' >&2
+    exit 2
+fi
+
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 build="$root/installer/build"
 swift_package="$root/installer/anisette-helper"
@@ -148,6 +153,9 @@ replace(crate / "src/auth/grandslam.rs", '            .context("Failed to fetch 
 
 # SubmitCode transfers ownership of a plain String to isideload. Wipe its
 # allocation there too, while allowing the HTTP library to own request bytes.
+# Membership names distinguish free provisioning from paid individual teams.
+replace(crate / "src/dev/teams.rs", "    pub status: Option<String>,",
+        "    pub status: Option<String>,\n    pub memberships: Option<plist::Value>,\n    pub team_type: Option<plist::Value>,")
 replace(crate / "Cargo.toml", '[dependencies]\n', '[dependencies]\nzeroize = "1"\n')
 replace(crate / "src/auth/apple_account.rs",
         'bail!("Additional authentication required: {}", s);',
@@ -160,6 +168,11 @@ replace(two_factor, '.header("security-code", code)', '.header("security-code", 
 PY
 
 cp "$root/installer/signin-probe/Cargo.lock" "$stage/probe/Cargo.lock"
-PARROT_ANISETTE_SHA256="$helper_sha256" cargo build --locked --release --manifest-path "$stage/probe/Cargo.toml" --target-dir "$build/rust"
+export PARROT_ANISETTE_SHA256="$helper_sha256"
+if [[ ${1:-} == --test ]]; then
+    cargo test --offline --locked --manifest-path "$stage/probe/Cargo.toml" --target-dir "$build/rust"
+fi
+cargo build --locked --release --manifest-path "$stage/probe/Cargo.toml" --target-dir "$build/rust"
 install -m 755 "$stage/parrot-anisette" "$build/parrot-anisette"
 install -m 755 "$build/rust/release/parrot-signin-probe" "$build/parrot-signin-probe"
+install -m 755 "$build/rust/release/parrot-provision-probe" "$build/parrot-provision-probe"

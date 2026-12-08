@@ -1,4 +1,4 @@
-# Parrot macOS sign-in probe
+# Parrot macOS installer probes
 
 The standalone probe signs in to Apple, handles trusted-device or SMS verification, and lists developer teams. Read-only means the probe makes no developer-portal changes. Signing in can issue a session token and send 2FA challenges. It uses the installed Mac’s AuthKit/AOSKit through the local helper. The probe sends sign-in requests directly to Apple over TLS.
 
@@ -11,17 +11,35 @@ Use a Mac with Xcode or Command Line Tools and a macOS 14–26 SDK, a current st
 ./installer/build/parrot-signin-probe
 ```
 
-The probe looks for `parrot-anisette` next to its own executable. Keep both binaries from the same build in a directory you or root own, with group and world write access disabled on the helper and directory. The probe rejects symlinks, opens the helper through the checked directory, and hashes a copy in a private 0700 temporary directory. It executes that copy only if its SHA-256 matches the digest baked into the probe. This keeps macOS path-based execution from reopening the original helper after verification.
+The probe looks for `parrot-anisette` next to its own executable. Keep the probes and helper from the same build in a directory you or root own, with group and world write access disabled on the helper and directory. The probe rejects symlinks, opens the helper through the checked directory, and hashes a copy in a private 0700 temporary directory. It executes that copy only if its SHA-256 matches the digest baked into the probe. This keeps macOS path-based execution from reopening the original helper after verification.
 
 Run the probe in a terminal and enter your own Apple ID, password and verification code when prompted. Password and verification code entry are hidden. The helper returns authentication headers through a private pipe and refuses to write to a terminal.
 
 The probe does not save credentials, session tokens or anisette data. It wipes its owned email, password, verification code and parsed anisette buffers where practical. The staged isideload adaptation also wipes its owned anisette data and client strings on drop. isideload can retain the address and token and create other copies in plist and HTTP request buffers. Swift, Foundation and Apple's frameworks can also hold copies. These upstream allocations are outside the probe's zeroization guarantee. Tracing stays disabled. Errors print a category and a fixed hint. When Apple returns an authentication error message, the final line includes the Apple error code and message with sensitive text redacted. Team IDs appear in masked form.
 
+## Step 2 provisioning
+
+The same build also produces `installer/build/parrot-provision-probe`. Connect an unlocked iPhone by USB, trust the Mac if prompted, then run:
+
+```sh
+./installer/build/parrot-provision-probe
+```
+
+The probe checks the USB connection and installed app inventory before sign-in. It uses the same local sign-in and 2FA flow as step 1 and selects an active Personal Team. If several eligible teams are available, choose by masked ID. The App ID is `app.parrot.ParrotPhone.<TEAMID>`. The terminal masks the suffix because it contains the full team ID. Step 2 leaves installed apps untouched.
+
+Each portal write has its own prompt. Enter the exact text `yes` to approve that operation. The probe checks existing device, certificate and App ID records before creating anything. After an uncertain create it re-lists the corresponding records. If Apple still hasn’t confirmed the result, wait for the records to update before rerunning. The probe checks them again on the next run. At the certificate limit it lists existing certificates and their likely tools based on their names. Pick a specific certificate and type `yes` at its revocation prompt only if you want to revoke it. Apps signed with a revoked certificate may stop running.
+
+The login Keychain holds the RSA key and issued certificate under the `Parrot Installer (<masked team>)` identity. The probe signs the CSR through Security.framework and keeps the private key in Keychain across retries. The probe saves the verified development profile under `~/Library/Application Support/Parrot/installer/` with file mode 0600 and directory mode 0700. The filename is derived from the team and phone without embedding their IDs. The final output shows the masked identifiers, certificate disposition and profile expiration.
+
+Step 2 uses Apple’s Personal Team metadata to distinguish free provisioning from a paid individual membership. It treats Apple’s App ID quota response as authoritative and stops if the weekly limit is reached. [SideSign team parsing](https://github.com/SideStore/SideSign/blob/main/Sources/Models/Team.swift) · [AltSign App ID response mapping](https://github.com/rileytestut/AltSign/blob/master/AltSign/Apple%20API/ALTAppleAPI.m#L347-L360)
+
+Run `./scripts/build-signin-probe.sh --test` to run the staged `cargo test --offline --locked` suite before building the release binaries. The unit tests use local fixtures and a transient RSA key. The build still needs access to its pinned sources or an existing cache.
+
 ## Pinned dependency adaptation
 
 The build stages isideload at the revision in `signin-probe/Cargo.toml`, then applies a small source adaptation before compiling. The pinned trait is public, but the `AnisetteData` fields are private and there is no public constructor. The adaptation adds a constructor, wipes the verification code allocation transferred to isideload, confines the GrandSlam client to direct HTTPS requests and checks dynamic endpoints from Apple’s URL bag. The build script copies the checked-in `signin-probe/Cargo.lock` into the staged layout and builds with `--locked`. Use the build script so the staged dependency and transport restrictions are present.
 
-The pin uses `idevice` unconditionally in some modules and needs its `tokio-mt` feature to compile the non-WASM WebSocket implementation. The probe enables those two required features and leaves keyring storage disabled. Its only developer-service call is `TeamsApi::list_teams`. Local anisette refresh preserves the initial identity, and a resync or provision request terminates with `anisette_unavailable`.
+The pin uses `idevice` unconditionally in some modules and needs its `tokio-mt` feature to compile the non-WASM WebSocket implementation. The probe enables those two required features and leaves keyring storage disabled. The sign-in probe’s only developer-service call is `TeamsApi::list_teams`. Local anisette refresh preserves the initial identity, and a resync or provision request terminates with `anisette_unavailable`.
 
 MacAnisette supplies the machine ID, one-time password, device ID, routing info and local user ID. The helper builds the client info from the Mac model and macOS product and build versions using the `Mac OS X` and `com.apple.AuthKit/1 (com.apple.akd/1.0)` identifiers. The user agent includes the running Darwin release and the installed CFNetwork bundle version when its plist is readable. The pinned engine sends the machine ID, one-time password and device ID from its anisette data and adds client info and user agent through GrandSlam. Routing info and local user ID are preserved in the provider mapping and identity check.
 
@@ -29,6 +47,6 @@ MacAnisette supplies the machine ID, one-time password, device ID, routing info 
 
 Apple error `-20970` during login appears as `apple_rejected_credentials`. If GrandSlam returns HTTP 503 or 403 from `gsa.apple.com` during login, the probe reports `apple_refused_request` and suggests trying again later or using iloader if it persists. The `network` category covers transport failures such as connection, DNS, TLS or timeout errors.
 
-## Live verification
+## Live sign-in verification
 
 Test trusted-device and SMS sign-in with your own account on each intended macOS release. Confirm the team table shows the expected Personal Team with a masked ID. Cancel with `q` at a verification prompt. If Apple requires a developer agreement, review it separately in your Apple Developer account.

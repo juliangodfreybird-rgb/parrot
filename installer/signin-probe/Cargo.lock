@@ -1865,20 +1865,30 @@ checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
 name = "parrot-signin-probe"
 version = "0.1.0"
 dependencies = [
+ "apple-codesign-quick",
  "async-trait",
+ "core-foundation 0.10.1",
  "http",
+ "idevice",
  "isideload",
  "libc",
+ "plist",
+ "rand 0.8.8",
+ "rcgen",
  "reqwest",
  "reqwest-middleware",
  "rootcause",
  "rpassword",
+ "rsa",
  "rustls",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "x509-cert 0.2.5",
  "zeroize",
 ]
 
