@@ -7,6 +7,7 @@ struct RouteHeader: View {
     let draft: PhoneRouteDraft
     let settings: MovementSettings
     let changeSpeedPercent: (Int) -> Void
+    let onPlaybackButtonsFrameChange: (CGRect?) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -142,6 +143,10 @@ struct RouteHeader: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                onPlaybackButtonsFrameChange(frame)
+            }
+            .onDisappear { onPlaybackButtonsFrameChange(nil) }
         }
     }
 

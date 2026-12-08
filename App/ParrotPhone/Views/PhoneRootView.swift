@@ -25,6 +25,7 @@ struct PhoneRootView: View {
     private static let grabberClearance: CGFloat = 20
     private static let playbackSpacing: CGFloat = 12
     private static let estimatedPlaybackHeaderHeight: CGFloat = 50
+    private static let mapAttributionClearance: CGFloat = 28
     private static let expandedMapClearance: CGFloat = 110
     private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
 
@@ -40,6 +41,9 @@ struct PhoneRootView: View {
     @State private var measuredPlaybackHeaderHeight: CGFloat?
     @State private var attributionCoverage: CGFloat?
     @State private var measuredSheetHeight: CGFloat?
+    @State private var routePlaybackButtonsFrame: CGRect?
+    @State private var routeListFrame: CGRect?
+    @State private var tabBarTop: CGFloat?
     @State private var showsSheetDetails = false
     @State private var showsCompactPlayback = true
     @State private var mapHeight: CGFloat = 800
@@ -119,9 +123,10 @@ struct PhoneRootView: View {
     private var smallHeight: CGFloat {
         var height = collapsedContentHeight - rootInsets.bottom
         if #available(iOS 26, *), !session.hasPlayback {
-            // Calibrated in the iPhone 17 simulator: +20 keeps iOS 26 floating card style with even
-            // gaps around the capsule (about +30 flips to full width). Playback uses standard sizing.
-            height += 20
+            // Keep the calibrated iPhone 17 correction at 34 pt of bottom safe area.
+            // With no home indicator, remove the roughly 24 pt of extra space seen on SE.
+            let insetFraction = min(34, max(0, rootInsets.bottom)) / 34
+            height += -4 + 24 * insetFraction
         }
         #if DEBUG
         height += Self.debugCollapsedAdjust
@@ -183,9 +188,16 @@ struct PhoneRootView: View {
 
     private var joystickBottomMargin: CGFloat { joystickExposedHeight >= 128 ? 14 : 6 }
 
+    private var joystickBottomClearance: CGFloat {
+        let sheetClearance = max(rootInsets.bottom, joystickCoveredBottom) + joystickBottomMargin
+        // MapKit follows live coverage up to medium. Above medium the sheet can already clear the logo.
+        let attributionClearance = max(rootInsets.bottom, liveCoveredBottom) + Self.mapAttributionClearance
+        return max(sheetClearance, attributionClearance)
+    }
+
     private var joystickSizing: FloatingJoystick.Sizing? {
         guard joystickVisible else { return nil }
-        let availableHeight = joystickExposedHeight - joystickBottomMargin
+        let availableHeight = joystickExposedHeight + joystickCoveredBottom - joystickBottomClearance
         // Leave room beside the map controls when the pad reaches their vertical span.
         let desiredDiameter = joystickExpanded ? FloatingJoystick.expandedDiameter : FloatingJoystick.regularDiameter
         let desiredHeight = desiredDiameter + 16
@@ -207,7 +219,7 @@ struct PhoneRootView: View {
         if let sizing = joystickSizing {
             FloatingJoystick(session: session, expanded: $joystickExpanded, turbo: $joystickTurbo, sizing: sizing)
                 .padding(.leading, 16)
-                .padding(.bottom, max(0, joystickCoveredBottom - rootInsets.bottom) + joystickBottomMargin)
+                .padding(.bottom, joystickBottomClearance - rootInsets.bottom)
         }
     }
 
@@ -371,6 +383,9 @@ struct PhoneRootView: View {
                     }
 
                     PhoneTabBar(tab: $tab, selection: tabSelection)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
+                            tabBarTop = top
+                        }
                         .padding([.horizontal, .bottom], PhoneTabBar.edgeGap)
                         .background {
                             if #unavailable(iOS 26) {
@@ -438,7 +453,11 @@ struct PhoneRootView: View {
             TeleportTab(session: session, places: places, pin: pin,
                         showsDetails: true, onChoose: selectPlace)
         case .route:
-            RouteTab(session: session, library: library, draft: routeDraft)
+            RouteTab(session: session, library: library, draft: routeDraft) { frame in
+                routePlaybackButtonsFrame = frame
+            } onListFrameChange: { frame in
+                routeListFrame = frame
+            }
         case .wander:
             WanderTab(session: session, ambient: ambient, library: library, area: $draftWander)
         case .house:
@@ -514,7 +533,10 @@ struct PhoneRootView: View {
     private var tabShowsPlayback: Bool {
         guard !searchShowingResults else { return false }
         switch tab {
-        case .route: return session.playingRoute != nil
+        case .route:
+            guard session.playingRoute != nil, let frame = routePlaybackButtonsFrame,
+                  let routeListFrame, let tabBarTop else { return false }
+            return routeListFrame.contains(frame) && frame.maxY <= tabBarTop
         case .wander, .house: return session.playingAmbient != nil
         case .teleport: return false
         }

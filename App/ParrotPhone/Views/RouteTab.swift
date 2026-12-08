@@ -6,6 +6,8 @@ struct RouteTab: View {
     let library: LibraryModel
 
     let draft: PhoneRouteDraft
+    let onPlaybackButtonsFrameChange: (CGRect?) -> Void
+    let onListFrameChange: (CGRect) -> Void
     @State private var editMode: EditMode = .inactive
 
     /// The draft is owned by PhoneRootView so it survives switching tabs.
@@ -24,7 +26,9 @@ struct RouteTab: View {
     }
 
     private var header: some View {
-        RouteHeader(session: session, draft: draft, settings: requestedSettings, changeSpeedPercent: changePlayingSpeedPercent)
+        RouteHeader(session: session, draft: draft, settings: requestedSettings,
+                    changeSpeedPercent: changePlayingSpeedPercent,
+                    onPlaybackButtonsFrameChange: onPlaybackButtonsFrameChange)
     }
 
     var body: some View {
@@ -51,6 +55,9 @@ struct RouteTab: View {
             .scrollDismissesKeyboard(.interactively)
             .environment(\.editMode, $editMode)
             .phoneTabBarScrollClearance()
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                onListFrameChange(frame)
+            }
         }
     }
 
