@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import ParrotCore
 import Testing
 @testable import ParrotPhone
@@ -28,6 +29,34 @@ struct CurrentLocationChoiceTests {
                                               isUpdating: true) == nil)
         #expect(CurrentLocationChoice.resolve(isFaking: isFaking, simulated: simulated, real: real,
                                               isUncertain: true) == nil)
+    }
+}
+
+@MainActor
+struct CurrentLocationReadTests {
+    @Test(arguments: [true, false]) func publishesFixOutcomeWithoutQueryChanges(succeeds: Bool) async {
+        let model = CurrentLocationRead()
+        let locator = FakeLocator()
+        let read = Suspension()
+        locator.reading = read
+        if !succeeds { locator.result = nil }
+        let store = StartSpotStore(locator: locator, defaults: makeDefaults())
+
+        let refresh = Task { await model.refresh { await store.freshLocation() } }
+        await read.waitForEntry()
+
+        await confirmation("The location state invalidates its observer") { changed in
+            withObservationTracking {
+                #expect(model.state == .locating)
+            } onChange: {
+                changed()
+            }
+
+            read.resume()
+            await refresh.value
+            #expect(model.state == (locator.result.map(CurrentLocationRead.State.ready) ?? .unavailable))
+        }
+        #expect(locator.reads == 1)
     }
 }
 

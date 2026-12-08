@@ -19,34 +19,38 @@ struct PlaceSearchPanel: View {
     @State private var message: String?
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
-    @State private var realFix: Coordinate?
-    @State private var realFixFailed = false
-    @State private var realFixTask: Task<Void, Never>?
+    @State private var locationRead = CurrentLocationRead()
     @FocusState private var focused: Bool
 
-    private var showsCurrentLocation: Bool {
-        (currentLocation != nil || home != nil) && focused && query.isEmpty && results.isEmpty && message == nil
+    private var showsSuggestions: Bool {
+        showsSheetDetails && (currentLocation != nil || home != nil)
+            && query.isEmpty && results.isEmpty && message == nil
     }
 
-    private var currentCoordinate: Coordinate? {
+    private var canReadReal: Bool {
+        showsSheetDetails && currentLocation?.canReadReal == true
+    }
+
+    private func currentCoordinate(for state: CurrentLocationRead.State) -> Coordinate? {
         guard let currentLocation else { return nil }
         return CurrentLocationChoice.resolve(isFaking: currentLocation.isFaking,
                                              simulated: currentLocation.simulated,
-                                             real: currentLocation.canReadReal ? realFix : nil,
+                                             real: canReadReal ? state.coordinate : nil,
                                              isUpdating: currentLocation.isUpdating,
                                              isUncertain: currentLocation.isUncertain)
     }
 
     var body: some View {
+        // Track the read in the panel body so the lazy List rows receive each update.
+        let locationState = locationRead.state
+        let showingResults = (showsSuggestions && focused) || !results.isEmpty || message != nil
+
         VStack(spacing: 4) {
             field.padding(.horizontal, 18)
-            if showsCurrentLocation || !results.isEmpty || message != nil {
+            if showingResults {
                 List {
-                    if showsCurrentLocation {
-                        Section {
-                            currentLocationRow
-                            if let home { homeRow(home) }
-                        }
+                    if showsSuggestions {
+                        Section { suggestionRows(locationState) }
                     }
                     if !results.isEmpty {
                         Section("Search results") {
@@ -63,28 +67,26 @@ struct PlaceSearchPanel: View {
                 .scrollContentBackground(.hidden)
                 .scrollDismissesKeyboard(.interactively)
                 .phoneTabBarScrollClearance()
+            } else if showsSuggestions {
+                VStack(spacing: 4) { suggestionRows(locationState) }
+                    .padding(.horizontal, 18)
             }
         }
         .onChange(of: focused) { _, isFocused in
-            if isFocused {
-                onFocus()
-                refreshRealFix()
-            } else {
-                cancelRealFix()
-            }
+            if isFocused { onFocus() }
         }
-        .onChange(of: currentLocation?.canReadReal) { _, _ in
-            if focused { refreshRealFix() }
+        .task(id: canReadReal) {
+            await locationRead.refresh(canReadReal ? currentLocation?.readReal : nil)
         }
         .onChange(of: isCompact) { _, compact in if compact { focused = false } }
         .onChange(of: showsSheetDetails) { _, visible in if !visible { focused = false } }
         .onChange(of: query) { _, _ in clearResults() }
-        .onChange(of: showsCurrentLocation || !results.isEmpty || message != nil, initial: true) { _, showingResults in
+        .onChange(of: showingResults, initial: true) { _, showingResults in
             if isShowingResults != showingResults { isShowingResults = showingResults }
         }
         .onDisappear {
             searchTask?.cancel()
-            cancelRealFix()
+            locationRead.reset()
             if isShowingResults { isShowingResults = false }
         }
     }
@@ -110,14 +112,19 @@ struct PlaceSearchPanel: View {
         .background(.quaternary.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var currentLocationRow: some View {
-        let coordinate = currentCoordinate
+    @ViewBuilder private func suggestionRows(_ state: CurrentLocationRead.State) -> some View {
+        if currentLocation != nil { currentLocationRow(state) }
+        if let home { homeRow(home) }
+    }
+
+    private func currentLocationRow(_ state: CurrentLocationRead.State) -> some View {
+        let coordinate = currentCoordinate(for: state)
         let subtitle: String
         if let coordinate {
             subtitle = String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)
         } else if currentLocation?.isUpdating == true {
             subtitle = "Updating…"
-        } else if currentLocation?.canReadReal == true && !realFixFailed {
+        } else if canReadReal && state == .locating {
             subtitle = "Locating…"
         } else {
             subtitle = "Location unavailable"
@@ -181,28 +188,8 @@ struct PlaceSearchPanel: View {
         .accessibilityHint(source.saved == nil ? "Opens setup to save your home" : "Adds a stop at your saved home")
     }
 
-    /// Refreshes while focused whenever real location becomes available.
-    private func refreshRealFix() {
-        cancelRealFix()
-        guard let currentLocation, currentLocation.canReadReal else { return }
-        realFixTask = Task {
-            let fix = await currentLocation.readReal()
-            guard !Task.isCancelled else { return }
-            realFixTask = nil
-            realFix = fix
-            realFixFailed = fix == nil
-        }
-    }
-
-    private func cancelRealFix() {
-        realFixTask?.cancel()
-        realFixTask = nil
-        realFix = nil
-        realFixFailed = false
-    }
-
     private func chooseCurrentLocation() {
-        guard let coordinate = currentCoordinate else { return }
+        guard let coordinate = currentCoordinate(for: locationRead.state) else { return }
         choose(PlaceResult(name: "Current Location", subtitle: "", coordinate: coordinate))
     }
 
