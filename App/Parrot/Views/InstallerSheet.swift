@@ -233,7 +233,7 @@ struct InstallerSheet: View {
         }
         if !installer.status.isEmpty { detail(installer.status) }
         VStack(alignment: .leading, spacing: 14) {
-            field("Apple ID", focused: focus == .appleID) {
+            field("Apple ID", focused: focus == .appleID, focusRingOpacity: 0.35) {
                 TextField("", text: $installer.email, prompt: Text("name@icloud.com"))
                     .accessibilityLabel("Apple ID")
                     .textContentType(.username)
@@ -297,7 +297,8 @@ struct InstallerSheet: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func field<Content: View>(_ label: String, focused: Bool, @ViewBuilder content: () -> Content) -> some View {
+    private func field<Content: View>(_ label: String, focused: Bool, focusRingOpacity: Double = 0.18,
+                                      @ViewBuilder content: () -> Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8)
         return VStack(alignment: .leading, spacing: 6) {
             Text(label).font(.system(size: 12, weight: .semibold)).accessibilityHidden(true)
@@ -313,7 +314,7 @@ struct InstallerSheet: View {
                 }
                 .overlay {
                     if focused {
-                        shape.strokeBorder(installerRed.opacity(0.18), lineWidth: 3)
+                        shape.strokeBorder(installerRed.opacity(focusRingOpacity), lineWidth: 3)
                             .padding(-3)
                             .allowsHitTesting(false)
                     }
@@ -363,7 +364,7 @@ struct InstallerSheet: View {
             }
             if showsSignIn || (canShowSignIn && needsRestartCheck) {
                 Button(installer.renewing ? "Renew" : "Install") { installer.startManual() }
-                    .buttonStyle(InstallerActionStyle(primary: true, dark: dark))
+                    .buttonStyle(InstallerActionStyle(primary: true, dark: dark, usesFadedRedWhenDisabled: true))
                     .keyboardShortcut(installer.canStartManual ? .defaultAction : nil)
                     .disabled(!installer.canStartManual)
             }
@@ -445,22 +446,27 @@ private struct InstallerToggleStyle: ToggleStyle {
 private struct InstallerActionStyle: ButtonStyle {
     let primary: Bool
     let dark: Bool
+    var usesFadedRedWhenDisabled = false
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 7)
-        let fill = primary ? installerRed : dark ? Color(white: 0.23) : .white
-        let border = primary ? Color(red: 193/255, green: 53/255, blue: 33/255)
-                                        : Color(white: dark ? 0.28 : 0.82)
+        let fadedRed = primary && !enabled && usesFadedRedWhenDisabled
+        let fill = primary ? installerRed.opacity(fadedRed ? 0.22 : 1) : dark ? Color(white: 0.23) : .white
+        let border = primary ? Color(red: 193/255, green: 53/255, blue: 33/255).opacity(fadedRed ? 0.22 : 1)
+                             : Color(white: dark ? 0.28 : 0.82)
+        let labelColor: Color = fadedRed
+            ? (dark ? Color(red: 1, green: 0.62, blue: 0.55) : installerRed.opacity(0.75))
+            : (primary ? .white : enabled ? .primary : .secondary)
         configuration.label
             .font(.system(size: 13, weight: primary ? .semibold : .medium))
-            .foregroundStyle(primary ? Color.white : enabled ? .primary : .secondary)
+            .foregroundStyle(labelColor)
             .padding(.horizontal, primary ? 26 : 18)
             .frame(height: 30)
             .background(fill, in: shape)
             .overlay { shape.strokeBorder(border, lineWidth: 1) }
             .overlay { shape.fill(.black.opacity(configuration.isPressed ? 0.12 : 0)) }
-            .opacity(primary && !enabled ? 0.4 : 1)
+            .opacity(primary && !enabled && !fadedRed ? 0.4 : 1)
             .contentShape(shape)
     }
 }
