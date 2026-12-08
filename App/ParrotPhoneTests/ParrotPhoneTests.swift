@@ -273,6 +273,10 @@ let spot = Coordinate(latitude: 1, longitude: 2)
             let full = JoystickMath.magnitude(dx: 30, dy: 40, radius: 50)
             #expect(JoystickMath.speed(mode: mode, magnitude: full, sliderFraction: 0.25, turbo: true) == selected)
         }
+        #expect(JoystickMath.supportsTurbo(mode: .walk))
+        #expect(!JoystickMath.supportsTurbo(mode: .bike))
+        #expect(!JoystickMath.supportsTurbo(mode: .drive))
+        #expect(JoystickMath.speedRange(mode: .bike, turbo: true) == TravelMode.bike.speedRange)
         #expect(JoystickMath.speedRange(mode: .drive, turbo: true) == TravelMode.drive.speedRange)
     }
 
@@ -423,6 +427,20 @@ let spot = Coordinate(latitude: 1, longitude: 2)
         model.setStick(heading: 0, magnitude: 1)
         await model.tick()
         #expect(control.setCount == 2)
+    }
+
+    @Test(arguments: [CGSize(width: 289, height: 130), CGSize(width: 289, height: 180),
+                      CGSize(width: 289, height: 260), CGSize(width: 350, height: 300),
+                      CGSize(width: 220, height: 200)])
+    @MainActor func expandedPadKeepsSpeedControls(_ size: CGSize) throws {
+        let sizing = try #require(FloatingJoystick.Sizing(width: size.width, height: size.height,
+                                                          expanded: true, advanced: true))
+        #expect(sizing.showsSpeedSlider)
+        #expect(sizing.diameter >= 96)
+        let occupiedWidth = sizing.diameter + 70 + (sizing.speedSliderBelow ? 0 : sizing.sliderWidth + 10)
+        let occupiedHeight = sizing.diameter + 16 + (sizing.speedSliderBelow ? 44 : 0)
+        #expect(occupiedWidth <= size.width)
+        #expect(occupiedHeight <= size.height)
     }
 
     @Test @MainActor func padSizingKeepsSliderBesideOrBelowWhenSpacePermits() throws {
@@ -682,7 +700,27 @@ enum GoHomeInterruption: CaseIterable, Sendable {
         #expect(!model.isFaking)
     }
 
-    @Test func autoRestoreOnArrival() async {
+    @Test func savedHomeArrivalHoldsTheAcknowledgedFix() async throws {
+        let (model, locator, control) = makeSession()
+        let savedHome = Coordinate(latitude: 10, longitude: 20.000001)
+        model.settings.home = SavedHome(coordinate: savedHome, name: "Saved address")
+        await model.teleport(to: doorstep)
+        model.requestGoHome()
+        await model.planTask?.value
+        try #require(model.goHomeIsSavedHome)
+        // The arrival action follows the confirmed target even if settings change during the drive.
+        model.settings.home = nil
+        await model.confirmGoHome()
+        #expect(await waitUntil { model.goHomePhase == .idle })
+        #expect(model.state == .idle)
+        #expect(model.isFaking && !model.isLocationUncertain)
+        #expect(model.current == savedHome && control.lastLocation == savedHome)
+        #expect(model.placeName == "Home")
+        #expect(control.clearCount == 0)
+        #expect(model.startSpots.startSpot == locator.result)
+    }
+
+    @Test func autoRestoreOnArrivalAtStartSpot() async {
         let (m, _, control) = makeSession()
         await m.teleport(to: doorstep, name: "A")
         m.requestGoHome()

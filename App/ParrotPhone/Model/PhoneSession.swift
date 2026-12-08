@@ -364,8 +364,9 @@ final class PhoneSession {
     private(set) var isFaking = false
     private(set) var isLocationUncertain = false
     private(set) var isRestoring = false
-    private var isSubmittingLocation = false
+    private(set) var isSubmittingLocation = false
     private(set) var realLocationRestoredAt: Date?
+    private(set) var lastSimulatedLocationBeforeRestore: Coordinate?
     private(set) var message: String? {
         didSet {
             if let message, message != oldValue { ParrotLog.write(.ui, "Session message: \(message)") }
@@ -755,6 +756,7 @@ final class PhoneSession {
     private func finishRestore() {
         startSpots.clear()
         candidateStartSpot = nil
+        lastSimulatedLocationBeforeRestore = current ?? lastSimulatedLocationBeforeRestore
         realLocationRestoredAt = Date()
         isFaking = false
         isLocationUncertain = false
@@ -883,17 +885,25 @@ final class PhoneSession {
     private func checkArrival() async {
         guard goHomePhase == .driving, case .finished = state, arrivalTask == nil,
               let destination = playingRoute?.path.last else { return }
-        // Core publishes .finished before delivering the final fix. Restore only
-        // after the device has acknowledged the destination, including a zero-length drive.
+        // Core publishes .finished before delivering the final fix. Wait for the
+        // device to acknowledge the destination, including a zero-length drive.
         guard await player.lastAcknowledgedFix?.coordinate == destination,
               goHomePhase == .driving, case .finished = state, arrivalTask == nil else { return }
         arrivalTask = Task { [weak self] in
             guard let self else { return }
             await withCommand {
                 guard !Task.isCancelled, goHomePhase == .driving, case .finished = state else { return }
-                arrivalTask = nil
                 ParrotLog.write(.playback, "Go home destination acknowledged")
-                await restoreLocation()
+                if goHomeIsSavedHome {
+                    // The final write already set the override. Stop playback and hold that fix.
+                    await stopPlayback()
+                    placeName = "Home"
+                    arrivalTask = nil
+                    resetGoHome()
+                } else {
+                    arrivalTask = nil
+                    await restoreLocation()
+                }
             }
         }
     }

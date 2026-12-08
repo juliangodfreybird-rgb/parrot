@@ -14,6 +14,8 @@ protocol OneShotLocator: AnyObject {
 final class StartSpotStore {
     private let locator: OneShotLocator
     private let defaults: UserDefaults
+    private var isReading = false
+    private var waiters: [UUID: CheckedContinuation<Coordinate?, Never>] = [:]
     private static let key = "parrot.startSpot"
     private(set) var startSpot: Coordinate?
 
@@ -28,11 +30,34 @@ final class StartSpotStore {
     /// Read before the first fake write. A previously saved spot survives relaunch.
     func readForFake() async -> Coordinate? {
         if let startSpot { return startSpot }
-        return await locator.currentLocation()
+        return await freshLocation()
     }
 
     /// A fresh one-shot reading of where the phone really is, ignoring any saved start spot.
-    func freshLocation() async -> Coordinate? { await locator.currentLocation() }
+    func freshLocation() async -> Coordinate? {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                waiters[id] = continuation
+                guard !isReading else { return }
+                isReading = true
+                Task { @MainActor in
+                    let fix = await locator.currentLocation()
+                    let pending = waiters
+                    waiters.removeAll()
+                    isReading = false
+                    for waiter in pending.values { waiter.resume(returning: fix) }
+                }
+            }
+        } onCancel: {
+            // Cancel this caller's wait without interrupting the shared Core Location request.
+            Task { @MainActor in self.waiters.removeValue(forKey: id)?.resume(returning: nil) }
+        }
+    }
 
     /// Keep the reading once the first fake write succeeds.
     func remember(_ coordinate: Coordinate?) {

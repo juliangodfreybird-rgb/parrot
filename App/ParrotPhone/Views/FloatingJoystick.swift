@@ -40,22 +40,26 @@ struct FloatingJoystick: View {
             guard stickWidth >= mountDiameter else { return nil }
             let columnSpacing: CGFloat = compact ? 4 : 10
             let minimumSliderWidth: CGFloat = compact ? 64 : speedColumnWidth
-            sliderWidth = min(speedColumnWidth, max(minimumSliderWidth, stickWidth - minimumDiameter - columnSpacing))
-            let columnWidth = sliderWidth + columnSpacing
-            let fitsBeside = stickWidth - columnWidth >= minimumDiameter
+            let besideSliderWidth = min(speedColumnWidth, max(minimumSliderWidth, stickWidth - minimumDiameter - columnSpacing))
+            let columnWidth = besideSliderWidth + columnSpacing
+            let besideDiameter = min(maxDiameter, stickWidth - columnWidth)
             // Below the row, the slider and checkbox share a horizontal line.
             let speedRowHeight: CGFloat = 44
-            let belowMinimum = min(minimumDiameter, stickWidth)
-            let fitsBelow = height - 2 * padding - speedRowHeight >= max(belowMinimum, compact ? controlSize : 0)
+            let belowDiameter = min(maxDiameter, stickWidth, height - 2 * padding - speedRowHeight)
+            let fitsBeside = besideDiameter >= mountDiameter
+            let fitsBelow = belowDiameter >= max(mountDiameter, compact ? controlSize : 0)
             self.compact = compact
             self.padding = padding
             self.controlSize = controlSize
-            speedSliderBelow = advanced && !fitsBeside && fitsBelow
+            speedSliderBelow = advanced && fitsBelow
+                && (!fitsBeside || (besideDiameter < minimumDiameter && belowDiameter > besideDiameter))
             showsSpeedSlider = advanced && (fitsBeside || fitsBelow)
             if speedSliderBelow {
-                diameter = min(maxDiameter, stickWidth, height - 2 * padding - speedRowHeight)
+                diameter = belowDiameter
+                sliderWidth = min(speedColumnWidth, (diameter + controlWidth - 10) / 2)
             } else {
-                diameter = min(maxDiameter, stickWidth - (showsSpeedSlider ? columnWidth : 0))
+                diameter = showsSpeedSlider ? besideDiameter : min(maxDiameter, stickWidth)
+                sliderWidth = besideSliderWidth
             }
         }
     }
@@ -71,7 +75,7 @@ struct FloatingJoystick: View {
                         if !compact { speedReadout }
                         speedSlider.frame(height: 24)
                     }
-                    if session.mode != .drive { turboButton }
+                    if showsTurbo { turboButton }
                 }
                 .frame(width: sizing.diameter + (compact ? 2 * controlSize + 40 : controlSize + 10), height: 40)
             }
@@ -128,7 +132,7 @@ struct FloatingJoystick: View {
                 VStack(alignment: .leading, spacing: compact ? 0 : 4) {
                     if !compact { speedReadout }
                     speedSlider
-                    if session.mode != .drive { turboButton }
+                    if showsTurbo { turboButton }
                 }
                 .frame(width: sizing.sliderWidth)
             }
@@ -141,9 +145,11 @@ struct FloatingJoystick: View {
             .lineLimit(1)
     }
 
+    private var showsTurbo: Bool { JoystickMath.supportsTurbo(mode: session.mode) }
+
     private var speedSlider: some View {
         Slider(value: $session.sliderFraction) { Text("Speed") }
-            .tint(turbo && session.mode != .drive ? ParrotPalette.parrotOrange : nil)
+            .tint(turbo && showsTurbo ? ParrotPalette.parrotOrange : nil)
             .frame(height: sizing.compact ? 24 : nil)
     }
 
@@ -160,7 +166,7 @@ struct FloatingJoystick: View {
         .foregroundStyle(turbo ? ParrotPalette.parrotOrange : Color.primary)
         .accessibilityLabel("Turbo")
         .accessibilityValue(turbo ? "On" : "Off")
-        .accessibilityHint("Raises joystick top speed to at least 10 mph")
+        .accessibilityHint("Raises joystick top speed to 10 mph")
     }
 
     private func stick(diameter: CGFloat) -> some View {

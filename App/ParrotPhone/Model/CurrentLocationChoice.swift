@@ -2,16 +2,19 @@ import ParrotCore
 
 /// Picks the coordinate for the search panel's "Current Location" row.
 enum CurrentLocationChoice {
-    /// Faking means where the phone appears to be; otherwise the real fix. Nil means unavailable.
-    static func resolve(isSimulating: Bool, simulated: Coordinate?, real: Coordinate?) -> Coordinate? {
-        isSimulating ? simulated : real
+    static func resolve(isFaking: Bool, simulated: Coordinate?, real: Coordinate?,
+                        isUpdating: Bool = false, isUncertain: Bool = false) -> Coordinate? {
+        guard !isUpdating, !isUncertain else { return nil }
+        return isFaking ? simulated : real
     }
 }
 
 /// What the search panel needs to offer "Current Location".
 struct CurrentLocationSource {
-    let isSimulating: Bool
+    let isFaking: Bool
     let simulated: Coordinate?
+    let isUpdating: Bool
+    let isUncertain: Bool
     /// Whether it is OK to read (and possibly prompt for) the real location right now.
     let canReadReal: Bool
     let readReal: @MainActor () async -> Coordinate?

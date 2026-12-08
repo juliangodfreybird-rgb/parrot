@@ -20,10 +20,15 @@ enum JoystickMath {
         min(max(speed, mode.speedRange.lowerBound), mode.speedRange.upperBound)
     }
 
+    private static let turboTopSpeed = 4.4704 // 10 mph in meters per second.
+
+    static func supportsTurbo(mode: TravelMode) -> Bool {
+        mode.speedRange.upperBound < turboTopSpeed
+    }
+
     static func speedRange(mode: TravelMode, turbo: Bool) -> ClosedRange<Double> {
-        guard turbo else { return mode.speedRange }
-        let topSpeed = 4.4704 // 10 mph in meters per second.
-        return mode.speedRange.lowerBound...max(mode.speedRange.upperBound, topSpeed)
+        guard turbo, supportsTurbo(mode: mode) else { return mode.speedRange }
+        return mode.speedRange.lowerBound...turboTopSpeed
     }
 
     static func normalSliderFraction(mode: TravelMode, turboFraction: Double) -> Double {

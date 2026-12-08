@@ -471,8 +471,11 @@ struct PhoneRootView: View {
         let hasSeen = UserDefaults.standard.bool(forKey: TutorialPolicy.seenKey)
         let tutorialShowing = TutorialPolicy.shouldAutoShow(hasSeen: hasSeen, environment: ProcessInfo.processInfo.environment)
         let session = session
-        return CurrentLocationSource(isSimulating: !session.showsRealLocation, simulated: session.current,
-                                     canReadReal: !tutorialShowing && scenePhase == .active,
+        return CurrentLocationSource(isFaking: session.isFaking, simulated: session.current,
+                                     isUpdating: session.isRestoring || session.isSubmittingLocation
+                                         || session.teleportDestination != nil,
+                                     isUncertain: session.isLocationUncertain,
+                                     canReadReal: session.showsRealLocation && !tutorialShowing && scenePhase == .active,
                                      readReal: { await session.startSpots.freshLocation() })
     }
 
@@ -944,11 +947,16 @@ private struct GoHomeConfirmation: View {
                 if session.goHomePhase == .planning {
                     ProgressView("Planning the drive…")
                 } else if session.pendingRoute != nil {
-                    Text("Parrot will drive \(session.goHomeIsSavedHome ? "to Home" : "back to where you started"), \(session.homeDistanceText) away. Estimated time \(session.homeETAText).")
+                    if session.goHomeIsSavedHome {
+                        Text("Home is \(session.homeDistanceText) away. Estimated time \(session.homeETAText).")
+                    } else {
+                        Text("Parrot will drive back to where you started, \(session.homeDistanceText) away. Estimated time \(session.homeETAText).")
+                    }
                     if let note = session.homePlanNote { Text(note).font(.footnote).foregroundStyle(.secondary) }
                 }
                 Button { Task { await session.confirmGoHome() } } label: {
-                    Text("Drive home").frame(maxWidth: .infinity)
+                    Text(session.goHomeIsSavedHome ? "Drive to Home and stay there" : "Drive home")
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(ParrotPrimaryButtonStyle())
                 .disabled(session.goHomePhase != .confirming)

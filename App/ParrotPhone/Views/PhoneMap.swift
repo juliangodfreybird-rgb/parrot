@@ -61,6 +61,14 @@ struct PhoneMap: View {
         return realLocation.location
     }
 
+    private static var allowsDemoLocation: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1"
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
         MapReader { proxy in
             Map(position: $camera) {
@@ -154,11 +162,14 @@ struct PhoneMap: View {
                 for try await update in CLLocationUpdate.liveUpdates() {
                     guard !Task.isCancelled, tracking == realLocationTracking else { return }
                     guard let location = update.location, location.horizontalAccuracy >= 0 else { continue }
-                    #if !targetEnvironment(simulator)
-                    guard location.sourceInformation?.isSimulatedBySoftware != true else { continue }
-                    #endif
-                    // A stationary device can deliver a cached fix to this new subscription.
-                    // Scope the fix to the restore that started tracking, regardless of its timestamp.
+                    guard RealLocationFixPolicy.accepts(
+                        timestamp: location.timestamp,
+                        isSimulated: location.sourceInformation?.isSimulatedBySoftware,
+                        coordinate: Coordinate(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude),
+                        restoredAt: tracking.restoredAt, receivedAt: Date(),
+                        lastSimulated: session.lastSimulatedLocationBeforeRestore,
+                        allowsDemoLocation: Self.allowsDemoLocation
+                    ) else { continue }
                     #if DEBUG
                     if realLocation == nil {
                         ParrotLog.write(.location, "Real-location marker received its first fix")
@@ -278,6 +289,20 @@ struct PhoneMap: View {
             .background(color.gradient, in: Circle())
             .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
             .shadow(radius: 2, y: 1)
+    }
+}
+
+enum RealLocationFixPolicy {
+    static func accepts(timestamp: Date, isSimulated: Bool?, coordinate: Coordinate,
+                        restoredAt: Date?, receivedAt: Date, lastSimulated: Coordinate?,
+                        allowsDemoLocation: Bool) -> Bool {
+        if isSimulated == true { return allowsDemoLocation }
+        if isSimulated == false { return true }
+        guard let restoredAt, timestamp < restoredAt else { return true }
+        // A stationary phone may only supply a cached fix. Give Core Location time
+        // to settle and require separation from the last known software override.
+        guard receivedAt.timeIntervalSince(restoredAt) >= 2, let lastSimulated else { return false }
+        return coordinate.distance(to: lastSimulated) > 30
     }
 }
 

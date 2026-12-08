@@ -21,7 +21,7 @@ struct PlaceSearchPanel: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var realFix: Coordinate?
     @State private var realFixFailed = false
-    @State private var isReadingReal = false
+    @State private var realFixTask: Task<Void, Never>?
     @FocusState private var focused: Bool
 
     private var showsCurrentLocation: Bool {
@@ -30,13 +30,11 @@ struct PlaceSearchPanel: View {
 
     private var currentCoordinate: Coordinate? {
         guard let currentLocation else { return nil }
-        return CurrentLocationChoice.resolve(isSimulating: currentLocation.isSimulating,
-                                             simulated: currentLocation.simulated, real: realFix)
-    }
-
-    private var currentLocationUnavailable: Bool {
-        guard let currentLocation else { return true }
-        return currentCoordinate == nil && (currentLocation.isSimulating || realFixFailed)
+        return CurrentLocationChoice.resolve(isFaking: currentLocation.isFaking,
+                                             simulated: currentLocation.simulated,
+                                             real: currentLocation.canReadReal ? realFix : nil,
+                                             isUpdating: currentLocation.isUpdating,
+                                             isUncertain: currentLocation.isUncertain)
     }
 
     var body: some View {
@@ -71,7 +69,12 @@ struct PlaceSearchPanel: View {
             if isFocused {
                 onFocus()
                 refreshRealFix()
+            } else {
+                cancelRealFix()
             }
+        }
+        .onChange(of: currentLocation?.canReadReal) { _, _ in
+            if focused { refreshRealFix() }
         }
         .onChange(of: isCompact) { _, compact in if compact { focused = false } }
         .onChange(of: showsSheetDetails) { _, visible in if !visible { focused = false } }
@@ -81,6 +84,7 @@ struct PlaceSearchPanel: View {
         }
         .onDisappear {
             searchTask?.cancel()
+            cancelRealFix()
             if isShowingResults { isShowingResults = false }
         }
     }
@@ -107,16 +111,24 @@ struct PlaceSearchPanel: View {
     }
 
     private var currentLocationRow: some View {
-        let unavailable = currentLocationUnavailable
-        let subtitle = unavailable ? "Location unavailable"
-            : currentCoordinate.map { String(format: "%.4f, %.4f", $0.latitude, $0.longitude) } ?? "Where your iPhone is now"
+        let coordinate = currentCoordinate
+        let subtitle: String
+        if let coordinate {
+            subtitle = String(format: "%.4f, %.4f", coordinate.latitude, coordinate.longitude)
+        } else if currentLocation?.isUpdating == true {
+            subtitle = "Updating…"
+        } else if currentLocation?.canReadReal == true && !realFixFailed {
+            subtitle = "Locating…"
+        } else {
+            subtitle = "Location unavailable"
+        }
         return Button { chooseCurrentLocation() } label: {
             HStack(spacing: 12) {
                 Image(systemName: "location.fill")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 32, height: 32)
-                    .background(unavailable ? Color.secondary : ParrotPalette.accent, in: Circle())
+                    .background(coordinate == nil ? Color.secondary : ParrotPalette.accent, in: Circle())
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Current Location")
@@ -129,7 +141,7 @@ struct PlaceSearchPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(unavailable)
+        .disabled(coordinate == nil)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Current Location")
         .accessibilityValue(subtitle)
@@ -169,18 +181,24 @@ struct PlaceSearchPanel: View {
         .accessibilityHint(source.saved == nil ? "Opens setup to save your home" : "Adds a stop at your saved home")
     }
 
-    /// Reads the real location once per focus, only when not faking and the tutorial isn't showing.
+    /// Refreshes while focused whenever real location becomes available.
     private func refreshRealFix() {
-        guard let currentLocation, !currentLocation.isSimulating, currentLocation.canReadReal,
-              !isReadingReal else { return }
-        isReadingReal = true
-        realFixFailed = false
-        Task {
+        cancelRealFix()
+        guard let currentLocation, currentLocation.canReadReal else { return }
+        realFixTask = Task {
             let fix = await currentLocation.readReal()
-            isReadingReal = false
+            guard !Task.isCancelled else { return }
+            realFixTask = nil
             realFix = fix
             realFixFailed = fix == nil
         }
+    }
+
+    private func cancelRealFix() {
+        realFixTask?.cancel()
+        realFixTask = nil
+        realFix = nil
+        realFixFailed = false
     }
 
     private func chooseCurrentLocation() {

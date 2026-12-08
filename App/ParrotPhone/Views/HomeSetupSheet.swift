@@ -44,8 +44,11 @@ struct HomeSetupSheet: View {
         let hasSeen = UserDefaults.standard.bool(forKey: TutorialPolicy.seenKey)
         let tutorialShowing = TutorialPolicy.shouldAutoShow(hasSeen: hasSeen, environment: ProcessInfo.processInfo.environment)
         let session = session
-        return CurrentLocationSource(isSimulating: !session.showsRealLocation, simulated: session.current,
-                                     canReadReal: !tutorialShowing && scenePhase == .active,
+        return CurrentLocationSource(isFaking: session.isFaking, simulated: session.current,
+                                     isUpdating: session.isRestoring || session.isSubmittingLocation
+                                         || session.teleportDestination != nil,
+                                     isUncertain: session.isLocationUncertain,
+                                     canReadReal: session.showsRealLocation && !tutorialShowing && scenePhase == .active,
                                      readReal: { await session.startSpots.freshLocation() })
     }
 
