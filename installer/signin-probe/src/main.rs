@@ -1,7 +1,12 @@
 use std::{
     env,
-    io::{self, IsTerminal, Write},
-    path::PathBuf,
+    fs::{File, Metadata, OpenOptions},
+    io::{self, IsTerminal, Seek, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::Path,
     process::{Command, ExitCode, Stdio},
     sync::{
         Mutex,
@@ -21,6 +26,7 @@ use isideload::{
 use reqwest::header::HeaderValue;
 use rootcause::prelude::*;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +42,7 @@ enum Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::AnisetteUnavailable => "anisette_unavailable — Check that the local helper is built and works on this Mac.",
+            Self::AnisetteUnavailable => "anisette_unavailable — Rebuild the probe and its sibling helper together in a trusted, non-shared directory.",
             Self::AppleRejectedCredentials => "apple_rejected_credentials — Check your Apple ID and password.",
             Self::TwoFactorFailed => "two_factor_failed — Check your verification code or try another trusted method.",
             Self::AccountAgreementNeeded => "account_agreement_needed — Review pending agreements in your Apple Developer account.",
@@ -48,26 +54,89 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+fn trusted_metadata(metadata: &Metadata) -> bool {
+    // SAFETY: geteuid has no arguments or preconditions.
+    let uid = unsafe { libc::geteuid() };
+    (metadata.uid() == 0 || metadata.uid() == uid) && metadata.mode() & 0o022 == 0
+}
+
+fn verified_helper() -> io::Result<tempfile::TempDir> {
+    let rejected = || io::Error::other("Untrusted anisette helper");
+    let expected = option_env!("PARROT_ANISETTE_SHA256").ok_or_else(rejected)?;
+    let path = env::current_exe()?.with_file_name("parrot-anisette");
+    if path.canonicalize()? != path {
+        return Err(rejected());
+    }
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
+        .open(path.parent().ok_or_else(rejected)?)?;
+    if !trusted_metadata(&directory.metadata()?) {
+        return Err(rejected());
+    }
+
+    // SAFETY: the directory descriptor and NUL-terminated filename are valid.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c"parrot-anisette".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor owned by this function.
+    let mut source = unsafe { File::from_raw_fd(fd) };
+    let metadata = source.metadata()?;
+    if !metadata.is_file() || !trusted_metadata(&metadata) {
+        return Err(rejected());
+    }
+
+    // Use the system temporary directory independently of TMPDIR. Only this
+    // user can reach the private copy, and the original path is never executed.
+    let private = tempfile::Builder::new()
+        .prefix("parrot-anisette-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")?;
+    let mut copy = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(private.path().join("parrot-anisette"))?;
+    io::copy(&mut source, &mut copy)?;
+    copy.rewind()?;
+    let mut digest = Sha256::new();
+    io::copy(&mut copy, &mut digest)?;
+    if format!("{:x}", digest.finalize()) != expected {
+        return Err(rejected());
+    }
+    copy.set_permissions(std::fs::Permissions::from_mode(0o500))?;
+    drop(copy);
+    Ok(private)
+}
+
 #[derive(Deserialize)]
 struct LocalHeaders {
     #[serde(rename = "X-Apple-I-MD")]
-    otp: String,
+    otp: Zeroizing<String>,
     #[serde(rename = "X-Apple-I-MD-M")]
-    machine_id: String,
+    machine_id: Zeroizing<String>,
     #[serde(rename = "X-Apple-I-MD-RINFO")]
-    routing_info: String,
+    routing_info: Zeroizing<String>,
     #[serde(rename = "X-Apple-I-MD-LU")]
-    local_user_id: String,
+    local_user_id: Zeroizing<String>,
     #[serde(rename = "X-Mme-Device-Id")]
-    device_id: String,
+    device_id: Zeroizing<String>,
     #[serde(rename = "X-Mme-Client-Info")]
-    client_info: String,
+    client_info: Zeroizing<String>,
     #[serde(rename = "User-Agent")]
-    user_agent: String,
+    user_agent: Zeroizing<String>,
 }
 
 impl LocalHeaders {
-    fn read(helper: &PathBuf) -> Result<Self, Failure> {
+    fn read(helper: &Path) -> Result<Self, Failure> {
         let output = Command::new(helper)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -105,20 +174,20 @@ impl LocalHeaders {
             && self.routing_info == other.routing_info
     }
 
-    fn into_data(self) -> AnisetteData {
+    fn into_data(mut self) -> AnisetteData {
         AnisetteData::from_local_headers(
-            self.machine_id,
-            self.otp,
-            self.routing_info,
-            self.client_info,
-            self.device_id,
-            self.local_user_id,
+            std::mem::take(&mut *self.machine_id),
+            std::mem::take(&mut *self.otp),
+            std::mem::take(&mut *self.routing_info),
+            std::mem::take(&mut *self.client_info),
+            std::mem::take(&mut *self.device_id),
+            std::mem::take(&mut *self.local_user_id),
         )
     }
 }
 
 struct LocalAnisette {
-    helper: PathBuf,
+    helper: tempfile::TempDir,
     client: AnisetteClientInfo,
     identity: LocalHeaders,
     first: Mutex<Option<AnisetteData>>,
@@ -126,24 +195,19 @@ struct LocalAnisette {
 
 impl LocalAnisette {
     fn new() -> Result<Self, Failure> {
-        let helper = match env::var_os("PARROT_ANISETTE_HELPER") {
-            Some(path) => std::path::absolute(path).map_err(|_| Failure::AnisetteUnavailable)?,
-            None => env::current_exe()
-                .map_err(|_| Failure::AnisetteUnavailable)?
-                .with_file_name("parrot-anisette"),
-        };
-        let mut identity = LocalHeaders::read(&helper)?;
+        let helper = verified_helper().map_err(|_| Failure::AnisetteUnavailable)?;
+        let mut identity = LocalHeaders::read(&helper.path().join("parrot-anisette"))?;
         let client = AnisetteClientInfo {
-            client_info: identity.client_info.clone(),
-            user_agent: identity.user_agent.clone(),
+            client_info: (*identity.client_info).clone(),
+            user_agent: (*identity.user_agent).clone(),
         };
         let first = AnisetteData::from_local_headers(
-            identity.machine_id.clone(),
-            std::mem::take(&mut identity.otp),
-            identity.routing_info.clone(),
-            identity.client_info.clone(),
-            identity.device_id.clone(),
-            identity.local_user_id.clone(),
+            (*identity.machine_id).clone(),
+            std::mem::take(&mut *identity.otp),
+            (*identity.routing_info).clone(),
+            (*identity.client_info).clone(),
+            (*identity.device_id).clone(),
+            (*identity.local_user_id).clone(),
         );
         Ok(Self {
             helper,
@@ -167,7 +231,8 @@ impl AnisetteProvider for LocalAnisette {
                 return Ok(AnisetteDataResponse::Data(data));
             }
         }
-        let headers = LocalHeaders::read(&self.helper).map_err(|failure| report!(failure))?;
+        let headers = LocalHeaders::read(&self.helper.path().join("parrot-anisette"))
+            .map_err(|failure| report!(failure))?;
         if !self.identity.same_identity(&headers) {
             bail!(Failure::AnisetteUnavailable);
         }
@@ -240,9 +305,12 @@ fn prompt_two_factor(params: TwoFactorCallbackParams) -> io::Result<TwoFactorCal
 
 fn classify(report: Report, during_login: bool, challenged: bool) -> Failure {
     let mut two_factor = challenged;
+    let mut sms_send_failed = false;
     for cause in report.iter_reports() {
         if let Some(context) = cause.downcast_current_context::<&'static str>() {
             two_factor |= context.contains("2FA");
+            // This pinned upstream context wraps only send_sms_2fa.
+            sms_send_failed |= *context == "Failed to complete SMS 2FA";
         }
         if let Some(failure) = cause.downcast_current_context::<Failure>() {
             return *failure;
@@ -288,7 +356,9 @@ fn classify(report: Report, during_login: bool, challenged: bool) -> Failure {
             }
         }
     }
-    if during_login && two_factor {
+    if sms_send_failed {
+        Failure::Network
+    } else if during_login && two_factor {
         Failure::TwoFactorFailed
     } else {
         Failure::Other
@@ -299,12 +369,14 @@ fn safe_team_field(value: Option<&str>, email: &str, ids: &[&str]) -> String {
     let Some(value) = value else {
         return "Unknown".into();
     };
-    let value: String = value
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect();
-    let lower = value.to_ascii_lowercase();
-    if lower.contains(&email.to_ascii_lowercase())
+    let mut value = Zeroizing::new(
+        value
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect::<String>(),
+    );
+    let lower = Zeroizing::new(value.to_ascii_lowercase());
+    if lower.contains(email)
         || ids
             .iter()
             .any(|id| !id.is_empty() && lower.contains(&id.to_ascii_lowercase()))
@@ -312,7 +384,7 @@ fn safe_team_field(value: Option<&str>, email: &str, ids: &[&str]) -> String {
     {
         return "[redacted]".into();
     }
-    value
+    std::mem::take(&mut *value)
 }
 
 fn masked_team_id(id: &str) -> String {
@@ -328,19 +400,20 @@ async fn run() -> Result<(), Failure> {
         .map_err(|_| Failure::Other)?;
     let provider = LocalAnisette::new()?;
 
-    let email = Zeroizing::new(if io::stdin().is_terminal() {
+    let email_input = if io::stdin().is_terminal() {
         rpassword::prompt_password("Apple ID: ").map_err(|_| Failure::Other)?
     } else {
         eprint!("Apple ID: ");
         io::stderr().flush().map_err(|_| Failure::Other)?;
-        let mut input = String::new();
+        let mut input = Zeroizing::new(String::new());
         io::stdin()
             .read_line(&mut input)
             .map_err(|_| Failure::Other)?;
-        input
-    });
-    let email = email.trim();
-    if email.is_empty() {
+        std::mem::take(&mut *input)
+    };
+    let email = Zeroizing::new(email_input);
+    let address = email.trim();
+    if address.is_empty() {
         return Err(Failure::Other);
     }
 
@@ -351,7 +424,7 @@ async fn run() -> Result<(), Failure> {
     }
 
     let challenged = AtomicBool::new(false);
-    let login = AppleAccount::builder(email)
+    let login = AppleAccount::builder(address)
         .anisette_provider(provider)
         .err_429_retries(Some(0))
         .login(&password, |params| {
@@ -363,6 +436,8 @@ async fn run() -> Result<(), Failure> {
         })
         .await;
     drop(password);
+    let redaction_email = Zeroizing::new(address.to_ascii_lowercase());
+    drop(email);
     let mut account =
         login.map_err(|error| classify(error, true, challenged.load(Ordering::Relaxed)))?;
     let mut session = DeveloperSession::from_account(&mut account)
@@ -380,8 +455,8 @@ async fn run() -> Result<(), Failure> {
         writeln!(
             stdout,
             "{}\t{}\t{}",
-            safe_team_field(team.name.as_deref(), email, &ids),
-            safe_team_field(team.r#type.as_deref(), email, &ids),
+            safe_team_field(team.name.as_deref(), &redaction_email, &ids),
+            safe_team_field(team.r#type.as_deref(), &redaction_email, &ids),
             masked_team_id(&team.team_id),
         )
         .map_err(|_| Failure::Other)?;
@@ -399,5 +474,34 @@ async fn main() -> ExitCode {
             eprintln!("{failure}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_sms_send_is_network() {
+        let error = report!("HTTP error body").context("Failed to complete SMS 2FA");
+        assert!(matches!(classify(error.into(), true, true), Failure::Network));
+    }
+
+    #[test]
+    fn sms_send_preserves_anisette_failure() {
+        let error = report!(Failure::AnisetteUnavailable).context("Failed to complete SMS 2FA");
+        assert!(matches!(
+            classify(error.into(), true, true),
+            Failure::AnisetteUnavailable
+        ));
+    }
+
+    #[test]
+    fn failed_sms_verification_is_two_factor_failure() {
+        let error = report!("HTTP error body").context("Failed to verify SMS 2FA");
+        assert!(matches!(
+            classify(error.into(), true, true),
+            Failure::TwoFactorFailed
+        ));
     }
 }

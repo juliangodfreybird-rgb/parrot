@@ -8,6 +8,11 @@ func fail() -> Never {
     exit(EXIT_FAILURE)
 }
 
+if isatty(STDOUT_FILENO) == 1 {
+    FileHandle.standardError.write(Data("parrot-anisette is meant to be run by parrot-signin-probe.\n".utf8))
+    exit(EX_USAGE)
+}
+
 let headerKeys = [
     "X-Apple-I-MD": "oneTimePassword",
     "X-Apple-I-MD-M": "machineID",

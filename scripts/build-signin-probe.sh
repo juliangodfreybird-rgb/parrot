@@ -25,6 +25,9 @@ upstream="$(sed -n 's/^isideload = { git = "\([^"]*\)".*/\1/p' "$manifest")"
 revision="$(sed -n 's/^isideload = .*rev = "\([^"]*\)".*/\1/p' "$manifest")"
 stage="$(mktemp -d "$build/source.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
+install -m 755 "$swift_bin" "$stage/parrot-anisette"
+helper_sha256="$(shasum -a 256 "$stage/parrot-anisette")"
+helper_sha256="${helper_sha256%% *}"
 
 git init -q "$stage/vendor"
 git -C "$stage/vendor" fetch -q --depth=1 "$upstream" "$revision"
@@ -81,6 +84,29 @@ replace(crate / "src/anisette/mod.rs", "impl AnisetteData {", """impl AnisetteDa
     }
 """)
 
+# Wipe the owned values transferred to isideload when its data is dropped.
+replace(crate / "src/anisette/mod.rs", "impl AnisetteData {", """impl Drop for AnisetteData {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.machine_id.zeroize();
+        self.one_time_password.zeroize();
+        self.routing_info.zeroize();
+        self._device_description.zeroize();
+        self.device_unique_identifier.zeroize();
+        self._local_user_id.zeroize();
+    }
+}
+
+impl Drop for AnisetteClientInfo {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.client_info.zeroize();
+        self.user_agent.zeroize();
+    }
+}
+
+impl AnisetteData {""")
+
 # Forward the routing info and local user ID supplied by the Mac helper.
 replace(crate / "src/anisette/mod.rs",
         '            // ("X-Apple-I-MD-RINFO".to_string(), self.routing_info.clone()),',
@@ -133,6 +159,7 @@ replace(two_factor, '"code": code', '"code": code.as_str()')
 replace(two_factor, '.header("security-code", code)', '.header("security-code", code.as_str())')
 PY
 
-cargo build --release --manifest-path "$stage/probe/Cargo.toml" --target-dir "$build/rust"
-install -m 755 "$swift_bin" "$build/parrot-anisette"
+cp "$root/installer/signin-probe/Cargo.lock" "$stage/probe/Cargo.lock"
+PARROT_ANISETTE_SHA256="$helper_sha256" cargo build --locked --release --manifest-path "$stage/probe/Cargo.toml" --target-dir "$build/rust"
+install -m 755 "$stage/parrot-anisette" "$build/parrot-anisette"
 install -m 755 "$build/rust/release/parrot-signin-probe" "$build/parrot-signin-probe"
