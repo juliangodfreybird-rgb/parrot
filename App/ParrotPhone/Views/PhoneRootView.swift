@@ -57,6 +57,7 @@ struct PhoneRootView: View {
     @State private var mapScalePerCameraMeter: Double?
     @State private var mapCameraDistance: Double?
     @State private var lastRealFix: RestoreMapCenter.Fix?
+    @State private var currentSpotDeadline: ContinuousClock.Instant?
     @State private var restoreCenter: RestoreMapCenter?
     @State private var restoreCommandPending = false
     @State private var restoreFallback: (restoredAt: Date, coordinate: Coordinate?)?
@@ -283,8 +284,16 @@ struct PhoneRootView: View {
         return sheetSize == .expanded ? max(coverage, settledCoveredBottom) : coverage
     }
 
+    // Includes the top padding for the controls: each 46 pt button gets 8 pt of spacing.
+    private var verticalControlsHeight: CGFloat { pin == nil ? 324 : 378 }
+
+    private var usesHorizontalMapControls: Bool {
+        sheetSize == .expanded || (pin != nil &&
+            mapHeight - rootInsets.top - max(joystickCoveredBottom, settledCoveredBottom) < verticalControlsHeight + 6)
+    }
+
     private var joystickExposedHeight: CGFloat {
-        let topClearance: CGFloat = sheetSize == .expanded ? 58 : 0
+        let topClearance: CGFloat = usesHorizontalMapControls ? 58 : 0
         return mapHeight - rootInsets.top - joystickCoveredBottom - topClearance
     }
 
@@ -303,8 +312,8 @@ struct PhoneRootView: View {
         // Leave room beside the map controls when the pad reaches their vertical span.
         let desiredDiameter = joystickExpanded ? FloatingJoystick.expandedDiameter : FloatingJoystick.regularDiameter
         let desiredHeight = desiredDiameter + 16
-        let trailingMargin: CGFloat = sheetSize != .expanded
-            && availableHeight - desiredHeight < 324 ? 70 : 16
+        let trailingMargin: CGFloat = !usesHorizontalMapControls
+            && availableHeight - desiredHeight < verticalControlsHeight ? 70 : 16
         let availableWidth = mapWidth - rootInsets.leading - rootInsets.trailing - 16 - trailingMargin
 
         let advanced = session.settings.advancedControls
@@ -353,7 +362,10 @@ struct PhoneRootView: View {
     private var launchMap: some View {
         map
             .onChange(of: camera.positionedByUser) { _, moved in
-                if moved { launchCenterFinished = true }
+                if moved {
+                    launchCenterFinished = true
+                    currentSpotDeadline = nil
+                }
             }
             .onChange(of: session.isFaking, initial: true) { _, faking in
                 guard faking, launchDeadline.map({ ContinuousClock.now < $0 }) ?? true else { return }
@@ -395,7 +407,7 @@ struct PhoneRootView: View {
             }
             .overlay(alignment: .bottomLeading) { joystickOverlay }
             .overlay(alignment: .topTrailing) {
-                mapControls.padding(.top, 8).padding(.trailing, sheetSize == .expanded ? 8 : 16)
+                mapControls.padding(.top, 8).padding(.trailing, usesHorizontalMapControls ? 8 : 16)
             }
             .sensoryFeedback(.impact, trigger: pinHaptic)
             .sheet(isPresented: $panelPresented) {
@@ -437,6 +449,7 @@ struct PhoneRootView: View {
                 session.setBackgrounded(phase == .background)
                 if phase == .active { pairingStore.checkInstallerPairing() }
                 if phase == .background {
+                    currentSpotDeadline = nil
                     backgroundedAt = .now
                 } else if phase == .active, let backgroundedAt {
                     self.backgroundedAt = nil
@@ -453,7 +466,9 @@ struct PhoneRootView: View {
                     modal = nil
                 }
             }
+            .onChange(of: pin?.coordinate) { _, _ in currentSpotDeadline = nil }
             .onChange(of: session.current) { _, coordinate in
+                currentSpotDeadline = nil
                 if let coordinate, session.goHomePhase == .driving || session.magnitude > 0 {
                     center(on: coordinate, distance: 1_500)
                 }
@@ -890,34 +905,83 @@ struct PhoneRootView: View {
     }
 
     private var mapControls: some View {
-        let layout = sheetSize == .expanded
-            ? AnyLayout(HStackLayout(spacing: 6))
+        let layout = usesHorizontalMapControls
+            ? AnyLayout(HStackLayout(spacing: pin == nil ? 6 : 4))
             : AnyLayout(VStackLayout(spacing: 8))
         return layout {
             roundButton("Settings", icon: "gearshape") { modal = .settings }
             roundButton("Go home", icon: "house", iconTint: ParrotPalette.parrotOrange) { session.requestGoHome() }
                 .disabled(!session.canGoHome)
             roundButton("Restore real location", icon: "arrow.uturn.backward") {
+                currentSpotDeadline = nil
                 restoreCommandPending = true
                 Task { await restoreAndRecenter() }
             }
             .disabled((!session.isFaking && !session.hasPlayback && !session.isLocationUncertain) || session.isRestoring || restoreCommandPending)
             roundButton("Center on current spot", icon: "location") {
-                center(on: session.current ?? pin?.coordinate ?? Self.initialCenter)
+                centerOnCurrentSpot()
             }
             roundButton("Joystick", icon: "gamecontroller", selected: joystickVisible) {
                 joystickVisible.toggle()
             }
             .accessibilityValue(joystickVisible ? "On" : "Off")
             connectionStatus
+            if pin != nil {
+                roundButton("Remove dropped pin", icon: "xmark", iconTint: ParrotPalette.parrotOrange) {
+                    clearPin()
+                }
+                .transition(.scale(scale: 0.75).combined(with: .opacity))
+            }
         }
+        .animation(.easeInOut(duration: 0.18), value: pin != nil)
+    }
+
+    private func clearPin() {
+        pin = nil
+    }
+
+    private var canCenterOnRealLocation: Bool {
+        launchLocation.isAuthorized && session.showsRealLocation && !isAwaitingRestoreLocation &&
+            scenePhase == .active && !tutorialPending
+    }
+
+    private func centerOnCurrentSpot() {
+        currentSpotDeadline = nil
+        let simulated = session.current
+        let droppedPin = pin?.coordinate
+        let canUseReal = simulated == nil && droppedPin == nil && canCenterOnRealLocation
+        let realFix = canUseReal ? cachedCurrentSpotFix : nil
+        if let target = CurrentSpotMapCenter.target(simulated: simulated, pin: droppedPin, realFix: realFix) {
+            if canUseReal {
+                center(on: target, distance: realLocationCameraDistance)
+            } else {
+                center(on: target)
+            }
+        } else if canUseReal {
+            // PhoneMap is already requesting updates from Core Location.
+            currentSpotDeadline = ContinuousClock.now + .seconds(5)
+        }
+    }
+
+    private var cachedCurrentSpotFix: Coordinate? {
+        if let fix = lastRealFix, fix.restoredAt == session.realLocationRestoredAt,
+           fix.coordinate.isValid, abs(fix.timestamp.timeIntervalSinceNow) <= 5 {
+            return fix.coordinate
+        }
+        let cached = launchLocation.cachedRealLocation()
+        return cached == session.lastSimulatedLocationBeforeRestore ? nil : cached
+    }
+
+    private var realLocationCameraDistance: Double {
+        let metersPerCameraMeter = mapScalePerCameraMeter.map { $0 * mapWidth }
+        return RestoreMapCenter.cameraDistance(current: mapCameraDistance, metersPerCameraMeter: metersPerCameraMeter)
     }
 
     private func restoreAndRecenter() async {
         defer { restoreCommandPending = false }
         let startSpot = session.startSpots.startSpot
         guard await session.restore(), let restoredAt = session.realLocationRestoredAt else { return }
-        pin = nil
+        clearPin()
         let request = RestoreMapCenter(restoredAt: restoredAt, startSpot: startSpot,
                                        simulated: session.lastSimulatedLocationBeforeRestore)
         restoreCenter = request
@@ -931,6 +995,16 @@ struct PhoneRootView: View {
         let coordinate = Coordinate(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude)
         lastRealFix = .init(coordinate: coordinate, timestamp: location.timestamp, restoredAt: restoredAt)
         centerOnFreshFix()
+
+        guard let deadline = currentSpotDeadline else { return }
+        if ContinuousClock.now >= deadline {
+            currentSpotDeadline = nil
+            return
+        }
+        guard canCenterOnRealLocation, pin == nil, session.current == nil,
+              restoredAt == session.realLocationRestoredAt,
+              let coordinate = CoreLocationOneShot.recentCoordinate(of: location) else { return }
+        center(on: coordinate, distance: realLocationCameraDistance)
     }
 
     private func centerOnFreshFix() {
@@ -944,9 +1018,7 @@ struct PhoneRootView: View {
             restoreCenter = nil
             guard pin == nil, session.showsRealLocation, session.realLocationRestoredAt == request.restoredAt,
                   scenePhase == .active, let coordinate else { return }
-            let metersPerCameraMeter = mapScalePerCameraMeter.map { $0 * mapWidth }
-            let distance = RestoreMapCenter.cameraDistance(current: mapCameraDistance, metersPerCameraMeter: metersPerCameraMeter)
-            center(on: coordinate, distance: distance)
+            center(on: coordinate, distance: realLocationCameraDistance)
         }
     }
 
@@ -1008,6 +1080,7 @@ struct PhoneRootView: View {
     }
 
     private func center(on coordinate: Coordinate, distance: Double = 2_100) {
+        currentSpotDeadline = nil
         launchCenterFinished = true
         var target = MKMapPoint(coordinate.mapCoordinate)
         // Above the attribution limit, move the search target to the center of the

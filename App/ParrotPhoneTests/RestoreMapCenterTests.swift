@@ -101,3 +101,25 @@ struct LaunchMapCenterTests {
                                       authorized: true, tutorialPending: true, userMoved: false) == nil)
     }
 }
+
+struct CurrentSpotMapCenterTests {
+    private let simulated = Coordinate(latitude: 1, longitude: 2)
+    private let pin = Coordinate(latitude: 3, longitude: 4)
+    private let real = Coordinate(latitude: 5, longitude: 6)
+
+    @Test func prefersTheSimulatedLocationOverThePinAndRealFix() {
+        #expect(CurrentSpotMapCenter.target(simulated: simulated, pin: pin, realFix: real) == simulated)
+    }
+
+    @Test func prefersThePinOverTheRealFix() {
+        #expect(CurrentSpotMapCenter.target(simulated: nil, pin: pin, realFix: real) == pin)
+    }
+
+    @Test func usesTheRealFixWithoutASimulationOrPin() {
+        #expect(CurrentSpotMapCenter.target(simulated: nil, pin: nil, realFix: real) == real)
+    }
+
+    @Test func leavesTheCameraAloneWithoutAnyLocation() {
+        #expect(CurrentSpotMapCenter.target(simulated: nil, pin: nil, realFix: nil) == nil)
+    }
+}

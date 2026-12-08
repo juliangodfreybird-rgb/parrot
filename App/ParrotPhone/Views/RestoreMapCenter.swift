@@ -44,3 +44,9 @@ enum LaunchMapCenter {
         return realFix.flatMap { $0.isValid ? $0 : nil }
     }
 }
+
+enum CurrentSpotMapCenter {
+    static func target(simulated: Coordinate?, pin: Coordinate?, realFix: Coordinate?) -> Coordinate? {
+        simulated ?? pin ?? realFix
+    }
+}
