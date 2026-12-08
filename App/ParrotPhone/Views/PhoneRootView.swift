@@ -246,6 +246,8 @@ struct PhoneRootView: View {
                     .presentationContentInteraction(.scrolls)
                     .presentationBackgroundInteraction(.enabled(upThrough: expanded))
                     .interactiveDismissDisabled()
+                    // Presented from inside the always-open panel: a cover on the root would be blocked by it.
+                    .showsTutorialOnFirstLaunch()
                     .sheet(item: $modal, onDismiss: session.cancelGoHomeDialog) { modal in
                         switch modal {
                         case .settings: SettingsView(model: session, settings: session.settings)

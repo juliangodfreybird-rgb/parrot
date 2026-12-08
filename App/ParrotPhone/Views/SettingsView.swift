@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Bindable var settings: AppSettings
     @Environment(\.dismiss) private var dismiss
 
+    @State private var showsTutorial = false
     @State private var logSize: Int?
     @State private var diagnosticsError: String?
     @State private var updatingImage = false
@@ -45,6 +46,11 @@ struct SettingsView: View {
                 Section("iPhone connection") {
                     NavigationLink { SetupView(model: model) } label: {
                         LabeledContent("Setup", value: model.isConnected ? "Ready" : "Not finished")
+                    }
+                }
+                Section("Help") {
+                    Button { showsTutorial = true } label: {
+                        Label("How Parrot works", systemImage: "questionmark.circle")
                     }
                 }
                 Section("Developer disk image") {
@@ -101,6 +107,7 @@ struct SettingsView: View {
                     catch { return }
                 }
             }
+            .fullScreenCover(isPresented: $showsTutorial) { TutorialView() }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }

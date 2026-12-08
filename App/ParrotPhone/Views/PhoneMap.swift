@@ -19,6 +19,7 @@ struct PhoneMap: View {
     var coveredBottom: CGFloat = 0
 
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(TutorialPolicy.seenKey) private var hasSeenTutorial = false
     @State private var realLocation: (location: CLLocation, restoredAt: Date?)?
     @State private var locationAuthorization = CLLocationManager()
     @State private var routeLines: [RouteMapGeometry.Line] = []
@@ -44,6 +45,9 @@ struct PhoneMap: View {
             hiddenReason = "location is uncertain or an override or restore is in progress"
         } else if scenePhase != .active {
             hiddenReason = "scene is \(scenePhase)"
+        } else if TutorialPolicy.shouldAutoShow(hasSeen: hasSeenTutorial, environment: ProcessInfo.processInfo.environment) {
+            // Don't prompt for location (or start live updates) behind the first-launch tutorial.
+            hiddenReason = "waiting for the tutorial to finish"
         } else {
             hiddenReason = nil
         }
