@@ -24,6 +24,9 @@ final class AppSettings {
             }
         }
     }
+    var assistantEnabled: Bool {
+        didSet { defaults.set(assistantEnabled, forKey: "assistantEnabled") }
+    }
     var mapPackServer: String {
         didSet { defaults.set(mapPackServer, forKey: "mapPackServer") }
     }
@@ -110,6 +113,7 @@ final class AppSettings {
         self.defaults = defaults
         activityLog = defaults.object(forKey: "activityLog") as? Bool ?? true
         advancedControls = defaults.bool(forKey: "advanced")
+        assistantEnabled = defaults.bool(forKey: "assistantEnabled")
         mapPackServer = defaults.string(forKey: "mapPackServer") ?? MapPackSource.defaultServer
         unit = SpeedUnit(rawValue: defaults.string(forKey: "unit") ?? "") ?? .mph
         realRoadsChoice = defaults.object(forKey: "followRealRoads") as? Bool

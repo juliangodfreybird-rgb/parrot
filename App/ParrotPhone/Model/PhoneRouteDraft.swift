@@ -92,9 +92,16 @@ final class PhoneRouteDraft {
     /// Replaces the stops (saved route or GPX import). Blocked while a session is active.
     @discardableResult
     func load(mode newMode: TravelMode, points: [Coordinate]) -> Bool {
-        guard canEdit else { notice = SavedLoad.blockedMessage; return false }
         let valid = Array(points.filter(\.isValid).prefix(Self.maxPoints))
-        waypoints = valid.enumerated().map { PhoneRouteWaypoint(coordinate: $1, name: "Point \($0 + 1)") }
+        return load(mode: newMode, waypoints: valid.enumerated().map {
+            PhoneRouteWaypoint(coordinate: $1, name: "Point \($0 + 1)")
+        })
+    }
+
+    @discardableResult
+    func load(mode newMode: TravelMode, waypoints newWaypoints: [PhoneRouteWaypoint]) -> Bool {
+        guard canEdit else { notice = SavedLoad.blockedMessage; return false }
+        waypoints = Array(newWaypoints.filter { $0.coordinate.isValid }.prefix(Self.maxPoints))
         notice = nil
         if mode == newMode { replan() } else { mode = newMode }
         return true

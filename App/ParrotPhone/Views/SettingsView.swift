@@ -9,6 +9,8 @@ struct SettingsView: View {
 
     var search: any PlaceSearching = MapKitPlaceSearch()
     @State private var showsHomeSetup = false
+    @State private var showsGeminiSetup = false
+    @State private var geminiKeyError: String?
     @State private var confirmsRemoveHome = false
     @State private var showsTutorial = false
     @State private var logSize: Int?
@@ -35,6 +37,25 @@ struct SettingsView: View {
                     }
                     Toggle("Advanced controls", isOn: $settings.advancedControls)
                     if settings.advancedControls {
+                        Toggle("AI assistance", isOn: Binding(
+                            get: { settings.assistantEnabled || showsGeminiSetup },
+                            set: { enabled in
+                                if enabled { showsGeminiSetup = true }
+                                else { settings.assistantEnabled = false }
+                            }
+                        ))
+                        if settings.assistantEnabled {
+                            Button("Remove key", role: .destructive) {
+                                do {
+                                    try GeminiCredential.remove()
+                                    settings.assistantEnabled = false
+                                    geminiKeyError = nil
+                                } catch {
+                                    geminiKeyError = error.localizedDescription
+                                }
+                            }
+                            if let geminiKeyError { Text(geminiKeyError).foregroundStyle(.red) }
+                        }
                         Picker("Signal bars", selection: $settings.manualBars) {
                             Text("Auto").tag(0)
                             ForEach(1...4, id: \.self) { Text("\($0)").tag($0) }
@@ -130,6 +151,9 @@ struct SettingsView: View {
                         return
                     }
                 }
+            }
+            .sheet(isPresented: $showsGeminiSetup) {
+                GeminiSetupSheet { settings.assistantEnabled = true }
             }
             .sheet(isPresented: $showsHomeSetup) {
                 HomeSetupSheet(session: model, settings: settings, search: search)

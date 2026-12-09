@@ -112,6 +112,54 @@ public actor TownCache {
                                          startPoint: area.startPoint))
     }
 
+    /// Search named places in existing Town and map-pack archives without fetching more data.
+    public func assistantPlaces(matching query: String, near center: Coordinate,
+                                radius: Double) -> [AssistantPlace] {
+        guard center.isValid, radius.isFinite, radius > 0 else { return [] }
+        let terms = query.split(whereSeparator: \.isWhitespace)
+        guard !terms.isEmpty else { return [] }
+        var matches: [Coordinate: AssistantPlace] = [:]
+        for town in list() where MovementGeodesy.distance(from: town.center, to: center) <= town.radius + radius {
+            guard !Task.isCancelled else { return [] }
+            guard let archive = read(url(town.id)) else { continue }
+            for place in archive.data.places {
+                guard let name = place.name, !name.isEmpty, place.coordinate.isValid,
+                      matches[place.coordinate] == nil,
+                      MovementGeodesy.distance(from: place.coordinate, to: center) <= radius else { continue }
+                let searchable = "\(name) \(place.kind.rawValue)"
+                guard terms.allSatisfy({ searchable.localizedStandardContains(String($0)) }) else { continue }
+                matches[place.coordinate] = AssistantPlace(name: name, coordinate: place.coordinate,
+                                                            openingHours: place.openingHours)
+            }
+        }
+        return Array(matches.values.sorted {
+            MovementGeodesy.distance(from: $0.coordinate, to: center)
+                < MovementGeodesy.distance(from: $1.coordinate, to: center)
+        }.prefix(8))
+    }
+
+    /// Returns a mapped building that contains the verified address, with real corners in order.
+    public func assistantHouseOutline(at coordinate: Coordinate) -> [Coordinate] {
+        guard coordinate.isValid else { return [] }
+        let plane = AmbientPlane(origin: coordinate)
+        for town in list() where MovementGeodesy.distance(from: town.center, to: coordinate) <= town.radius {
+            guard !Task.isCancelled else { return [] }
+            guard let archive = read(url(town.id)) else { continue }
+            var best: (corners: [Coordinate], area: Double)?
+            for building in archive.data.buildings {
+                var corners = building.outline
+                if corners.count > 1, corners.first == corners.last { corners.removeLast() }
+                guard (3...64).contains(corners.count), corners.allSatisfy(\.isValid) else { continue }
+                let polygon = AmbientPolygon(corners.map(plane.local))
+                if polygon.area < (best?.area ?? .infinity), polygon.contains(.zero) {
+                    best = (corners, polygon.area)
+                }
+            }
+            if let best { return best.corners }
+        }
+        return []
+    }
+
     func lookup(for area: StreetRequest) -> Match? {
         guard area.center.isValid, WanderArea.radiusRange.contains(area.radius), area.mode != .drive,
               area.startPoint?.isValid != false else { return nil }

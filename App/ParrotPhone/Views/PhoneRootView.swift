@@ -70,6 +70,8 @@ struct PhoneRootView: View {
     @State private var restoreCenter: RestoreMapCenter?
     @State private var restoreCommandPending = false
     @State private var restoreFallback: (restoredAt: Date, coordinate: Coordinate?)?
+    @State private var assistant = GeminiConversation()
+    @State private var assistantSearchCenter = Self.initialCenter
     @State private var searchShowingResults = false
     @State private var searchReset = 0
     @State private var modal: Modal?
@@ -414,6 +416,8 @@ struct PhoneRootView: View {
                      coveredBottom: collapsedCoverage)
                 .onMapCameraChange { context in
                     guard mapWidth > 0, context.camera.distance > 0, context.rect.width > 0 else { return }
+                    assistantSearchCenter = Coordinate(latitude: context.camera.centerCoordinate.latitude,
+                                                       longitude: context.camera.centerCoordinate.longitude)
                     mapCameraDistance = context.camera.distance
                     let metersPerMapPoint = MKMetersPerMapPointAtLatitude(context.camera.centerCoordinate.latitude)
                     mapScalePerCameraMeter = context.rect.width * metersPerMapPoint / (mapWidth * context.camera.distance)
@@ -563,6 +567,9 @@ struct PhoneRootView: View {
             }
             // Watched here (not in RouteTab) so a change made from any tab re-plans the draft.
             .onChange(of: session.settings.realRoadsChoice) { _, _ in routeDraft.replan() }
+            .onChange(of: showsAssistant) { _, visible in
+                if !visible { assistant.reset() }
+            }
             .onChange(of: session.hasPlayback) { _, playing in
                 if !playing { library.reportLoad(nil) }
             }
@@ -611,14 +618,7 @@ struct PhoneRootView: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 12)
 
-                    PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
-                                     currentLocation: currentLocationSource, home: homeRowSource,
-                                     onFocus: { movePanel(to: .expanded) }, isCompact: isCompact,
-                                     showsSheetDetails: detailOpacity > 0.01,
-                                     isAtSearchHeight: panelPosition == .expanded,
-                                     isShowingResults: $searchShowingResults)
-                        .id("\(tab.rawValue)-\(searchReset)")
-                        .padding(.bottom, searchShowingResults ? 0 : 14)
+                    placeSearchPanel(detailsVisible: detailOpacity > 0.01)
 
                     if !searchShowingResults { tabContent }
                 }
@@ -797,6 +797,115 @@ struct PhoneRootView: View {
             break  // just show the place; the outline is drawn by touching and holding around it
         }
         center(on: place.coordinate, distance: tab == .house ? 600 : 2_100)
+    }
+
+    private func placeSearchPanel(detailsVisible: Bool) -> some View {
+        let bar: ((CGFloat) -> GeminiAskBar)? = showsAssistant ? { assistantBar($0) } : nil
+        return PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
+                                currentLocation: currentLocationSource, home: homeRowSource,
+                                onFocus: { movePanel(to: .expanded) }, isCompact: isCompact,
+                                showsSheetDetails: detailsVisible,
+                                isAtSearchHeight: panelPosition == .expanded,
+                                isShowingResults: $searchShowingResults, assistant: bar)
+            .id("\(tab.rawValue)-\(searchReset)")
+            .padding(.bottom, searchShowingResults ? 0 : 14)
+    }
+
+    private var showsAssistant: Bool {
+        session.settings.advancedControls && session.settings.assistantEnabled
+    }
+
+    private var assistantApp: PhoneAssistantApp {
+        PhoneAssistantApp(session: session, places: places, library: library,
+                          center: assistantSearchCenter, prepareDraft: prepareAssistantDraft)
+    }
+
+    private func assistantBar(_ height: CGFloat) -> GeminiAskBar {
+        GeminiAskBar(conversation: assistant, height: height, isAtSearchHeight: panelPosition == .expanded,
+                     canStart: session.isConnected && assistantApp.canMakeChanges,
+                     canUndo: assistantApp.canMakeChanges,
+                     onFocus: { movePanel(to: .expanded) },
+                     onAsk: { assistant.submit(app: assistantApp) },
+                     onStart: { Task { await startAssistantStep() } },
+                     onUndo: { assistant.undo(app: assistantApp) })
+    }
+
+    private func prepareAssistantDraft(_ setup: AssistantSetup) throws {
+        guard PhoneAssistantApp.locationIsIdle(session) else {
+            throw AssistantToolError("Wait until playback or location changes finish.")
+        }
+        switch setup {
+        case let .teleport(place):
+            tab = .teleport
+            selectPlace(PlaceResult(name: place.name, subtitle: place.address ?? "", coordinate: place.coordinate))
+        case let .route(stops, mode, speed):
+            let waypoints = stops.map { PhoneRouteWaypoint(coordinate: $0.coordinate, name: $0.name) }
+            guard routeDraft.load(mode: mode, waypoints: waypoints) else {
+                throw AssistantToolError(SavedLoad.blockedMessage)
+            }
+            if let speed { routeDraft.speedPercent = speed }
+            tab = .route
+            if let first = stops.first { center(on: first.coordinate) }
+        case let .wander(area):
+            library.reportLoad(nil)
+            ambient.load(area)
+            if let message = library.loadMessage { throw AssistantToolError(message) }
+            tab = .wander
+            center(on: ambient.wanderArea?.center ?? area.center)
+        case let .house(area):
+            library.reportLoad(nil)
+            ambient.load(area)
+            if let message = library.loadMessage { throw AssistantToolError(message) }
+            tab = .house
+            if let first = area.outline.first { center(on: first, distance: 600) }
+        }
+        searchReset += 1
+        expandDetails()
+    }
+
+    private func startAssistantStep() async {
+        guard assistantApp.canMakeChanges, session.isConnected, !assistant.isStarting,
+              !assistant.startedFirstStep, let step = assistant.steps.first else { return }
+        assistant.isStarting = true
+        assistant.startIssue = nil
+        defer { assistant.isStarting = false }
+        do {
+            try prepareAssistantDraft(step.setup)
+            // TODO: Phase 2 should hand the full plan to a user-started sequencer and honor step durations.
+            switch step.setup {
+            case let .teleport(place):
+                guard await session.teleport(to: place.coordinate, name: place.name) else { return }
+                assistant.startedFirstStep = true
+                try places.recordTeleport(name: place.name, coordinate: place.coordinate)
+            case let .route(stops, mode, _):
+                guard session.settings.realRoadsChoice != nil else {
+                    throw AssistantToolError("Choose a road preference in Route, then tap Start again.")
+                }
+                let waypointIDs = routeDraft.waypoints.map(\.id)
+                await routeDraft.waitForPlanning()
+                guard assistantApp.canMakeChanges, session.isConnected, !routeDraft.isPlanning,
+                      routeDraft.waypoints.map(\.id) == waypointIDs, routeDraft.mode == mode,
+                      routeDraft.points == stops.map(\.coordinate), let route = routeDraft.plannedRoute else {
+                    throw AssistantToolError("The route isn’t ready. Check the Route tab and try again.")
+                }
+                var settings = routeDraft.movement
+                settings.speedPercent = routeDraft.speedPercent
+                settings.repeatMode = .once
+                settings.signal = session.settings.preferredSignal
+                await session.start(route: route, settings: settings)
+            case .wander:
+                guard await AmbientGlue.start(.wander, ambient: ambient, session: session) else {
+                    throw AssistantToolError("Check the Wander tab for what this setup needs.")
+                }
+            case .house:
+                guard await AmbientGlue.start(.house, ambient: ambient, session: session) else {
+                    throw AssistantToolError("Check the House tab for what this setup needs.")
+                }
+            }
+            assistant.startedFirstStep = true
+        } catch {
+            assistant.startIssue = error.localizedDescription
+        }
     }
 
     private var connectionStatus: some View {

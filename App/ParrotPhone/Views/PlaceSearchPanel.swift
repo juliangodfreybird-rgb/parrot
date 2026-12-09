@@ -15,6 +15,9 @@ struct PlaceSearchPanel: View {
     var isAtSearchHeight = true
     @Binding var isShowingResults: Bool
 
+    var assistant: ((CGFloat) -> GeminiAskBar)?
+
+    @State private var fieldHeight: CGFloat = 0
     @State private var query = ""
     @State private var results: [PlaceResult] = []
     @State private var message: String?
@@ -52,7 +55,12 @@ struct PlaceSearchPanel: View {
         let showingResults = (showsSuggestions && focused) || !results.isEmpty || message != nil
 
         VStack(spacing: 4) {
-            field.padding(.horizontal, 18)
+            field
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fieldHeight = $0 }
+                .padding(.horizontal, 18)
+            if let assistant, fieldHeight > 0 {
+                assistant(fieldHeight).padding(.horizontal, 18)
+            }
             if showingResults {
                 List {
                     if showsSuggestions {
@@ -117,7 +125,7 @@ struct PlaceSearchPanel: View {
         }
         .padding(.horizontal, 12)
         .frame(minHeight: 44)
-        .background(.quaternary.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
+        .modifier(PhoneSearchFieldBackground())
     }
 
     @ViewBuilder private func suggestionRows(_ state: CurrentLocationRead.State) -> some View {
@@ -255,5 +263,12 @@ struct PlaceSearchPanel: View {
                 if !Task.isCancelled { message = "Couldn’t search for places. Try again." }
             }
         }
+    }
+}
+
+
+struct PhoneSearchFieldBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        content.background(.quaternary.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
     }
 }
