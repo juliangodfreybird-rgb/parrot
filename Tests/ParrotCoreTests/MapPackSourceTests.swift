@@ -31,6 +31,40 @@ struct MapPackSourceTests {
         #expect(await offline.list().first?.osmTimestamp == "2026-12-01T00:00:00Z")
     }
 
+    @Test func v2FetchesOnlyNeededCellsAndJoinsTheirTiles() async throws {
+        let fixture = try PackFixture(version: 2)
+        let packs = MapPackSource(transport: fixture.load)
+        let ticket = try #require(RoutePlanningConsent.streetTestConsent().capture())
+        let town = try #require(await packs.download(fixture.area, ticket: ticket))
+        let graph = try #require(town.graph(in: fixture.area))
+        #expect(graph.edges.count == 2)
+        #expect(graph.reachableNodes(from: 0).count == 3)
+        #expect(graph.edges.allSatisfy { $0.name == "Elm Street" })
+        let place = try #require(graph.places.first)
+        #expect(place.openingHours == "24/7")
+        #expect(place.entrance == place.coordinate)
+        #expect(graph.buildings.count == 1)
+        #expect(graph.buildings.first?.id == place.buildingID)
+
+        let requests = await fixture.requests
+        #expect(requests.count == 5)
+        #expect(requests.first == "/manifest.json")
+        #expect(requests[1..<3].contains { $0.hasPrefix("/cells/n40_w76/") })
+        #expect(requests[1..<3].contains { $0.hasPrefix("/cells/n40_w75/") })
+        #expect(requests[3..<5].allSatisfy { $0.hasSuffix(".json.xz") })
+        #expect(await packs.download(fixture.area, ticket: ticket) != nil)
+        #expect(await fixture.requests == requests)
+    }
+
+    @Test func v2RejectsCorruptCellBeforeFetchingTiles() async throws {
+        let fixture = try PackFixture(version: 2, corruptCell: true)
+        let packs = MapPackSource(transport: fixture.load)
+        let ticket = try #require(RoutePlanningConsent.streetTestConsent().capture())
+        #expect(await packs.download(fixture.area, ticket: ticket) == nil)
+        #expect(await fixture.requests.contains { $0.hasPrefix("/cells/") })
+        #expect(await fixture.requests.allSatisfy { !$0.hasPrefix("/tiles/") })
+    }
+
     @Test func rejectsMismatchedSHA() async throws {
         let fixture = try PackFixture(corrupt: true)
         let packs = MapPackSource(transport: fixture.load)
@@ -71,14 +105,22 @@ struct MapPackSourceTests {
 }
 
 private actor PackFixture {
-    let area = StreetRequest(center: Coordinate(latitude: 40.35, longitude: -74.7), radius: 300, mode: .walk)
+    let area: StreetRequest
     private let manifest: Data
     private let tiles: [String: Data]
     private let unavailable: Bool
     private(set) var requests: [String] = []
 
-    init(corrupt: Bool = false, unavailable: Bool = false) throws {
+    init(version: Int = 1, corrupt: Bool = false, unavailable: Bool = false, corruptCell: Bool = false) throws {
         self.unavailable = unavailable
+        area = StreetRequest(center: Coordinate(latitude: 40.35, longitude: version == 2 ? -75 : -74.7),
+                             radius: 300, mode: .walk)
+        if version == 2 {
+            let fixture = try Self.v2(corruptCell: corruptCell)
+            manifest = fixture.manifest
+            tiles = fixture.objects
+            return
+        }
         let west = """
         {"version":1,"town":{"points":[101,{"latitude":40.35,"longitude":-74.701},
           102,{"latitude":40.35,"longitude":-74.7}],"ways":[
@@ -127,6 +169,32 @@ private actor PackFixture {
         let url = try #require(request.url)
         return (Data(json.utf8), try #require(HTTPURLResponse(
             url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+    }
+
+    private static func v2(corruptCell: Bool) throws -> (manifest: Data, objects: [String: Data]) {
+        // Python stdlib XZ, CRC32, preset 3, matching the builder.
+        let west = "/Td6WFoAAAFpIt42AgAhARQAAAD/5+wJ4ACVAHZdAD2IisaUU5CGpmN9JTuW2FXogDO5EqAYFu3CkzVDJBhnUK+wCGplY/E/UZpKjgieLMVPsF64EGQ8OB3hCS3zmllyteUlW3qwDUEF8Upi6MmYSVkVivim9mgT7TWq9vjQa6c5hCNVbJhPFigLkQxLM3Es4HzaIgAAAAA0rbmLAAGOAZYBAACKXGZDPjANiwIAAAAAAVla"
+        let east = "/Td6WFoAAAFpIt42AgAhARQAAAD/5+wJ4AFZAN1dAD2IisaUU5CGpmN9JTuW2FXogDO5EqAYFu3CkzVH+cS8KabY3yEvFFYunh7CrAjQBRk+GRPo5Ouycge7jB7/uHJAIGfVkcyuNWlIFOWW2HChX4XMvtCCO9/UZPdlcIeyM6bIvRtWFqhz8EFZADoCVZW+kxfy26azIJIaatdQMh56x2wmNhe6JvZzAHK8N5gt8AzpEwd6eFKmpa7rdiUdJhOoihGjoiaf6ujw0YonaREVj7N2fqToOy2nHxnmNHvk/e32a34iFsgKJyQYM3owU7p2dmlduSdBZNmI14QAAAAAAIcNcQEAAfUB2gIAAFT4B/E+MA2LAgAAAAABWVo="
+        func entry(_ data: Data) -> MapPackSource.Manifest.Tile {
+            .init(bytes: data.count, sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+        }
+        var cells: [String: MapPackSource.Manifest.Tile] = [
+            "n41_w75": .init(bytes: 1, sha256: String(repeating: "a", count: 64)),
+        ]
+        var objects: [String: Data] = [:]
+        for (tileID, cellID, encoded) in [("n40.3_w75.1", "n40_w76", west), ("n40.3_w75.0", "n40_w75", east)] {
+            let tile = try #require(Data(base64Encoded: encoded))
+            let tileEntry = entry(tile)
+            objects["/tiles/\(tileID)/\(tileEntry.sha256).json.xz"] = tile
+            var cell = try JSONEncoder().encode(["tiles": [tileID: tileEntry]])
+            let cellEntry = entry(cell)
+            if corruptCell, cellID == "n40_w75" { cell[0] ^= 1 }
+            objects["/cells/\(cellID)/\(cellEntry.sha256).json"] = cell
+            cells[cellID] = cellEntry
+        }
+        let manifest = try JSONEncoder().encode(MapPackSource.Manifest(
+            version: 2, osmTimestamp: "2026-12-01T00:00:00Z", cells: cells))
+        return (manifest, objects)
     }
 
     private static func gzip(_ json: String) throws -> Data {

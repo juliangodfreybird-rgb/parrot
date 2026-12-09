@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """Build static Parrot map packs from an OSM extract."""
 import argparse
-from array import array
-from bisect import bisect_left
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
 import fcntl
 from fractions import Fraction
+from functools import lru_cache
 import gzip
 import hashlib
 import json
+import lzma
+import os
 from math import cos, radians
 from pathlib import Path
 import re
+import shutil
+import sqlite3
 import subprocess
 import tempfile
+
+from format_v2 import cell_id, encode, target_boxes
 
 # Keep these in sync with OverpassStreets.query, RawTown.roadKind and placeKind.
 COMMON_HIGHWAYS = frozenset("""
@@ -125,10 +131,6 @@ def segment_tiles(a, b):
     }
 
 
-def way_tiles(points):
-    return set().union(*(segment_tiles(a, b) for a, b in zip(points, points[1:])))
-
-
 def coordinate(point):
     lat, lon = point
     return {"latitude": lat / 1e7, "longitude": lon / 1e7}
@@ -199,28 +201,27 @@ def opl_record(line):
 
 
 class NodeIndex:
-    """Compact sorted node IDs and coordinates from the node section of the PBF."""
-    def __init__(self):
-        self.ids = array("q")
-        self.latitudes = array("i")
-        self.longitudes = array("i")
-        self.entrances = set()
+    """Disk-backed lookup with bounded page and hot-node caches per state."""
+    def __init__(self, path=":memory:"):
+        self.db = sqlite3.connect(path)
+        self.db.execute("PRAGMA journal_mode=OFF")
+        self.db.execute("PRAGMA synchronous=OFF")
+        self.db.execute("PRAGMA cache_size=-16384")
+        self.db.execute("CREATE TABLE nodes (id INTEGER PRIMARY KEY, lat INTEGER, lon INTEGER, entrance INTEGER)")
+        self.lookup = lru_cache(maxsize=32768)(self.find)
 
     def add(self, node_id, point, tags):
-        if self.ids and node_id <= self.ids[-1]:
-            raise ValueError("OSM extract must have nodes sorted by ID")
-        self.ids.append(node_id)
-        self.latitudes.append(point[0])
-        self.longitudes.append(point[1])
-        if ("entrance" in tags and tags["entrance"] not in ("no", "exit")
-                and tags.get("access") not in ("no", "private")):
-            self.entrances.add(node_id)
+        entrance = ("entrance" in tags and tags["entrance"] not in ("no", "exit")
+                    and tags.get("access") not in ("no", "private"))
+        self.db.execute("INSERT INTO nodes VALUES (?, ?, ?, ?)", (node_id, *point, entrance))
+        return entrance
 
-    def get(self, node_id):
-        index = bisect_left(self.ids, node_id)
-        if index < len(self.ids) and self.ids[index] == node_id:
-            return self.latitudes[index], self.longitudes[index]
-        return None
+    def find(self, node_id):
+        return self.db.execute("SELECT lat, lon, entrance FROM nodes WHERE id = ?", (node_id,)).fetchone()
+
+    def close(self):
+        self.lookup.cache_clear()
+        self.db.close()
 
 
 class TileSpool:
@@ -228,13 +229,13 @@ class TileSpool:
     def __init__(self, directory):
         self.directory = directory
         self.files = OrderedDict()
-        self.bboxes = {}
+        self.names = set()
 
     def write(self, tiles, kind, key, value, **extra):
         line = json.dumps([kind, key, value, extra], ensure_ascii=False, separators=(",", ":")) + "\n"
         for lat, lon in tiles:
             name = tile_id((lat, lon))
-            self.bboxes[name] = [lat / 10, lon / 10, (lat + 1) / 10, (lon + 1) / 10]
+            self.names.add(name)
             handle = self.files.pop(name, None)
             if handle is None:
                 if len(self.files) == 64:
@@ -249,7 +250,7 @@ class TileSpool:
         self.files.clear()
 
     def tile(self, name):
-        tile = {"points": {}, "ways": {}, "places": {}, "buildings": {}}
+        tile = empty_tile()
         with (self.directory / name).open(encoding="utf-8") as records:
             for line in records:
                 kind, key, value, extra = json.loads(line)
@@ -259,28 +260,29 @@ class TileSpool:
 
 
 def read_osm(filtered, spool):
-    nodes = NodeIndex()
-    # OPL keeps node references and lets bridges crossing at different levels retain distinct IDs.
-    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+    with tempfile.TemporaryFile(dir=spool.directory) as errors, subprocess.Popen(
         ["osmium", "cat", str(filtered), "-f", "opl"], stdout=subprocess.PIPE,
         stderr=errors, text=True, encoding="utf-8",
     ) as process:
+        nodes = NodeIndex(spool.directory / "nodes.sqlite")
         try:
             for line in process.stdout:
                 obj, object_id, values, tags = opl_record(line)
                 kind = place_kind(tags)
                 if obj == "n" and values.get("x") and values.get("y"):
                     point = round(float(values["y"]) * 1e7), round(float(values["x"]) * 1e7)
-                    nodes.add(object_id, point, tags)
+                    entrance = nodes.add(object_id, point, tags)
                     if kind:
-                        place = make_place(tags, kind, point, entrances=(point,) if object_id in nodes.entrances else ())
+                        place = make_place(tags, kind, point, entrances=(point,) if entrance else ())
                         if place is not None:
-                            spool.write({tile_index(*point)}, "places", f"n{object_id}", place)
+                            write_place(spool, f"n{object_id}", place, point)
                 elif obj == "w":
                     read_way(spool, nodes, object_id, values, tags, kind)
         except BaseException:
             process.terminate()
             raise
+        finally:
+            nodes.close()
         if process.wait():
             errors.seek(0)
             raise ValueError(errors.read().decode("utf-8", errors="replace").strip() or "osmium cat failed")
@@ -292,23 +294,50 @@ def read_way(spool, nodes, object_id, values, tags, kind):
     if not (street or building or kind):
         return
     refs = [int(ref[1:]) for ref in values.get("N", "").split(",") if ref]
-    points = [nodes.get(ref) for ref in refs]
-    if len(refs) < 2 or None in points:
+    records = [nodes.lookup(ref) for ref in refs]
+    if len(refs) < 2 or None in records:
         return
+    points = [record[:2] for record in records]
+    entrances = [record[:2] for record in records if record[2]]
     if street:
-        way = {"id": object_id, "nodes": refs, "tags": {key: tags[key] for key in WAY_TAGS if key in tags}}
-        spool.write(way_tiles(points), "ways", object_id, way,
-                    points={str(ref): coordinate(point) for ref, point in zip(refs, points)})
+        write_street(spool, object_id, refs, points, {key: tags[key] for key in WAY_TAGS if key in tags})
     if building or kind:
         box = envelope(points)
         if building and len(refs) >= 4 and refs[0] == refs[-1]:
             spool.write(footprint_tiles(box), "buildings", object_id,
-                        {"id": object_id, "outline": [coordinate(p) for p in points[:-1]]})
+                        {"outline": [coordinate(p) for p in points[:-1]], "entrances": entrances})
         else:
             building = False
         if kind:
-            entrances = [point for ref, point in zip(refs, points) if ref in nodes.entrances]
             write_area_place(spool, f"w{object_id}", tags, kind, box, entrances, object_id if building else None)
+
+
+def write_street(spool, object_id, refs, points, tags):
+    # Duplicate only segments touching multiple tiles. Both copies protect both endpoints.
+    runs = defaultdict(list)
+    last = {}
+    borders = defaultdict(set)
+    coordinates = dict(zip(refs, points))
+    for i, (a, b) in enumerate(zip(points, points[1:])):
+        tiles = segment_tiles(a, b)
+        for tile in tiles:
+            if last.get(tile) == i - 1:
+                runs[tile][-1].append(refs[i + 1])
+            else:
+                runs[tile].append(refs[i:i + 2])
+            last[tile] = i
+            if len(tiles) > 1:
+                borders[tile].update(refs[i:i + 2])
+    for tile, segments in runs.items():
+        spool.write({tile}, "ways", object_id,
+                    {"runs": segments, "border": sorted(borders[tile]), "tags": tags},
+                    points={ref: coordinate(coordinates[ref]) for ref in {ref for run in segments for ref in run}})
+
+
+def write_place(spool, key, place, point):
+    spool.write({tile_index(*point)}, "places", key, place)
+    for index, box in enumerate(target_boxes(place)):
+        spool.write(footprint_tiles(box), "targets", f"{key}:{index}", box)
 
 
 def write_area_place(spool, key, tags, kind, box, entrances=(), building=None):
@@ -316,7 +345,7 @@ def write_area_place(spool, key, tags, kind, box, entrances=(), building=None):
     center = ((south + north) // 2, wrap((west + east) // 2))
     place = make_place(tags, kind, center, box, entrances, building)
     if place is not None:
-        spool.write({tile_index(*center)}, "places", key, place)
+        write_place(spool, key, place, center)
 
 
 def read_relations(filtered, directory, spool):
@@ -328,7 +357,8 @@ def read_relations(filtered, directory, spool):
     config.write_text(json.dumps({"attributes": {"type": True, "id": True}}), encoding="utf-8")
     features = directory / "places.geojsonseq"
     subprocess.run(["osmium", "export", str(relations), "--geometry-types=polygon", "-c", str(config),
-                    "-f", "geojsonseq", "-o", str(features)], check=True)
+                    "-i", "sparse_file_array", "-f", "geojsonseq", "-o", str(features)],
+                   env={**os.environ, "TMPDIR": str(directory)}, check=True)
     with features.open(encoding="utf-8") as source:
         for line in source:
             feature = json.loads(line.lstrip("\x1e"))
@@ -365,81 +395,34 @@ def read_json(path):
     return json.loads(path.read_bytes())
 
 
-def publish(out, region, stamp, spool):
-    # Local per-region snapshots allow replacement of a region, including deletions, while
-    # keeping the union of overlapping states. The public manifest commits the combined tiles.
-    manifest_path = out / "manifest.json"
-    prior = {}
-    old = {"version": 1, "tiles": {}, "regions": []}
-    if manifest_path.exists():
-        previous_bytes = manifest_path.read_bytes()
-        old = json.loads(previous_bytes)
-        previous_hash = hashlib.sha256(previous_bytes).hexdigest()
-        index_path = out / ".regions" / "indexes" / (previous_hash + ".json")
-        if old["version"] != 1 or not index_path.exists():
-            raise ValueError("Keep the builder's .regions directory with the existing manifest to merge regions")
-        prior = read_json(index_path)
-    current = {}
-    for name in sorted(spool.bboxes):
-        data = gzip.compress(json_bytes(spool.tile(name)), mtime=0)
-        digest = hashlib.sha256(data).hexdigest()
-        path = out / ".regions" / "tiles" / (digest + ".json.gz")
-        if not path.exists():
-            atomic_write(path, data)
-        current[name] = {"sha256": digest, "bbox": spool.bboxes[name]}
-
-    affected = set(current) | set(prior.get(region, {}).get("tiles", {}))
-    snapshots = {**prior, region: {"osmTimestamp": stamp, "tiles": current}}
-    ordered = sorted(snapshots.values(), key=lambda snapshot: snapshot["osmTimestamp"] or "")
-    tiles = old["tiles"]
-    for name in sorted(affected):
-        merged = {"points": {}, "ways": {}, "places": {}, "buildings": {}}
-        bbox = None
-        for snapshot in ordered:
-            entry = snapshot["tiles"].get(name)
-            if entry is None:
-                continue
-            bbox = entry["bbox"]
-            path = out / ".regions" / "tiles" / (entry["sha256"] + ".json.gz")
-            with gzip.open(path, "rt", encoding="utf-8") as file:
-                tile = json.load(file)
-            for key in merged:
-                merged[key].update(tile[key])
-        if bbox is None:
-            tiles.pop(name, None)
-            continue
-        town = {key: list(merged[key].values()) for key in ("ways", "places", "buildings")}
-        # Codable encodes dictionaries with Int64 keys as alternating keys and values.
-        town["points"] = [item for key, value in sorted(merged["points"].items(), key=lambda pair: int(pair[0]))
-                          for item in (int(key), value)]
-        raw = json_bytes({"version": 1, "town": town})
-        compressed = gzip.compress(raw, mtime=0)
-        if max(len(compressed), len(raw)) > MAX_TILE_BYTES:
-            raise ValueError(f"Tile {name} exceeds 50 MiB")
-        digest = hashlib.sha256(compressed).hexdigest()
-        path = out / "tiles" / name / (digest + ".json.gz")
-        if not path.exists():
-            atomic_write(path, compressed)
-        tiles[name] = {"bytes": len(compressed), "sha256": digest, "bbox": bbox}
-
-    dates = [snapshot["osmTimestamp"] for snapshot in ordered]
-    manifest = {
-        "version": 1, "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "osmTimestamp": min(dates) if all(dates) else None, "regions": sorted(snapshots), "tiles": tiles,
-    }
-    manifest_bytes = json_bytes(manifest) + b"\n"
-    manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
-    index_path = out / ".regions" / "indexes" / (manifest_hash + ".json")
-    atomic_write(index_path, json_bytes(snapshots))
-    atomic_write(manifest_path, manifest_bytes)
-    return len(tiles)
+def empty_tile():
+    return {key: {} for key in ("points", "ways", "places", "buildings", "targets")}
 
 
-def build(pbf, out, region):
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def stage_region(pbf, out, region, force):
+    root = out / ".regions" / region
+    index_path = root / "index.json"
+    stat = pbf.stat()
+    source = [str(pbf.resolve()), stat.st_size, stat.st_mtime_ns]
+    previous = read_json(index_path) if index_path.exists() else None
+    # An interrupted process can leave a partial extraction. No index points at it.
+    for partial in root.glob("stage-*"):
+        if partial.is_dir():
+            shutil.rmtree(partial)
+    if previous and previous["source"] == source and not force:
+        print(f"{region}: resumed ({len(previous['tiles']):,} tiles)", flush=True)
+        return
+
+    print(f"{region}: extracting", flush=True)
     stamp = subprocess.check_output(
         ["osmium", "fileinfo", "-g", "header.option.osmosis_replication_timestamp", str(pbf)], text=True
     ).strip() or None
-    with tempfile.TemporaryDirectory(prefix="parrot-mappacks-") as temporary:
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root, prefix="stage-") as temporary:
         directory = Path(temporary)
         filtered = directory / "filtered.osm.pbf"
         subprocess.run(
@@ -453,26 +436,162 @@ def build(pbf, out, region):
             read_relations(filtered, directory, spool)
         finally:
             spool.close()
-        if not spool.bboxes:
-            raise ValueError("OSM extract produced no tiles")
-        out.mkdir(parents=True, exist_ok=True)
-        with (out / ".build.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            return publish(out, region, stamp, spool)
+        if not spool.names:
+            raise ValueError(f"{region}: OSM extract produced no tiles")
+        blobs = root / "tiles"
+        tiles = {}
+        for name in sorted(spool.names):
+            tile = spool.tile(name)
+            data = gzip.compress(json_bytes(tile), compresslevel=1, mtime=0)
+            sha = digest(data)
+            path = blobs / (sha + ".json.gz")
+            if not path.exists():
+                atomic_write(path, data)
+            tiles[name] = sha
+        snapshot = {"source": source, "osmTimestamp": stamp, "tiles": tiles}
+        atomic_write(index_path, json_bytes(snapshot))
+        live = set(tiles.values())
+        for file in blobs.glob("*.json.gz"):
+            if file.name.removesuffix(".json.gz") not in live:
+                file.unlink()
+    print(f"{region}: staged {len(tiles):,} tiles", flush=True)
+
+
+def publish_tile(out, name, paths):
+    tile = empty_tile()
+    for path in paths:
+        with gzip.open(path, "rt", encoding="utf-8") as file:
+            incoming = json.load(file)
+        for key in tile:
+            tile[key].update(incoming[key])
+    if not (tile["ways"] or tile["places"] or tile["buildings"]):
+        return None
+    encoded = encode(tile, name)
+    if not (encoded["ways"] or encoded["places"] or encoded["buildings"]):
+        return None
+    raw = json_bytes(encoded)
+    data = lzma.compress(raw, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32, preset=3)
+    if max(len(data), len(raw)) > MAX_TILE_BYTES:
+        raise ValueError(f"Tile {name} exceeds 50 MiB")
+    sha = digest(data)
+    path = out / "tiles" / name / (sha + ".json.xz")
+    if not path.exists():
+        atomic_write(path, data)
+    return {"bytes": len(data), "sha256": sha}
+
+
+def publish(out, snapshots, pool, jobs):
+    contributors = defaultdict(list)
+    ordered = sorted(snapshots, key=lambda region: (snapshots[region]["osmTimestamp"] or "", region))
+    for region in ordered:
+        for name, sha in snapshots[region]["tiles"].items():
+            contributors[name].append((region, sha))
+    cache_path = out / ".published-v2.json"
+    prior = read_json(cache_path) if cache_path.exists() else {}
+    current = {}
+    pending = {}
+    names = sorted(contributors)
+    print(f"Merging {len(names):,} candidate tiles", flush=True)
+
+    def finish():
+        for future in as_completed(pending):
+            name, signature = pending[future]
+            current[name] = [signature, future.result()]
+        pending.clear()
+
+    for name in names:
+        sources = contributors[name]
+        signature = digest(json_bytes(sources))
+        old = prior.get(name)
+        if old and old[0] == signature:
+            entry = old[1]
+            if entry is None or (out / "tiles" / name / (entry["sha256"] + ".json.xz")).is_file():
+                current[name] = old
+                continue
+        paths = [out / ".regions" / region / "tiles" / (sha + ".json.gz") for region, sha in sources]
+        pending[pool.submit(publish_tile, out, name, paths)] = (name, signature)
+        if len(pending) >= jobs * 4:
+            finish()
+            if len(current) // 1000 != (len(current) - jobs * 4) // 1000:
+                print(f"Merged {len(current):,}/{len(names):,} tiles", flush=True)
+    finish()
+    tiles = {name: entry for name, (_, entry) in current.items() if entry is not None}
+    dates = [snapshot["osmTimestamp"] for snapshot in snapshots.values()]
+    write_manifests(out, tiles, sorted(snapshots), min(dates) if all(dates) else None)
+    atomic_write(cache_path, json_bytes(current))
+    return tiles
+
+
+def write_manifests(out, tiles, regions, stamp):
+    shards = defaultdict(dict)
+    for name, entry in tiles.items():
+        shards[cell_id(name)][name] = entry
+    cells = {}
+    for cell, entries in shards.items():
+        data = json_bytes({"tiles": entries})
+        sha = digest(data)
+        path = out / "cells" / cell / (sha + ".json")
+        if not path.exists():
+            atomic_write(path, data)
+        cells[cell] = {"sha256": sha, "bytes": len(data)}
+    root = {"version": 2, "osmTimestamp": stamp, "regions": regions, "cells": cells}
+    path = out / "manifest.json"
+    if path.exists():
+        previous = read_json(path)
+        previous.pop("generatedAt", None)
+        if previous == root:
+            return
+    root["generatedAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    atomic_write(path, json_bytes(root) + b"\n")
+
+
+def region_id(pbf):
+    return pbf.name.removesuffix(".osm.pbf").removesuffix("-latest")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pbf", required=True, type=Path)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--pbf", type=Path)
+    inputs.add_argument("--pbf-dir", type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--region", help="Region ID for this extract (defaults to the PBF filename stem)")
+    parser.add_argument("--region", help="Region ID override for --pbf")
+    parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 1) - 2))
+    parser.add_argument("--force", action="store_true", help="Re-extract the selected input files")
     args = parser.parse_args()
-    region = args.region or args.pbf.name.removesuffix(".osm.pbf").removesuffix("-latest")
+    if args.jobs < 1 or (args.region and args.pbf_dir):
+        parser.error("Use positive --jobs and specify --region only with --pbf")
+    files = [args.pbf] if args.pbf else sorted(args.pbf_dir.glob("*.osm.pbf"))
+    selected = {args.region or region_id(pbf): pbf for pbf in files}
+    if not selected or len(selected) != len(files):
+        parser.error("Expected one or more .osm.pbf files with unique region IDs")
+    if any(not re.fullmatch(r"[A-Za-z0-9_-]+", name) for name in selected):
+        parser.error("Region IDs must contain only letters, digits, underscores, and hyphens")
+    out = args.out.resolve()
     try:
-        count = build(args.pbf, args.out, region)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / ".build.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if (out / "manifest.json").exists() and read_json(out / "manifest.json")["version"] != 2:
+                raise ValueError("Use a fresh output directory for v2")
+            with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+                tasks = [pool.submit(stage_region, pbf, out, region, args.force)
+                         for region, pbf in selected.items()]
+                for task in as_completed(tasks):
+                    task.result()
+                # Retain previously built regions when adding or replacing a subset.
+                snapshots = {path.parent.name: read_json(path) for path in (out / ".regions").glob("*/index.json")}
+                tiles = publish(out, snapshots, pool, args.jobs)
+    except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Build failed: {error}\n")
-    print(f"Built map packs with {count} tiles in {args.out}")
+
+    total = sum(tile["bytes"] for tile in tiles.values())
+    biggest = max(tiles, key=lambda name: tiles[name]["bytes"], default=None)
+    print(f"{len(tiles):,} tiles, {total:,} compressed bytes")
+    if biggest is not None:
+        print(f"Largest tile: {biggest} ({tiles[biggest]['bytes']:,} bytes)")
+    cells = len({cell_id(name) for name in tiles})
+    print(f"{len(tiles) + cells + 1:,} public objects ({cells:,} cell manifests, one root)")
 
 
 if __name__ == "__main__":

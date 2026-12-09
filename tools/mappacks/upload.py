@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
 """Publish map packs to an R2 bucket using credentials from macOS Keychain."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import hmac
 import json
 from pathlib import Path
+import random
 import re
+import sqlite3
 import subprocess
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from format_v2 import cell_id
+
 EMPTY_HASH = hashlib.sha256(b"").hexdigest()
 DIGEST = re.compile(r"[a-f0-9]{64}")
+CELL_ID = re.compile(r"[ns][0-9]{1,2}_[ew][0-9]{1,3}")
 TILE_ID = re.compile(r"[ns][0-9]{1,2}\.[0-9]_[ew][0-9]{1,3}\.[0-9]")
 
 
@@ -82,48 +91,143 @@ class Bucket:
                 return response.headers
         except HTTPError as error:
             with error:
-                if method == "HEAD" and error.code == 404:
-                    return None
-                raise ValueError(f"R2 {method} failed for {key} (HTTP {error.code})") from None
+                message = f"R2 {method} failed for {key} (HTTP {error.code})"
+                if error.code in (408, 429) or 500 <= error.code < 600:
+                    raise RetryableUpload(message) from None
+                raise ValueError(message) from None
         except (URLError, OSError):
-            raise ValueError(f"R2 {method} failed for {key} (connection error)") from None
+            raise RetryableUpload(f"R2 {method} failed for {key} (connection error)") from None
+
+    @property
+    def destination(self):
+        return self.host + self.bucket_path
 
     def upload(self, key, body, content_type, max_age, digest):
-        current = self.request("HEAD", key)
-        if (current is not None and current.get("x-amz-meta-sha256") == digest
-                and current.get("Content-Length") == str(len(body))
-                and current.get("Content-Type") == content_type
-                and current.get("Cache-Control") == f"public, max-age={max_age}"):
-            return False
         self.request("PUT", key, body, {
             "content-type": content_type,
             "cache-control": f"public, max-age={max_age}",
             "x-amz-meta-sha256": digest,
         }, digest)
-        return True
+
+
+class RetryableUpload(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Object:
+    key: str
+    digest: str
+    size: int
+    content_type: str
+    max_age: int = 86_400
+
+    def read(self, directory):
+        with (directory / self.key).open("rb") as file:
+            body = file.read(self.size + 1)
+        if len(body) != self.size or hashlib.sha256(body).hexdigest() != self.digest:
+            raise ValueError(f"Local checksum or size mismatch for {self.key}")
+        return body
+
+
+def checked_entry(entry, limit):
+    sha, size = entry["sha256"], entry["bytes"]
+    if not DIGEST.fullmatch(sha) or type(size) is not int or not 0 < size <= limit:
+        raise ValueError("Invalid checksum or size in manifest")
+    return sha, size
+
+
+def tile_objects(entries, version, cell=None):
+    extension, content_type = ("json.xz", "application/x-xz") if version == 2 else ("json.gz", "application/gzip")
+    for name, entry in sorted(entries.items()):
+        if not TILE_ID.fullmatch(name) or (cell and cell_id(name) != cell):
+            raise ValueError("Invalid tile ID in manifest")
+        digest, size = checked_entry(entry, 50 * 1024 * 1024)
+        yield Object(f"tiles/{name}/{digest}.{extension}", digest, size, content_type)
+
+
+def plan(directory):
+    body = (directory / "manifest.json").read_bytes()
+    manifest = json.loads(body)
+    root = Object("manifest.json", hashlib.sha256(body).hexdigest(), len(body), "application/json", 300)
+    version = manifest.get("version")
+    if version == 1:
+        return list(tile_objects(manifest["tiles"], version)), [], root, body
+    if version != 2:
+        raise ValueError("Invalid map pack manifest")
+    tiles, cells = [], []
+    for name, entry in sorted(manifest["cells"].items()):
+        if not CELL_ID.fullmatch(name):
+            raise ValueError("Invalid cell ID in manifest")
+        digest, size = checked_entry(entry, 64 * 1024)
+        cell = Object(f"cells/{name}/{digest}.json", digest, size, "application/json")
+        entries = json.loads(cell.read(directory))
+        tiles.extend(tile_objects(entries["tiles"], version, name))
+        cells.append(cell)
+    return tiles, cells, root, body
+
+
+def put(bucket, obj, body):
+    for attempt in range(5):
+        try:
+            bucket.upload(obj.key, body, obj.content_type, obj.max_age, obj.digest)
+            return
+        except RetryableUpload:
+            if attempt == 4:
+                raise
+            time.sleep((2 ** attempt) * 0.5 + random.uniform(0, 0.25))
 
 
 def publish(directory, bucket):
-    body = (directory / "manifest.json").read_bytes()
-    manifest = json.loads(body)
-    if manifest.get("version") != 1 or not isinstance(manifest.get("tiles"), dict):
-        raise ValueError("Invalid map pack manifest")
-    changed = 0
-    for name, entry in sorted(manifest["tiles"].items()):
-        digest = entry["sha256"]
-        size = entry["bytes"]
-        if (not TILE_ID.fullmatch(name) or not DIGEST.fullmatch(digest)
-                or not isinstance(size, int) or not 0 < size <= 50 * 1024 * 1024):
-            raise ValueError("Invalid tile entry in manifest")
-        key = f"tiles/{name}/{digest}.json.gz"
-        with (directory / key).open("rb") as file:
-            tile = file.read(size + 1)
-        if len(tile) != size or hashlib.sha256(tile).hexdigest() != digest:
-            raise ValueError(f"Local checksum or size mismatch for tile {name}")
-        # Keep gzip as the object's media type, with no Content-Encoding. The client
-        # needs the original compressed bytes for verification before decompression.
-        changed += bucket.upload(key, tile, "application/gzip", 86400, digest)
-    changed += bucket.upload("manifest.json", body, "application/json", 300, hashlib.sha256(body).hexdigest())
+    destination = bucket.destination
+
+    def upload(obj, prior, body=None):
+        if body is None:
+            body = obj.read(directory)
+        if prior == obj.digest:
+            return 0
+        put(bucket, obj, body)
+        return 1
+
+    with (directory / ".upload.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tiles, cells, root, root_body = plan(directory)
+        total = len(tiles) + len(cells) + 1
+        print(f"{total:,} public objects ({len(tiles):,} tiles, {len(cells):,} cells, one root)", flush=True)
+        with sqlite3.connect(directory / ".upload-ledger.sqlite3") as ledger:
+            ledger.execute("""CREATE TABLE IF NOT EXISTS uploads
+                           (destination TEXT, key TEXT, digest TEXT, PRIMARY KEY (destination, key))""")
+            prior = dict(ledger.execute("SELECT key, digest FROM uploads WHERE destination = ?", (destination,)))
+
+            def record(objects):
+                with ledger:
+                    ledger.executemany("INSERT OR REPLACE INTO uploads VALUES (?, ?, ?)",
+                                       ((destination, obj.key, obj.digest) for obj in objects))
+
+            changed = 0
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for phase in (tiles, cells):
+                    for start in range(0, len(phase), 64):
+                        batch = phase[start:start + 64]
+                        tasks = {pool.submit(upload, obj, prior.get(obj.key)): obj for obj in batch}
+                        uploaded = []
+                        failed = None
+                        for future in as_completed(tasks):
+                            try:
+                                if future.result():
+                                    uploaded.append(tasks[future])
+                            except (OSError, ValueError) as error:
+                                if failed is None:
+                                    failed = error
+                        record(uploaded)
+                        changed += len(uploaded)
+                        if failed is not None:
+                            raise failed
+                        if start and start % 1024 == 0:
+                            print(f"Checked {start:,}/{len(phase):,} objects in this phase", flush=True)
+            if upload(root, prior.get(root.key), root_body):
+                record([root])
+                changed += 1
     return changed
 
 
@@ -134,7 +238,7 @@ def main():
     try:
         bucket = Bucket(keychain("endpoint"), keychain("access_key_id"), keychain("secret_access_key"))
         changed = publish(args.dir, bucket)
-    except (OSError, ValueError, TypeError, KeyError) as error:
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
         parser.exit(1, f"Upload failed: {error}\n")
     print(f"Published map packs ({changed} files uploaded)")
 

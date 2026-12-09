@@ -1,3 +1,4 @@
+import Compression
 import CryptoKit
 import Foundation
 import zlib
@@ -7,14 +8,15 @@ public actor MapPackSource {
     public static let defaultServer = "https://pub-3d054ef9eae74759896994cf3da0817a.r2.dev"
 
     struct Manifest: Codable, Sendable {
-        struct Tile: Codable, Sendable {
+        struct Tile: Codable, Hashable, Sendable {
             let bytes: Int
             let sha256: String
         }
 
         let version: Int
         let osmTimestamp: String?
-        let tiles: [String: Tile]
+        var tiles: [String: Tile]? = nil
+        var cells: [String: Tile]? = nil
     }
 
     struct Tile: Codable, Sendable {
@@ -22,16 +24,22 @@ public actor MapPackSource {
         let town: OverpassStreets.RawTown
     }
 
-    private enum InvalidPack: Error { case response, coverage, checksum, format, size, timeout }
+    struct Cell: Decodable, Sendable {
+        let tiles: [String: Manifest.Tile]
+    }
+
+    enum InvalidPack: Error { case response, coverage, checksum, format, size, timeout }
 
     static let budget: Duration = .seconds(12)
     private static let tileLimit = 50 * 1024 * 1024
+    private static let cellLimit = 64 * 1024
     private static let manifestLimit = 16 * 1024 * 1024
     private typealias Transport = @Sendable (URLRequest, RoutePlanningConsent.Ticket, Int) async throws -> (Data, URLResponse)
     private let server: @Sendable () async -> String
     private let transport: Transport
     private var fetching = false
     private var manifest: (base: URL, expires: ContinuousClock.Instant, value: Manifest)?
+    private var cachedCells: [Manifest.Tile: Cell] = [:]
     // Keep verified compressed tiles from the latest successful request for nearby areas.
     private var cachedTiles: [String: Data] = [:]
 
@@ -102,18 +110,14 @@ public actor MapPackSource {
             let data = try await Self.fetch(base.appending(path: "manifest.json"), limit: Self.manifestLimit,
                                             ticket: ticket, transport: transport)
             index = try JSONDecoder().decode(Manifest.self, from: data)
-            guard index.version == 1 else { throw InvalidPack.format }
+            guard (index.version == 1 && index.tiles != nil) || (index.version == 2 && index.cells != nil)
+            else { throw InvalidPack.format }
             manifest = (base, .now + .seconds(86_400), index)
         }
 
-        let entries = try ids.map { id in
-            guard let entry = index.tiles[id], (1...Self.tileLimit).contains(entry.bytes),
-                  entry.sha256.utf8.count == 64,
-                  entry.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
-                throw InvalidPack.coverage
-            }
-            return (id, entry)
-        }
+        let entries = try await entries(for: ids, in: index, base: base, ticket: ticket)
+        let fileExtension = index.version == 2 ? "json.xz" : "json.gz"
+        var compactIDs = MapPackV2.IDs()
 
         var points: [Int64: Coordinate] = [:]
         var ways: [Int64: OverpassStreets.RawTown.Way] = [:]
@@ -135,10 +139,8 @@ public actor MapPackSource {
                         result[position] = data
                     } else {
                         group.addTask {
-                            let url = base.appending(path: "tiles/\(id)/\(entry.sha256).json.gz")
-                            let data = try await Self.fetch(url, limit: entry.bytes, ticket: ticket, transport: transport)
-                            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                            guard data.count == entry.bytes, hash == entry.sha256 else { throw InvalidPack.checksum }
+                            let url = base.appending(path: "tiles/\(id)/\(entry.sha256).\(fileExtension)")
+                            let data = try await Self.verified(url, entry: entry, ticket: ticket, transport: transport)
                             return (position, data)
                         }
                     }
@@ -151,25 +153,33 @@ public actor MapPackSource {
                 try Self.check(ticket)
                 let entry = batch[position].1
                 guard let data = compressed[position] else { throw InvalidPack.response }
-                let tile = try JSONDecoder().decode(Tile.self, from: Self.unzip(data, ticket: ticket))
-                guard tile.version == 1 else { throw InvalidPack.format }
+                let town: OverpassStreets.RawTown
+                if index.version == 2 {
+                    let raw = try Self.unxz(data, ticket: ticket)
+                    let tile = try JSONDecoder().decode(MapPackV2.self, from: raw)
+                    town = try tile.town(in: batch[position].0, ids: &compactIDs)
+                } else {
+                    let tile = try JSONDecoder().decode(Tile.self, from: Self.unzip(data, ticket: ticket))
+                    guard tile.version == 1 else { throw InvalidPack.format }
+                    town = tile.town
+                }
                 if nextCache[entry.sha256] == nil, cacheBytes + data.count <= Self.tileLimit {
                     nextCache[entry.sha256] = data
                     cacheBytes += data.count
                 }
-                for (id, point) in tile.town.points where points[id] == nil
+                for (id, point) in town.points where points[id] == nil
                     && point.isValid && MovementGeodesy.distance(from: area.center, to: point) <= area.downloadStreetRadius {
                     points[id] = point
                 }
-                for way in tile.town.ways where ways[way.id] == nil {
+                for way in town.ways where ways[way.id] == nil {
                     if zip(way.nodes, way.nodes.dropFirst()).contains(where: { points[$0] != nil && points[$1] != nil }) {
                         ways[way.id] = way
                     }
                 }
-                for place in tile.town.places where area.contains(place.coordinate) && seenPlaces.insert(place).inserted {
+                for place in town.places where area.contains(place.coordinate) && seenPlaces.insert(place).inserted {
                     places.append(place)
                 }
-                for building in tile.town.buildings where buildings[building.id] == nil {
+                for building in town.buildings where buildings[building.id] == nil {
                     guard building.outline.count >= 3, building.outline.allSatisfy(\.isValid) else { continue }
                     let outline = building.outline.map(frame.point)
                     // Keep enclosing footprints even when every vertex lies outside the area.
@@ -185,6 +195,56 @@ public actor MapPackSource {
         cachedTiles = nextCache
         return .init(points: points, ways: ways.values.sorted { $0.id < $1.id }, places: places,
                      buildings: buildings.values.sorted { $0.id < $1.id }, osmTimestamp: index.osmTimestamp)
+    }
+
+    private func entries(for ids: [String], in index: Manifest, base: URL,
+                         ticket: RoutePlanningConsent.Ticket) async throws -> [(String, Manifest.Tile)] {
+        var cells: [String: Cell] = [:]
+        if let references = index.cells, index.version == 2 {
+            let needed = try Set(ids.map(MapPackV2.cellID))
+            let transport = self.transport
+            cells = try await withThrowingTaskGroup(of: (String, Cell).self) { group in
+                var result: [String: Cell] = [:]
+                for cell in needed {
+                    let entry = try Self.validated(references[cell], limit: Self.cellLimit)
+                    if let cached = cachedCells[entry] {
+                        result[cell] = cached
+                    } else {
+                        group.addTask {
+                            let url = base.appending(path: "cells/\(cell)/\(entry.sha256).json")
+                            let data = try await Self.verified(url, entry: entry, ticket: ticket, transport: transport)
+                            return (cell, try JSONDecoder().decode(Cell.self, from: data))
+                        }
+                    }
+                }
+                for try await (cell, value) in group { result[cell] = value }
+                return result
+            }
+            cachedCells = [:]
+            for (id, cell) in cells {
+                if let entry = references[id] { cachedCells[entry] = cell }
+            }
+        }
+        return try ids.map { id in
+            let entry = index.version == 1 ? index.tiles?[id] : cells[try MapPackV2.cellID(id)]?.tiles[id]
+            return (id, try Self.validated(entry, limit: Self.tileLimit))
+        }
+    }
+
+    private static func validated(_ entry: Manifest.Tile?, limit: Int) throws -> Manifest.Tile {
+        guard let entry, (1...limit).contains(entry.bytes), entry.sha256.utf8.count == 64,
+              entry.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw InvalidPack.coverage
+        }
+        return entry
+    }
+
+    private static func verified(_ url: URL, entry: Manifest.Tile, ticket: RoutePlanningConsent.Ticket,
+                                 transport: Transport) async throws -> Data {
+        let data = try await fetch(url, limit: entry.bytes, ticket: ticket, transport: transport)
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard data.count == entry.bytes, hash == entry.sha256 else { throw InvalidPack.checksum }
+        return data
     }
 
     private static func check(_ ticket: RoutePlanningConsent.Ticket) throws {
@@ -218,6 +278,35 @@ public actor MapPackSource {
                 return "\(label(lat, positive: "n", negative: "s"))_\(label(wrapped, positive: "e", negative: "w"))"
             }
         }
+    }
+
+    private static func unxz(_ data: Data, ticket: RoutePlanningConsent.Ticket) throws -> Data {
+        let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { stream.deallocate() }
+        guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) == COMPRESSION_STATUS_OK
+        else { throw InvalidPack.format }
+        defer { compression_stream_destroy(stream) }
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        try data.withUnsafeBytes { input in
+            guard let source = input.bindMemory(to: UInt8.self).baseAddress else { throw InvalidPack.format }
+            stream.pointee.src_ptr = source
+            stream.pointee.src_size = input.count
+            while true {
+                try check(ticket)
+                let status = buffer.withUnsafeMutableBufferPointer { output in
+                    stream.pointee.dst_ptr = output.baseAddress!
+                    stream.pointee.dst_size = output.count
+                    return compression_stream_process(stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                }
+                let count = buffer.count - stream.pointee.dst_size
+                guard result.count + count <= tileLimit else { throw InvalidPack.size }
+                result.append(contentsOf: buffer.prefix(count))
+                if status == COMPRESSION_STATUS_END, stream.pointee.src_size == 0 { return }
+                guard status == COMPRESSION_STATUS_OK, count > 0 else { throw InvalidPack.format }
+            }
+        }
+        return result
     }
 
     private static func unzip(_ data: Data, ticket: RoutePlanningConsent.Ticket) throws -> Data {
