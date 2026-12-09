@@ -8,8 +8,6 @@ final class GeminiConversation {
     private(set) var reply: String?
     private(set) var isThinking = false
     @ObservationIgnored private var request: Task<Void, Never>?
-    var isStarting = false
-    var startedFirstStep = false
     var startIssue: String?
     // Publish the result only when the tool loop finishes.
     private(set) var steps: [AssistantStep] = []
@@ -25,7 +23,7 @@ final class GeminiConversation {
 
     func submit(app: any AssistantApp) {
         let prompt = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, !isThinking, !isStarting else { return }
+        guard !prompt.isEmpty, !isThinking else { return }
         dismissResult()
         input = ""
         let credential: GeminiCredential
@@ -37,10 +35,6 @@ final class GeminiConversation {
             credential = saved
         } catch {
             reply = error.localizedDescription
-            return
-        }
-        guard !prompt.contains(credential.key) else {
-            reply = "Remove the API key from your message and try again."
             return
         }
         let tools = AssistantTools(app: app)
@@ -71,7 +65,6 @@ final class GeminiConversation {
         steps = []
         changes = []
         startIssue = nil
-        startedFirstStep = false
     }
 
     func reset() {

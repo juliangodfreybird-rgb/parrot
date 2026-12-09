@@ -317,6 +317,7 @@ final class PhoneSession {
     private let player: RoutePlayer
     private let planner: any RoutePlanner
     private let keepAlive: KeepAlive?
+    private let assistantStepDuration: (Int) -> Duration
     private let commands = PhoneCommandQueue()
     private let target = PlaybackTarget.phone(udid: PhoneLocationService.udid)
 
@@ -351,7 +352,7 @@ final class PhoneSession {
     private var requestedMovement = MovementSettings()
     var movement: MovementSettings {
         var result = requestedMovement
-        if !settings.advancedControls {
+        if !settings.advancedControls, !isRunningAssistantPlan {
             result.speedPercent = 100
             result.signal = .auto
         }
@@ -411,6 +412,18 @@ final class PhoneSession {
     @ObservationIgnored private var arrivalTask: Task<Void, Never>?
     @ObservationIgnored private var candidateStartSpot: Coordinate?
     @ObservationIgnored private var keepAliveID: UUID?
+    private struct AssistantRun {
+        let steps: [AssistantStep]
+        let signal: SignalSetting
+        let onTeleport: (AssistantPlace) -> Void
+        var index = 0
+        var stepID = UUID()
+        var deadline: ContinuousClock.Instant?
+        var connecting = false
+    }
+    private var assistantRun: AssistantRun?
+    @ObservationIgnored private var assistantStepTask: Task<Void, Never>?
+    @ObservationIgnored private var assistantWake: AsyncStream<Void>.Continuation?
     private var pendingCommands = 0
     private var stickCommandInFlight = false
     /// True while a start/stop/restore command is queued or running; Start buttons stay disabled.
@@ -419,7 +432,9 @@ final class PhoneSession {
     private var joystickActive = false
 
     init(control: any PhoneLocationControl, startSpots: StartSpotStore, settings: AppSettings,
-         keepAlive: KeepAlive? = nil, planner: (any RoutePlanner)? = nil) {
+         keepAlive: KeepAlive? = nil, planner: (any RoutePlanner)? = nil,
+         assistantStepDuration: @escaping (Int) -> Duration = { .seconds($0 * 60) }) {
+        self.assistantStepDuration = assistantStepDuration
         self.control = control
         self.startSpots = startSpots
         self.settings = settings
@@ -463,6 +478,7 @@ final class PhoneSession {
         service.didFailWrite = { [weak self] in
             self?.isLocationUncertain = true
             self?.isSubmittingLocation = false
+            self?.assistantWake?.yield(())
         }
         subscriptions = [
             Task { [weak self, player] in
@@ -480,7 +496,10 @@ final class PhoneSession {
                 }
             },
             Task { [weak self, player] in
-                for await _ in player.acknowledgedFixes { await self?.checkArrival() }
+                for await _ in player.acknowledgedFixes {
+                    self?.assistantWake?.yield(())
+                    await self?.checkArrival()
+                }
             },
             Task { [player, service] in
                 for await event in service.events { await player.handleEngineEvent(event) }
@@ -495,6 +514,7 @@ final class PhoneSession {
         planTask?.cancel()
         arrivalTask?.cancel()
         movementTask?.cancel()
+        assistantStepTask?.cancel()
         keepAlive?.stop()
     }
 
@@ -506,10 +526,12 @@ final class PhoneSession {
     /// True while a Go Home plan is for the saved Home (false means the start spot).
     private(set) var goHomeIsSavedHome = false
     var canGoHome: Bool {
-        isConnected && isFaking && !isLocationUncertain && goHomeTarget != nil && goHomePhase == .idle && pendingCommands == 0
+        isConnected && isFaking && !isLocationUncertain && goHomeTarget != nil
+            && !isRunningAssistantPlan && goHomePhase == .idle && pendingCommands == 0
     }
     var hasPlayback: Bool {
-        switch state {
+        if isRunningAssistantPlan { return true }
+        return switch state {
         case .playing, .paused, .finished: true
         case .idle, .failed: false
         }
@@ -532,7 +554,8 @@ final class PhoneSession {
     }
 
     var canAdjustPlaybackMovement: Bool {
-        switch state {
+        if isRunningAssistantPlan { return false }
+        return switch state {
         case .playing, .paused: true
         case .idle, .finished, .failed: false
         }
@@ -569,6 +592,7 @@ final class PhoneSession {
 
     private func start(route: PlannedRoute, settings: MovementSettings, drivingHome: Bool) async {
         await withCommand {
+            guard !isRunningAssistantPlan else { return }
             if drivingHome {
                 guard goHomePhase == .driving, pendingRoute == route else { return }
                 pendingRoute = nil
@@ -577,36 +601,44 @@ final class PhoneSession {
                 guard playingRoute == nil, playingAmbient == nil else { return }
                 resetGoHome()
             }
-            resetJoystick()
-            message = nil
-            sample = nil
-            playingAmbient = nil
-            playingRoute = route
-            playbackID = UUID()
-            requestedMovement = Self.clampedMovement(settings)
-            hudContext = MovementHUDContext(route: route, repeatMode: movement.repeatMode)
             ParrotLog.write(.playback, drivingHome ? "Start Go home playback" : "Start route playback")
-            await player.start(route: route, settings: movement, target: target)
-            await syncState()
+            await playRoute(route, settings: settings)
         }
+    }
+
+    private func playRoute(_ route: PlannedRoute, settings: MovementSettings) async {
+        resetJoystick()
+        message = nil
+        sample = nil
+        playingAmbient = nil
+        playingRoute = route
+        playbackID = UUID()
+        requestedMovement = Self.clampedMovement(settings)
+        hudContext = MovementHUDContext(route: route, repeatMode: movement.repeatMode)
+        await player.start(route: route, settings: movement, target: target)
+        await syncState()
     }
 
     func startAmbient(plan: AmbientPlan, settings: MovementSettings) async {
         guard pendingCommands == 0 else { return }
         await withCommand {
-            guard playingRoute == nil, playingAmbient == nil else { return }
+            guard !isRunningAssistantPlan, playingRoute == nil, playingAmbient == nil else { return }
             resetGoHome()
-            resetJoystick()
-            message = nil
-            sample = nil
-            playingRoute = nil
-            playingAmbient = plan
-            playbackID = UUID()
-            requestedMovement = Self.clampedMovement(settings)
-            ParrotLog.write(.playback, "Start ambient playback")
-            await player.startAmbient(plan, settings: movement, target: target)
-            await syncState()
+            await playAmbient(plan, settings: settings)
         }
+    }
+
+    private func playAmbient(_ plan: AmbientPlan, settings: MovementSettings, startingAt coordinate: Coordinate? = nil) async {
+        resetJoystick()
+        message = nil
+        sample = nil
+        playingRoute = nil
+        playingAmbient = plan
+        playbackID = UUID()
+        requestedMovement = Self.clampedMovement(settings)
+        ParrotLog.write(.playback, "Start ambient playback")
+        await player.startAmbient(plan, settings: movement, target: target, startingAt: coordinate)
+        await syncState()
     }
 
     private static func clampedMovement(_ settings: MovementSettings) -> MovementSettings {
@@ -629,7 +661,7 @@ final class PhoneSession {
     }
 
     func updateMovement(_ settings: MovementSettings) {
-        guard let playbackID else { return }
+        guard !isRunningAssistantPlan, let playbackID else { return }
         requestedMovement = Self.clampedMovement(settings)
         pendingMovementID = playbackID
         guard movementTask == nil else { return }
@@ -651,6 +683,7 @@ final class PhoneSession {
 
     func pause() async {
         await withCommand {
+            guard !isRunningAssistantPlan else { return }
             ParrotLog.write(.playback, "Pause playback")
             await player.pause()
             await syncState()
@@ -658,6 +691,7 @@ final class PhoneSession {
     }
     func resume() async {
         await withCommand {
+            guard !isRunningAssistantPlan else { return }
             ParrotLog.write(.playback, "Resume playback")
             if case .paused = state {
                 pendingMovementID = nil
@@ -686,6 +720,7 @@ final class PhoneSession {
 
     func stop() async {
         cancelDeveloperImageDownload()
+        assistantStepTask?.cancel()
         await withCommand {
             ParrotLog.write(.playback, "Stop playback")
             resetGoHome()
@@ -701,30 +736,31 @@ final class PhoneSession {
             resetGoHome()
             resetJoystick()
             await stopPlayback()
-            guard !Task.isCancelled else {
-                ParrotLog.write(.location, "Teleport cancelled", level: .warning)
-                return false
-            }
-            let destination = name ?? "Custom spot"
-            teleportDestination = destination
-            defer { teleportDestination = nil }
-            do throws(ParrotError) {
-                _ = try await service.setLocation(coordinate, udid: PhoneLocationService.udid)
-                ParrotLog.write(.location, "Teleport succeeded")
-                placeName = destination
-                message = nil
-                return true
-            } catch {
-                ParrotLog.write(.location, "Teleport failed (\(error.code)): \(error.message)", level: .error)
-                if !Task.isCancelled { message = error.localizedDescription }
-                return false
-            }
+            return await writeTeleport(to: coordinate, name: name ?? "Custom spot")
+        }
+    }
+
+    private func writeTeleport(to coordinate: Coordinate, name: String) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        teleportDestination = name
+        defer { teleportDestination = nil }
+        do throws(ParrotError) {
+            _ = try await service.setLocation(coordinate, udid: PhoneLocationService.udid)
+            ParrotLog.write(.location, "Teleport succeeded")
+            placeName = name
+            message = nil
+            return true
+        } catch {
+            ParrotLog.write(.location, "Teleport failed (\(error.code)): \(error.message)", level: .error)
+            if !Task.isCancelled { message = error.localizedDescription }
+            return false
         }
     }
 
     @discardableResult
     func restore() async -> Bool {
         cancelDeveloperImageDownload()
+        assistantStepTask?.cancel()
         return await withCommand { await restoreLocation() }
     }
 
@@ -780,6 +816,14 @@ final class PhoneSession {
     }
 
     private func stopPlayback() async {
+        assistantStepTask?.cancel()
+        assistantStepTask = nil
+        assistantWake = nil
+        assistantRun = nil
+        await settlePlayback()
+    }
+
+    private func settlePlayback() async {
         playbackID = nil
         pendingMovementID = nil
         await player.stop()
@@ -798,6 +842,7 @@ final class PhoneSession {
             resetGoHome()
         }
         updateKeepAlive()
+        assistantWake?.yield(())
         await checkArrival()
     }
 
@@ -827,14 +872,14 @@ final class PhoneSession {
         }
     }
 
-    private func withCommand<Result>(_ operation: () async -> Result) async -> Result {
+    private func withCommand<Result>(_ operation: () async throws -> Result) async rethrows -> Result {
         pendingCommands += 1
         await commands.enter()
         defer {
             commands.leave()
             pendingCommands -= 1
         }
-        return await operation()
+        return try await operation()
     }
 
     // MARK: Go home
@@ -1015,5 +1060,244 @@ final class PhoneSession {
         magnitude = 0
         actualSpeed = 0
         isLocked = false
+    }
+}
+
+extension PhoneSession {
+    struct AssistantProgress {
+        let step: AssistantStep
+        let number: Int
+        let count: Int
+        let next: String?
+        let isConnecting: Bool
+        let deadline: ContinuousClock.Instant?
+        let estimatedSeconds: TimeInterval?
+    }
+
+    var isRunningAssistantPlan: Bool { assistantRun != nil }
+
+    var assistantProgress: AssistantProgress? {
+        guard let run = assistantRun else { return nil }
+        let step = run.steps[run.index]
+        let routeETA = playingRoute.map {
+            $0.expectedDuration * (1 - (sample?.progress ?? 0)) * 100 / Double(movement.speedPercent)
+        }
+        return AssistantProgress(
+            step: step, number: run.index + 1, count: run.steps.count,
+            next: run.steps.dropFirst(run.index + 1).first?.setup.title, isConnecting: run.connecting,
+            deadline: run.deadline,
+            estimatedSeconds: routeETA.map { $0 + (run.connecting ? Double(step.minutes * 60) : 0) }
+        )
+    }
+
+    func startAssistantPlan(_ steps: [AssistantStep], onTeleport: @escaping (AssistantPlace) -> Void = { _ in }) throws {
+        try AssistantStep.validate(steps)
+        guard isConnected, !hasPlayback, playingRoute == nil, playingAmbient == nil,
+              !isRestoring, !isSubmittingLocation, pendingCommands == 0, goHomePhase == .idle,
+              !isLocationUncertain else {
+            throw AssistantToolError("Wait until the iPhone is connected and location changes have finished.")
+        }
+        if settings.realRoadsChoice == nil, steps.contains(where: {
+            if case .route = $0.setup { return true }
+            return false
+        }) {
+            throw AssistantToolError("Choose a road preference in Route, then tap Start again.")
+        }
+        resetJoystick()
+        message = nil
+        assistantRun = AssistantRun(steps: steps, signal: settings.preferredSignal, onTeleport: onTeleport)
+        updateKeepAlive()
+        launchAssistantStep()
+    }
+
+    func skipAssistantStep() async {
+        guard let run = assistantRun, run.index + 1 < run.steps.count else { return }
+        assistantStepTask?.cancel()
+        await advanceAssistantPlan(after: run.stepID, skipping: true)
+    }
+
+    private func launchAssistantStep() {
+        guard let run = assistantRun else { return }
+        assistantStepTask = Task { [weak self] in
+            await self?.runAssistantStep(run.steps[run.index], signal: run.signal, id: run.stepID)
+        }
+    }
+
+    private func runAssistantStep(_ step: AssistantStep, signal: SignalSetting, id: UUID) async {
+        do {
+            try checkAssistantStep(id)
+            var movement = MovementSettings(repeatMode: .once, gpsWobble: false, signal: signal)
+            switch step.setup {
+            case let .teleport(place):
+                let wrote = await withCommand {
+                    guard !Task.isCancelled, assistantRun?.stepID == id else { return false }
+                    let wrote = await writeTeleport(to: place.coordinate, name: place.name)
+                    if wrote { assistantRun?.onTeleport(place) }
+                    return wrote
+                }
+                try checkAssistantStep(id)
+                guard wrote else { throw AssistantToolError(message ?? "Parrot couldn’t move to that place.") }
+                try await holdAssistantStep(minutes: step.minutes, id: id)
+
+            case let .route(stops, mode, speedPercent):
+                movement.speedPercent = speedPercent ?? 100
+                let origin = try await assistantOrigin(id)
+                let points = stops.map(\.coordinate)
+                let waypoints = points.first == origin ? points : [origin] + points
+                try await playAssistantRoute(mode: mode, waypoints: waypoints, movement: movement, id: id)
+
+            case let .wander(area):
+                try await runAssistantAmbient(.wander(area), mode: area.mode, step: step, movement: movement, id: id)
+            case let .house(area):
+                try await runAssistantAmbient(.house(area), mode: .walk, step: step, movement: movement, id: id)
+            }
+            try checkAssistantStep(id)
+            await advanceAssistantPlan(after: id)
+        } catch {
+            guard !Task.isCancelled else { return }
+            await withCommand {
+                guard !Task.isCancelled, assistantRun?.stepID == id else { return }
+                let issue = error.localizedDescription
+                await stopPlayback()
+                message = "Plan ended. \(issue)"
+            }
+        }
+    }
+
+    private func runAssistantAmbient(
+        _ plan: AmbientPlan, mode: TravelMode, step: AssistantStep, movement: MovementSettings, id: UUID
+    ) async throws {
+        var origin = try await assistantOrigin(id)
+        if let entry = try step.setup.ambientEntry(from: origin) {
+            assistantRun?.connecting = true
+            try await playAssistantRoute(mode: mode, waypoints: [origin, entry], movement: movement, id: id)
+            try await withCommand {
+                try checkAssistantStep(id)
+                await settlePlayback()
+                try checkAssistantStep(id)
+                if case let .failed(error) = state { throw error }
+            }
+            origin = try await assistantOrigin(id)
+            assistantRun?.connecting = false
+        }
+        try await withCommand {
+            try checkAssistantStep(id)
+            await playAmbient(plan, settings: movement, startingAt: origin)
+            try checkAssistantStep(id)
+            try requireAssistantPlayback()
+        }
+        try await holdAssistantStep(minutes: step.minutes, id: id)
+    }
+
+    private func checkAssistantStep(_ id: UUID) throws {
+        try Task.checkCancellation()
+        guard assistantRun?.stepID == id else { throw CancellationError() }
+        guard isConnected, !isLocationUncertain else {
+            throw AssistantToolError(message ?? "Check the iPhone’s connection before starting again.")
+        }
+    }
+
+    private func requireAssistantPlayback() throws {
+        switch state {
+        case let .failed(error): throw error
+        case .idle: throw AssistantToolError("Playback couldn’t start. Check the iPhone’s connection.")
+        case .playing, .paused, .finished: break
+        }
+    }
+
+    private func assistantOrigin(_ id: UUID) async throws -> Coordinate {
+        try checkAssistantStep(id)
+        if let current { return current }
+        let restoredAt = realLocationRestoredAt
+        let cached = CurrentLocationChoice.cachedFix(
+            map: lastRealFix, manager: startSpots.coreLocation?.cachedRealFix(restoredAt: restoredAt),
+            restoredAt: restoredAt, lastSimulated: lastSimulatedLocationBeforeRestore
+        )
+        if let cached, cached.isRecent() { return cached.coordinate }
+        let real = await startSpots.freshLocation()
+        try checkAssistantStep(id)
+        guard let coordinate = real, coordinate.isValid,
+              coordinate != lastSimulatedLocationBeforeRestore else {
+            throw AssistantToolError("Parrot couldn’t find your current location. Allow location access or start with a Teleport step.")
+        }
+        return coordinate
+    }
+
+    private func playAssistantRoute(
+        mode: TravelMode, waypoints: [Coordinate], movement: MovementSettings, id: UUID
+    ) async throws {
+        guard let origin = waypoints.first, let destination = waypoints.last else {
+            throw AssistantToolError("This route has no destination.")
+        }
+        if waypoints.allSatisfy({ $0 == origin }) { return }
+        let route = try await planRoute(mode: mode, waypoints: waypoints)
+        try await withCommand {
+            try checkAssistantStep(id)
+            guard route.path.first == origin, route.path.last == destination else {
+                throw AssistantToolError("Parrot couldn’t connect the route to the plan’s stops.")
+            }
+            await playRoute(route, settings: movement)
+            try checkAssistantStep(id)
+            try requireAssistantPlayback()
+        }
+        try await waitForAssistantPlayback(id: id, destination: destination)
+    }
+
+    private func holdAssistantStep(minutes: Int, id: UUID) async throws {
+        let deadline = ContinuousClock.now + assistantStepDuration(minutes)
+        assistantRun?.deadline = deadline
+        try await waitForAssistantPlayback(id: id, deadline: deadline)
+    }
+
+    /// Wake on player state changes, confirmed fixes or the timed step's deadline.
+    private func waitForAssistantPlayback(
+        id: UUID, destination: Coordinate? = nil, deadline: ContinuousClock.Instant? = nil
+    ) async throws {
+        let (updates, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        assistantWake = wake
+        let timer = deadline.map { deadline in
+            Task {
+                try await ContinuousClock().sleep(until: deadline)
+                wake.yield(())
+            }
+        }
+        defer {
+            timer?.cancel()
+            wake.finish()
+            if assistantRun?.stepID == id { assistantWake = nil }
+        }
+        wake.yield(())
+        for await _ in updates {
+            try checkAssistantStep(id)
+            let playbackState = await player.state
+            if case let .failed(error) = playbackState { throw error }
+            if let deadline, ContinuousClock.now >= deadline { return }
+            if let destination, case .finished = playbackState,
+               await player.lastAcknowledgedFix?.coordinate == destination { return }
+        }
+        throw CancellationError()
+    }
+
+    private func advanceAssistantPlan(after id: UUID, skipping: Bool = false) async {
+        await withCommand {
+            guard skipping || !Task.isCancelled else { return }
+            guard var run = assistantRun, run.stepID == id else { return }
+            // Fence pending writes before the next step reads the confirmed position.
+            await settlePlayback()
+            guard skipping || !Task.isCancelled else { return }
+            assistantWake = nil
+            if state != .idle || isLocationUncertain || !isConnected || run.index + 1 == run.steps.count {
+                assistantRun = nil
+                assistantStepTask = nil
+                updateKeepAlive()
+                return
+            }
+            run.index += 1
+            run.stepID = UUID()
+            run.deadline = nil
+            run.connecting = false
+            assistantRun = run
+            launchAssistantStep()
+        }
     }
 }

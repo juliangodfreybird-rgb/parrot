@@ -168,3 +168,55 @@ private struct PhonePercentButton: View {
         started = nil
     }
 }
+
+struct PhonePlanPlaybackBar: View {
+    let progress: PhoneSession.AssistantProgress
+    let onSkip: () -> Void
+    let onEnd: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(progress.step.setup.title)
+                .font(.callout.weight(.semibold))
+            Text("Step \(progress.number) of \(progress.count)")
+                .font(.subheadline)
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                Text(timeLeft)
+                    .font(.footnote.monospacedDigit())
+            }
+            Text("Up next: \(progress.next ?? "Plan ends")")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack { controls.fixedSize(horizontal: true, vertical: false) }
+                VStack(alignment: .leading) { controls }
+            }
+            .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var controls: some View {
+        Group {
+            Button("Skip to next step", action: onSkip)
+                .disabled(progress.next == nil)
+            Button("End plan", role: .destructive, action: onEnd)
+        }
+    }
+
+    private var timeLeft: String {
+        if let deadline = progress.deadline {
+            let remaining = ContinuousClock.now.duration(to: deadline).components
+            let seconds = max(0, remaining.seconds + (remaining.attoseconds > 0 ? 1 : 0))
+            return "\(Duration.seconds(seconds).formatted(.time(pattern: .hourMinuteSecond))) left"
+        }
+        if let estimate = progress.estimatedSeconds {
+            let seconds = Duration.seconds(max(0, ceil(estimate)))
+            let time = seconds.formatted(.time(pattern: .hourMinuteSecond))
+            return progress.isConnecting ? "Connecting · About \(time) left" : "About \(time) left"
+        }
+        return progress.isConnecting ? "Planning the connection…" : "Starting…"
+    }
+}

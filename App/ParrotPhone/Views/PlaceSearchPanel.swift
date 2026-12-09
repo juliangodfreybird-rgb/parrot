@@ -124,7 +124,7 @@ struct PlaceSearchPanel: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(minHeight: 44)
+        .frame(maxWidth: .infinity, minHeight: 44)
         .modifier(PhoneSearchFieldBackground())
     }
 

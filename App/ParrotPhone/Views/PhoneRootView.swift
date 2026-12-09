@@ -618,9 +618,11 @@ struct PhoneRootView: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 12)
 
-                    placeSearchPanel(detailsVisible: detailOpacity > 0.01)
+                    if !session.isRunningAssistantPlan {
+                        placeSearchPanel(detailsVisible: detailOpacity > 0.01)
 
-                    if !searchShowingResults { tabContent }
+                        if !searchShowingResults { tabContent }
+                    }
                 }
                 .frame(maxHeight: .infinity, alignment: .top)
                 .padding(.top, 8 * mix)
@@ -826,7 +828,7 @@ struct PhoneRootView: View {
                      canUndo: assistantApp.canMakeChanges,
                      onFocus: { movePanel(to: .expanded) },
                      onAsk: { assistant.submit(app: assistantApp) },
-                     onStart: { Task { await startAssistantStep() } },
+                     onStart: startAssistantPlan,
                      onUndo: { assistant.undo(app: assistantApp) })
     }
 
@@ -863,46 +865,16 @@ struct PhoneRootView: View {
         expandDetails()
     }
 
-    private func startAssistantStep() async {
-        guard assistantApp.canMakeChanges, session.isConnected, !assistant.isStarting,
-              !assistant.startedFirstStep, let step = assistant.steps.first else { return }
-        assistant.isStarting = true
+    private func startAssistantPlan() {
+        guard assistantApp.canMakeChanges else { return }
         assistant.startIssue = nil
-        defer { assistant.isStarting = false }
         do {
-            try prepareAssistantDraft(step.setup)
-            // TODO: Phase 2 should hand the full plan to a user-started sequencer and honor step durations.
-            switch step.setup {
-            case let .teleport(place):
-                guard await session.teleport(to: place.coordinate, name: place.name) else { return }
-                assistant.startedFirstStep = true
-                try places.recordTeleport(name: place.name, coordinate: place.coordinate)
-            case let .route(stops, mode, _):
-                guard session.settings.realRoadsChoice != nil else {
-                    throw AssistantToolError("Choose a road preference in Route, then tap Start again.")
-                }
-                let waypointIDs = routeDraft.waypoints.map(\.id)
-                await routeDraft.waitForPlanning()
-                guard assistantApp.canMakeChanges, session.isConnected, !routeDraft.isPlanning,
-                      routeDraft.waypoints.map(\.id) == waypointIDs, routeDraft.mode == mode,
-                      routeDraft.points == stops.map(\.coordinate), let route = routeDraft.plannedRoute else {
-                    throw AssistantToolError("The route isn’t ready. Check the Route tab and try again.")
-                }
-                var settings = routeDraft.movement
-                settings.speedPercent = routeDraft.speedPercent
-                settings.repeatMode = .once
-                settings.signal = session.settings.preferredSignal
-                await session.start(route: route, settings: settings)
-            case .wander:
-                guard await AmbientGlue.start(.wander, ambient: ambient, session: session) else {
-                    throw AssistantToolError("Check the Wander tab for what this setup needs.")
-                }
-            case .house:
-                guard await AmbientGlue.start(.house, ambient: ambient, session: session) else {
-                    throw AssistantToolError("Check the House tab for what this setup needs.")
+            try session.startAssistantPlan(assistant.steps) { [places] place in
+                _ = ParrotLog.optional(.location, "Record plan teleport") {
+                    try places.recordTeleport(name: place.name, coordinate: place.coordinate)
                 }
             }
-            assistant.startedFirstStep = true
+            if isCompact { movePanel(to: .medium) }
         } catch {
             assistant.startIssue = error.localizedDescription
         }
@@ -933,7 +905,15 @@ struct PhoneRootView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 9) {
-            statusHeader(showsPlaybackButtons: session.hasPlayback && !tabShowsPlayback)
+            if let progress = session.assistantProgress {
+                PhonePlanPlaybackBar(
+                    progress: progress,
+                    onSkip: { Task { await session.skipAssistantStep() } },
+                    onEnd: { Task { await session.stop() } }
+                )
+            } else {
+                statusHeader(showsPlaybackButtons: session.hasPlayback && !tabShowsPlayback)
+            }
             if let message = session.message {
                 HStack(alignment: .firstTextBaseline) {
                     Label(message, systemImage: "exclamationmark.circle.fill")

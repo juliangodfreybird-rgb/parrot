@@ -12,12 +12,12 @@ protocol AmbientSource: AnyObject {
 enum AmbientFactory {
     static func make(
         plan: AmbientPlan, settings: MovementSettings, seed: UInt64, start: Date,
-        signal: SignalLevel? = nil
+        signal: SignalLevel? = nil, startingAt entry: Coordinate? = nil
     ) throws(ParrotError) -> any AmbientSource {
         switch plan {
         case let .wander(area):
             try WanderSource(area: area, settings: settings, seed: seed, start: start,
-                              signal: signal)
+                              signal: signal, startingAt: entry)
         case let .house(area):
             try HouseSource(area: area, settings: settings, seed: seed, start: start, signal: signal)
         }

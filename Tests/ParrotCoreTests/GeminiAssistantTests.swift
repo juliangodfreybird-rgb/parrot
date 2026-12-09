@@ -218,6 +218,49 @@ final class GeminiAssistantTests: XCTestCase {
         XCTAssertTrue(app.prepared.isEmpty)
     }
 
+    @MainActor func testPlanDurationBoundsAndTotalAreEnforced() async throws {
+        let tools = AssistantTools(app: AssistantAppStub())
+        let id = try await lookup(tools)
+        func step(_ minutes: Any) -> [String: Any] {
+            ["kind": "teleport", "place_id": id, "minutes": minutes]
+        }
+
+        let valid = await tools.call("propose_plan", arguments: ["steps": [step(720), step(239), step(1)]])
+        XCTAssertNil(valid["error"])
+        XCTAssertEqual(tools.steps.map(\.minutes), [720, 239, 1])
+
+        for invalid: [[String: Any]] in [
+            [step(0), step(1)], [step(721), step(1)], [step(1.5), step(1)],
+            [step(true), step(1)], [step(720), step(241)], [step(1), ["kind": "teleport", "place_id": id]]
+        ] {
+            let rejected = await tools.call("propose_plan", arguments: ["steps": invalid])
+            XCTAssertNotNil(rejected["error"])
+            XCTAssertEqual(tools.steps.map(\.minutes), [720, 239, 1])
+        }
+    }
+
+    @MainActor func testKeyCannotBeSentInPromptOrModelToolArguments() async throws {
+        let key = "secret-key"
+        let app = AssistantAppStub()
+        let transport = ScriptedGemini([
+            (#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"create_save","args":{"name":"secret-key"}}}]}}]}"#, 200)
+        ])
+        let client = GeminiClient(transport: transport)
+        let tools = AssistantTools(app: app)
+        for (prompt, expected) in [("Here is secret-key", GeminiError.keyInMessage), ("Save a place", .response)] {
+            do {
+                _ = try await client.ask(prompt, key: key, model: GeminiClient.fallbackModel, tools: tools)
+                XCTFail("Expected the request to be rejected")
+            } catch {
+                XCTAssertEqual(error as? GeminiError, expected)
+            }
+        }
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertFalse(String(decoding: try XCTUnwrap(requests.first?.httpBody), as: UTF8.self).contains(key))
+        XCTAssertTrue(app.saves.isEmpty)
+    }
+
     @MainActor func testRequestLogsContainNoKeyPromptCoordinatesOrRawError() async throws {
         let key = "secret-key"
         let prompt = "private prompt"

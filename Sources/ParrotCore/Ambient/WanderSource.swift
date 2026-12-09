@@ -7,16 +7,19 @@ final class WanderSource: AmbientSource {
     private var town: TownWander? { source as? TownWander }
 
     init(area: WanderArea, settings: MovementSettings, seed: UInt64, start: Date,
-         signal: SignalLevel? = nil) throws(ParrotError) {
+         signal: SignalLevel? = nil, startingAt entry: Coordinate? = nil) throws(ParrotError) {
         guard area.mode != .drive else {
             throw ParrotLog.recorded(.wander, code: "wander_no_driving", message:
                 "Wander is for walking or biking. Choose Walk or Bike to wander around an area.")
         }
         switch area.style {
         case .town:
-            source = try TownWander(area: area, settings: settings, seed: seed, start: start, signal: signal)
+            var area = area
+            if let entry { area.startPoint = entry }
+            source = try TownWander(area: area, settings: settings, seed: seed, start: start, signal: signal,
+                                    preservingStart: entry != nil)
         case let .park(paths):
-            source = try ParkWander(area: area, paths: paths, settings: settings, seed: seed, start: start, signal: signal)
+            source = try ParkWander(area: area, paths: paths, settings: settings, seed: seed, start: start, signal: signal, startingAt: entry)
         }
     }
 
@@ -67,7 +70,7 @@ private final class ParkWander: AmbientSource {
     private var moving = false
 
     init(area: WanderArea, paths: [[Coordinate]], settings: MovementSettings, seed: UInt64, start: Date,
-         signal: SignalLevel?) throws(ParrotError) {
+         signal: SignalLevel?, startingAt entry: Coordinate?) throws(ParrotError) {
         var area = area
         area.favorites = area.favorites.filter { $0.coordinate.isValid }
         self.area = area
@@ -82,7 +85,7 @@ private final class ParkWander: AmbientSource {
         guard !drawn.edges.isEmpty else {
             throw ParrotLog.recorded(.wander, code: "wander_no_park_paths", message: "Draw at least one path for Park mode.")
         }
-        let snapped = ParkStreetGraph.snapping([origin] + area.favorites.map(\.coordinate), onto: drawn)
+        let snapped = ParkStreetGraph.snapping([entry ?? origin] + area.favorites.map(\.coordinate), onto: drawn)
         graph = snapped.graph
         node = snapped.nodes[0]
         let reachable = graph.reachableNodes(from: node)
@@ -91,9 +94,15 @@ private final class ParkWander: AmbientSource {
         var rng = SplitMix64(state: seed ^ 0x57414E4445520001)
         checkFavoritesAt = rng.uniform(in: 45...90)
         random = rng
-        motion = AmbientMotion(mode: area.mode, at: graph.nodes[node], settings: settings,
+        let startNode = graph.nodes[node]
+        motion = AmbientMotion(mode: area.mode, at: entry ?? startNode, settings: settings,
                                seed: seed ^ 0x1234_5678, signal: signal)
         motion.useCalmRefixes()
+        if let entry, entry != startNode {
+            let approach = AmbientRoutes.straight(mode: area.mode, from: entry, to: startNode)
+            motion.move(route: approach, speedFactor: 1, seed: random.nextSeed())
+            moving = true
+        }
     }
 
     var activity: AmbientActivity? {

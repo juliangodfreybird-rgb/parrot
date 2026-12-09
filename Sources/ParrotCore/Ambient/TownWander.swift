@@ -47,6 +47,7 @@ final class TownWander: AmbientSource {
 
     let request: StreetRequest
     let start: Date
+    private let preservingStart: Bool
     private let calendar: Calendar
     private let favorites: [FavoriteSpot]
     private let pace: Double
@@ -99,7 +100,7 @@ final class TownWander: AmbientSource {
     private var distanceBase = 0.0
 
     init(area: WanderArea, settings: MovementSettings, seed: UInt64, start: Date,
-         signal: SignalLevel?, timeZone: TimeZone? = nil) throws(ParrotError) {
+         signal: SignalLevel?, timeZone: TimeZone? = nil, preservingStart: Bool = false) throws(ParrotError) {
         guard area.center.isValid else {
             throw ParrotLog.recorded(.wander, code: "wander_bad_area", message: "Pick a valid spot on the map to wander around.")
         }
@@ -114,6 +115,7 @@ final class TownWander: AmbientSource {
 
         let request = StreetRequest(center: area.center, radius: radius, mode: area.mode, startPoint: area.startPoint)
         self.request = request
+        self.preservingStart = preservingStart
         windows = TownCoordinateIndex(frame: WanderPlane(origin: area.center))
         favorites = area.favorites.filter { request.contains($0.coordinate) }
         self.settings = settings
@@ -287,8 +289,12 @@ final class TownWander: AmbientSource {
         self.graph = graph
         node = snap.node
         startingEdge = snap.point == graph.nodes[node] ? nil : snap.edge
-        motion = AmbientMotion(mode: request.mode, at: snap.point, settings: settings, seed: seed, signal: signal)
-        motion.useCalmRefixes()
+        if preservingStart, motion.position != snap.point {
+            moveDirectly(to: snap.point, movement: .leaving)
+        } else {
+            motion = AmbientMotion(mode: request.mode, at: snap.point, settings: settings, seed: seed, signal: signal)
+            motion.useCalmRefixes()
+        }
         let reachable = graph.reachableNodes(from: node).sorted()
         insideNodes = reachable.filter { request.contains(graph.nodes[$0]) }
         insideSet = Set(insideNodes)
@@ -519,9 +525,9 @@ final class TownWander: AmbientSource {
         if first == leg.from {
             path = points
         } else if !startedApplePath {
-            // As with the initial street snap, adopt the provider's origin once.
+            // The provider may snap the first leg to a nearby path.
             guard MovementGeodesy.distance(from: leg.from, to: first) <= 40 else { return nil }
-            path = points
+            path = preservingStart ? [leg.from] + points : points
         } else {
             // MapKit may include a short prefix behind the current endpoint.
             // Trim at that endpoint if it lies on the polyline to within a centimetre.

@@ -192,6 +192,11 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     public func startAmbient(_ plan: AmbientPlan, settings: MovementSettings, target: PlaybackTarget) async {
+        await startAmbient(plan, settings: settings, target: target, startingAt: nil)
+    }
+
+    public func startAmbient(_ plan: AmbientPlan, settings: MovementSettings, target: PlaybackTarget,
+                             startingAt coordinate: Coordinate?) async {
         switch plan {
         case let .wander(area):
             let style = if case .town = area.style { "town" } else { "park" }
@@ -199,7 +204,7 @@ public actor RoutePlayer: RoutePlaying {
         case let .house(area):
             ParrotLog.write(.ambient, "House start requested activityLevel=\(area.activityLevel) target=\(target.diagnosticLabel)")
         }
-        await begin(.ambient(plan), settings: settings, target: target)
+        await begin(.ambient(plan, startingAt: coordinate), settings: settings, target: target)
     }
 
     /// Test seam: the simulated wall-clock time at which the next ambient session begins.
@@ -207,7 +212,7 @@ public actor RoutePlayer: RoutePlaying {
 
     private enum Content {
         case route(PlannedRoute)
-        case ambient(AmbientPlan)
+        case ambient(AmbientPlan, startingAt: Coordinate?)
     }
 
     private func begin(_ content: Content, settings: MovementSettings, target: PlaybackTarget) async {
@@ -226,7 +231,7 @@ public actor RoutePlayer: RoutePlaying {
         var newAmbient: (any AmbientSource)?
         var newStreetLookup: StreetLookup?
         var cachedTown: TownCache.Town?
-        if case let .ambient(plan) = content {
+        if case let .ambient(plan, entry) = content {
             if case let .wander(area) = plan, case .town = area.style, area.mode != .drive {
                 newStreetLookup = makeStreetLookup()
             }
@@ -234,7 +239,7 @@ public actor RoutePlayer: RoutePlaying {
             guard transition == operation else { return }
             do throws(ParrotError) {
                 newAmbient = try AmbientFactory.make(
-                    plan: plan, settings: settings, seed: seed, start: ambientStart ?? Date(), signal: signal
+                    plan: plan, settings: settings, seed: seed, start: ambientStart ?? Date(), signal: signal, startingAt: entry
                 )
             } catch {
                 ParrotLog.failure(.planner, "RoutePlayer.begin", error)

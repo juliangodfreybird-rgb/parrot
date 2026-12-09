@@ -190,6 +190,27 @@ private final class TestKeepAliveRuntime: KeepAliveRuntime {
         #expect(runtime.stops == 1 && control.clearCount == 1 && session.startSpots.startSpot == nil)
     }
 
+    @Test func timedPlanHandsOffWhileBackgroundedUsingTheSameKeepAlive() async throws {
+        let runtime = TestKeepAliveRuntime()
+        let control = ControlledLocation()
+        let defaults = makeDefaults()
+        let startSpots = StartSpotStore(locator: FakeLocator(), defaults: defaults)
+        let session = PhoneSession(control: control, startSpots: startSpots, settings: AppSettings(defaults: defaults),
+                                   keepAlive: KeepAlive(runtime: runtime),
+                                   assistantStepDuration: { _ in .milliseconds(150) })
+        session.setBackgrounded(true)
+        try session.startAssistantPlan([
+            AssistantStep(setup: .teleport(.init(name: "First", coordinate: spot)), minutes: 1),
+            AssistantStep(setup: .teleport(.init(name: "Second", coordinate: nearby)), minutes: 1)
+        ])
+
+        #expect(await waitUntil { !session.isRunningAssistantPlan })
+        #expect(control.writes == [spot, nearby])
+        #expect(runtime.starts == 1 && runtime.stops == 0 && runtime.pendingDelay == 16)
+        await session.restore()
+        #expect(runtime.stops == 1 && runtime.pendingDelay == nil)
+    }
+
     @Test func locationWakeUsesFourSecondCadenceAndIgnoresCallbacksAfterStop() async throws {
         let runtime = TestKeepAliveRuntime()
         var time = ContinuousClock().now

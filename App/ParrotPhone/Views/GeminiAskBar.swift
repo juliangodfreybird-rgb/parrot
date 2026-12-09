@@ -39,9 +39,10 @@ struct GeminiAskBar: View {
                     if conversation.isThinking { GeminiThinkingDots() }
                 }
                 .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity)
                 .frame(height: height)
                 .modifier(PhoneSearchFieldBackground())
-                .disabled(conversation.isThinking || conversation.isStarting)
+                .disabled(conversation.isThinking)
             }
             if let reply = conversation.reply { result(reply) }
         }
@@ -62,7 +63,6 @@ struct GeminiAskBar: View {
                 Button("Dismiss Gemini result", systemImage: "xmark") { conversation.dismissResult() }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
-                    .disabled(conversation.isStarting)
             }
             if !conversation.steps.isEmpty {
                 ViewThatFits(in: .vertical) {
@@ -73,7 +73,7 @@ struct GeminiAskBar: View {
                 Button("Start", action: onStart)
                     .buttonStyle(.borderedProminent)
                     .tint(ParrotPalette.accent)
-                    .disabled(!canStart || conversation.isStarting || conversation.startedFirstStep)
+                    .disabled(!canStart)
             }
             if !conversation.changes.isEmpty {
                 HStack {
@@ -98,7 +98,11 @@ struct GeminiAskBar: View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(conversation.steps.indices, id: \.self) { index in
                 let step = conversation.steps[index]
-                Text("\(index + 1). \(step.setup.title) · \(step.minutes) min")
+                if case .route = step.setup {
+                    Text("\(index + 1). \(step.setup.title) · Est. \(step.minutes) min, ends on arrival")
+                } else {
+                    Text("\(index + 1). \(step.setup.title) · \(step.minutes) min")
+                }
             }
         }
     }

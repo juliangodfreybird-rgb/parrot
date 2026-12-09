@@ -184,7 +184,7 @@ final class HouseSource: AmbientSource {
     private var clock = 0.0
 
     init(area: HouseArea, settings: MovementSettings, seed: UInt64, start: Date,
-         signal: SignalLevel? = nil) throws(ParrotError) {
+         signal: SignalLevel? = nil, startingAt entry: Coordinate? = nil) throws(ParrotError) {
         let invalid = ParrotError(code: "house_bad_outline", message:
             "Draw the outline of the house with at least three corners on the map, then press Start.")
         var corners = area.outline.filter(\.isValid)
@@ -233,9 +233,10 @@ final class HouseSource: AmbientSource {
         let day = Self.dayBehaviour(level: area.activityLevel)
         self.day = day
         let firstStay = random.uniform(in: day.stay.lowerBound...((day.stay.lowerBound + day.stay.upperBound) / 2))
-        let begin = night ? (bed ?? pole) : pole
-        motion = AmbientMotion(mode: .walk, at: plane.coordinate(begin), settings: settings, seed: seed ^ 0x4242, signal: signal)
-        phase = night ? .sleeping(nextShuffle: Self.noShuffle) : .lingering(until: firstStay, nextShuffle: Self.noShuffle)
+        let begin = entry ?? plane.coordinate(night ? (bed ?? pole) : pole)
+        motion = AmbientMotion(mode: .walk, at: begin, settings: settings, seed: seed ^ 0x4242, signal: signal)
+        phase = night && entry == nil ? .sleeping(nextShuffle: Self.noShuffle)
+            : .lingering(until: firstStay, nextShuffle: Self.noShuffle)
     }
 
     // MARK: AmbientSource

@@ -39,6 +39,27 @@ public enum AssistantSetup: Sendable, Equatable {
 public struct AssistantStep: Sendable, Equatable {
     public let setup: AssistantSetup
     public let minutes: Int
+
+    public init(setup: AssistantSetup, minutes: Int) {
+        self.setup = setup
+        self.minutes = minutes
+    }
+
+    static let countRange = 2...8
+    static let minuteRange = 1...720
+    static let maximumTotalMinutes = 960
+
+    public static func validate(_ steps: [Self]) throws(AssistantToolError) {
+        guard countRange.contains(steps.count) else {
+            throw AssistantToolError("A plan needs 2–8 steps.")
+        }
+        guard steps.allSatisfy({ minuteRange.contains($0.minutes) }) else {
+            throw AssistantToolError("Each step needs a duration from 1 minute to 12 hours.")
+        }
+        guard steps.reduce(0, { $0 + $1.minutes }) <= maximumTotalMinutes else {
+            throw AssistantToolError("Keep the plan to 16 hours or less.")
+        }
+    }
 }
 
 /// The only app-wide settings available to the assistant.
@@ -229,15 +250,17 @@ public final class AssistantTools {
             listedSaves[id] = nil
             return ["deleted": id]
         case "propose_plan":
-            guard let entries = args["steps"] as? [[String: Any]], (2...8).contains(entries.count) else {
+            guard let entries = args["steps"] as? [[String: Any]], AssistantStep.countRange.contains(entries.count) else {
                 throw AssistantToolError("Provide 2–8 steps with durations.")
             }
-            steps = try entries.map { entry in
-                guard let minutes = try integer(entry, "minutes", range: 1...1440) else {
+            let proposed = try entries.map { entry in
+                guard let minutes = try integer(entry, "minutes", range: AssistantStep.minuteRange) else {
                     throw AssistantToolError("Each step needs a duration in minutes.")
                 }
                 return AssistantStep(setup: try parseSetup(entry), minutes: minutes)
             }
+            try AssistantStep.validate(proposed)
+            steps = proposed
             return ["steps": steps.map { ["setup": $0.setup.title, "minutes": $0.minutes] }]
         default:
             throw AssistantToolError("Unknown tool. Only setup tools are available.")

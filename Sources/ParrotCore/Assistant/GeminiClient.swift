@@ -30,17 +30,18 @@ public struct GeminiURLTransport: GeminiTransport {
 }
 
 public enum GeminiError: String, LocalizedError, Sendable {
-    case key, quota, network, timeout, response, rejected, toolLimit
+    case key, quota, network, timeout, response, rejected, toolLimit, keyInMessage
 
     public var errorDescription: String? {
         switch self {
         case .key: "Gemini rejected the API key. Check it in Google AI Studio and try again."
-        case .quota: "Gemini’s request limit was reached. Try again later or check your Google AI quota."
+        case .quota: "Gemini's free limit is used up for now — try again later"
         case .network: "Couldn’t connect to Gemini. Check your internet connection and try again."
         case .timeout: "Gemini took too long to respond. Try again."
         case .response: "Gemini returned an unreadable or empty response. Try again."
         case .rejected: "Gemini couldn’t process this request. Try again."
         case .toolLimit: "Gemini reached its setup limit. Try a shorter request."
+        case .keyInMessage: "Remove the API key from your message and try again."
         }
     }
 }
@@ -89,6 +90,8 @@ public struct GeminiClient {
 
     /// The transcript, including Gemini's opaque thought signatures, lives only in this call.
     public func ask(_ prompt: String, key: String, model: String, tools: AssistantTools) async throws -> String {
+        guard !key.isEmpty else { throw GeminiError.key }
+        guard !prompt.contains(key) else { throw GeminiError.keyInMessage }
         let id = Self.validModelID(model) ? model : Self.fallbackModel
         let url = Self.endpoint.appending(path: "models/\(id):generateContent")
         var contents: [[String: Any]] = [["role": "user", "parts": [["text": prompt]]]]
@@ -100,6 +103,7 @@ public struct GeminiClient {
             ])
             guard let content = (response["candidates"] as? [[String: Any]])?.first?["content"] as? [String: Any],
                   let parts = content["parts"] as? [[String: Any]] else { throw GeminiError.response }
+            guard !Self.containsKey(content, key: key) else { throw GeminiError.response }
             let calls = parts.compactMap { $0["functionCall"] as? [String: Any] }
             if calls.isEmpty {
                 let reply = parts.filter { $0["thought"] as? Bool != true }
@@ -115,13 +119,25 @@ public struct GeminiClient {
                 try Task.checkCancellation()
                 guard let name = call["name"] as? String else { throw GeminiError.response }
                 let result = await tools.call(name, arguments: call["args"] as? [String: Any] ?? [:])
-                var reply: [String: Any] = ["name": name, "response": result]
+                let safeResult = Self.containsKey(result, key: key)
+                    ? ["error": "Parrot couldn’t share that tool result."] : result
+                var reply: [String: Any] = ["name": name, "response": safeResult]
                 if let id = call["id"] as? String { reply["id"] = id }
                 replies.append(["functionResponse": reply])
             }
             contents.append(["role": "user", "parts": replies])
         }
         throw GeminiError.toolLimit
+    }
+
+    private static func containsKey(_ value: Any, key: String) -> Bool {
+        switch value {
+        case let text as String: text.contains(key)
+        case let object as [String: Any]:
+            object.contains { $0.key.contains(key) || containsKey($0.value, key: key) }
+        case let array as [Any]: array.contains { containsKey($0, key: key) }
+        default: false
+        }
     }
 
     private func request(_ url: URL, key: String, body: [String: Any]? = nil) async throws -> [String: Any] {

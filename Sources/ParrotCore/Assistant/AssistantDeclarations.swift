@@ -32,7 +32,11 @@ extension AssistantTools {
             "activity": whole("House daytime activity, 1–5.")
         ]
         var step = setup
-        step["minutes"] = whole("Intended duration in minutes, 1–1440.")
+        step["minutes"] = [
+            "type": "INTEGER", "minimum": AssistantStep.minuteRange.lowerBound,
+            "maximum": AssistantStep.minuteRange.upperBound,
+            "description": "Minutes to stay or wander, or estimated travel minutes for a route that ends on arrival."
+        ]
         return [
             tool("search_places", "Search real nearby venues. Defaults to the map center.", query, required: ["query"]),
             tool("geocode", "Resolve a named place or address into verified places.", query, required: ["query"]),
@@ -54,7 +58,7 @@ extension AssistantTools {
                 "name": string("Display name for the new item."), "setup": object(setup, required: [])
             ], required: ["name"]),
             tool("delete_save", "Delete a save created in this request.", ["id": saved], required: ["id"]),
-            tool("propose_plan", "Show 2–8 setups with durations for the user to review. The user can start step one.", [
+            tool("propose_plan", "Show 2–8 steps for the user to review and start as one plan. Total duration must be at most 960 minutes. Routes include every stop, starting from the phone’s current position.", [
                 "steps": array(object(step, required: ["minutes"]))
             ], required: ["steps"])
         ]
