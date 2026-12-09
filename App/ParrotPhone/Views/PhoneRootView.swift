@@ -89,7 +89,7 @@ struct PhoneRootView: View {
     @State private var draftHouse: HouseArea?
     // Shared with the Mac app's code: Saved items (Route/Wander/House) and the Wander/House editors.
     @State private var library = LibraryModel(gpx: GPX())
-    @State private var ambient = AmbientModel()
+    @State private var ambient: AmbientModel
     @State private var routeDraft: PhoneRouteDraft
 
     private enum PanelPosition: CaseIterable {
@@ -104,6 +104,7 @@ struct PhoneRootView: View {
     init(session: PhoneSession, search: any PlaceSearching) {
         self.session = session
         self.search = search
+        _ambient = State(initialValue: AmbientModel(townCache: session.townCache))
         _routeDraft = State(initialValue: RouteTab.makeDraft(for: session))
         let locator = session.startSpots.coreLocation ?? CoreLocationOneShot()
         _launchLocation = State(initialValue: locator)
@@ -122,7 +123,7 @@ struct PhoneRootView: View {
         if environment["PARROT_DEMO"] == "1" {
             if ["park", "park-reject"].contains(environment["PARROT_DEMO_TAB"] ?? ""),
                let demoDefaults = UserDefaults(suiteName: "ParrotParkDemo") {
-                _ambient = State(initialValue: AmbientModel(defaults: demoDefaults))
+                _ambient = State(initialValue: AmbientModel(defaults: demoDefaults, townCache: session.townCache))
             }
             _places = State(initialValue: PlacesStore(file: URL.temporaryDirectory
                 .appending(path: "ParrotDemo-\(UUID())", directoryHint: .isDirectory).appending(path: "places.json")))
@@ -489,7 +490,7 @@ struct PhoneRootView: View {
         }
         .sheet(item: $modal, onDismiss: session.cancelGoHomeDialog) { modal in
             switch modal {
-            case .settings: SettingsView(model: session, settings: session.settings)
+            case .settings: SettingsView(model: session, settings: session.settings, ambient: ambient)
             case .setup: NavigationStack { SetupView(model: session, showsDone: true) }
             case .routeHome:
                 HomeSetupSheet(session: session, settings: session.settings, search: search,

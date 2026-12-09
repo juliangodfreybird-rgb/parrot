@@ -42,7 +42,7 @@ final class TownWander: AmbientSource {
     }
 
     private enum Movement {
-        case street, entering(Int), leaving, park
+        case street, entering(Int), leaving, park, appleLeg, joiningAppleLeg
     }
 
     let request: StreetRequest
@@ -65,7 +65,22 @@ final class TownWander: AmbientSource {
     private var insideSet: Set<Int> = []
     private var stops: [Stop] = []
     private var windows: TownCoordinateIndex
-    private var outing: ArraySlice<Int> = []
+    private var history = TownVisitHistory()
+    private var exploredEdges: [Int: Int] = [:]
+    private var storefrontCounts: [Int: Int] = [:]
+    private var explorationTarget: Coordinate?
+    private var explorationSeconds = 0.0
+    private var approachSeconds = 0.0
+    private var exploreUntil = 0.0
+    private var shortNetwork = false
+    private var enteringCircle = false
+    private var osmPlaces: [TownPlace] = []
+    private var applePlaces: [TownPlace] = []
+    private var fallback = false
+    private var appleLeg: TownDirections.Leg?
+    private var applePath: [Coordinate]?
+    private var fallbackRetryAt = 0.0
+    private var lastExploreBearing: Double?
     private var destination: Int?
     private var route: ArraySlice<Int> = []
     private var visit: Visit?
@@ -74,11 +89,9 @@ final class TownWander: AmbientSource {
     private var waitAtEnd = false
     private var cooldown: [Int: Double] = [:]
     private var clock = 0.0
-    private var nextPlan = 0.0
     private var walkingUntilTurnaround: Double
     private var walked: [StreetLeg] = []
     private var nextWindow = 0.0
-    private var hasVisitedStop = false
     private var streetSpans: [(end: Double, name: String?)] = []
     private var span = 0
     private var distanceBase = 0.0
@@ -117,7 +130,30 @@ final class TownWander: AmbientSource {
         motion.useCalmRefixes()
     }
 
-    var isAwaitingStreets: Bool { graph == nil }
+    var isAwaitingStreets: Bool { graph == nil && !fallback }
+    var hasAdoptedStreets: Bool { graph != nil }
+
+    func useApplePlaces(_ places: [TownPlace]) {
+        applePlaces = places
+        storefrontCounts.removeAll()
+        if let graph {
+            let merged = TownPlace.merging(osm: osmPlaces, apple: places)
+            addStreetStops(Array(merged.dropFirst(osmPlaces.count)), in: graph)
+        } else if fallback {
+            addFallbackStops(Array(TownPlace.merging(osm: osmPlaces, apple: places).dropFirst(osmPlaces.count)))
+        }
+    }
+
+    func useWalkingDirections(osm: [TownPlace]) {
+        guard isAwaitingStreets else { return }
+        osmPlaces = osm
+        fallback = true
+        addFallbackStops(TownPlace.merging(osm: osm, apple: applePlaces))
+        for favorite in favorites { stops.append(favoriteStop(favorite, node: 0, doorstep: favorite.coordinate)) }
+        beginExploring()
+        waitForDirections()
+        ParrotLog.write(.wander, "Town using Apple MapKit walking directions")
+    }
 
     func holdForStreets() {
         guard isAwaitingStreets else { return }
@@ -184,6 +220,9 @@ final class TownWander: AmbientSource {
             }
             return AmbientActivity(kind: .lingering, description: description, until: start.addingTimeInterval(visit.until))
         }
+        if fallback, movement == nil {
+            return AmbientActivity(kind: .lingering, description: "Looking around while waiting for walking directions")
+        }
         if let destination {
             let place = stops[destination].place
             let label = place.kind == .favorite ? "a favourite spot" : place.kind.label
@@ -205,13 +244,26 @@ final class TownWander: AmbientSource {
         var sample: MovementSample
         repeat {
             let step = min(1, remaining)
-            if !adopting, let graph, movement == nil { prepare(in: graph) }
+            if !adopting, movement == nil {
+                if let graph { prepare(in: graph) }
+                else if fallback { prepareFallback() }
+            }
             clock += step
             remaining -= step
             sample = motion.advance(by: step, clock: clock)
             if let movement {
                 if request.mode == .walk, case .street = movement {
                     walkingUntilTurnaround -= step
+                }
+                if sample.speedMps > 0 {
+                    switch movement {
+                    case .street where !enteringCircle:
+                        if destination == nil { explorationSeconds += step } else { approachSeconds += step }
+                    case .appleLeg:
+                        if destination == nil { explorationSeconds += step } else { approachSeconds += step }
+                    case .entering, .leaving: approachSeconds += step
+                    default: break
+                    }
                 }
                 if sample.finished { finish(movement) }
             }
@@ -236,14 +288,29 @@ final class TownWander: AmbientSource {
         let reachable = graph.reachableNodes(from: node).sorted()
         insideNodes = reachable.filter { request.contains(graph.nodes[$0]) }
         insideSet = Set(insideNodes)
+        let inside = insideSet
+        shortNetwork = graph.edges.lazy.filter { inside.contains($0.a) && inside.contains($0.b) }
+            .reduce(0) { $0 + $1.length } < 300
+        enteringCircle = !request.contains(snap.point) || !insideSet.contains(node)
+        beginExploring(first: true)
+        osmPlaces = graph.places
+        addStreetStops(TownPlace.merging(osm: osmPlaces, apple: applePlaces), in: graph, includeFavorites: true)
+        let counts = Dictionary(grouping: stops, by: { $0.place.kind.rawValue })
+            .map { "\($0.key)=\($0.value.count)" }.sorted().joined(separator: " ")
+        ParrotLog.write(.wander, "Town streets adopted nodes=\(graph.nodes.count) edges=\(graph.edges.count) reachable=\(insideNodes.count) POIs \(counts)")
+        if stops.isEmpty {
+            ParrotLog.write(.wander, "Town has no reachable places; falling back to strolling", level: .warning)
+        }
+    }
+
+    private func addStreetStops(_ places: [TownPlace], in graph: StreetGraph, includeFavorites: Bool = false) {
         let frame = WanderPlane(origin: request.center)
         var nodes = TownCoordinateIndex(frame: frame)
         for id in insideNodes { nodes.insert(graph.nodes[id], id: id) }
-        windows = TownCoordinateIndex(frame: frame)
         let buildingMap = TownBuildingMap(graph.buildings, frame: frame)
-        for place in graph.places where request.contains(place.coordinate) {
+        for place in places where request.contains(place.coordinate) {
             if place.kind.shopfront { windows.insert(place.coordinate, id: 0) }
-            let target = place.entrance ?? place.coordinate
+            let target = place.entrance.flatMap { request.contains($0) ? $0 : nil } ?? place.coordinate
             let nearby = nodes.nearest(to: target, within: 80)
             guard let nearest = nearby ?? (place.kind.indoor ? insideNodes.map({ id in
                 (id: id, distance: MovementGeodesy.distance(from: graph.nodes[id], to: target))
@@ -264,20 +331,26 @@ final class TownWander: AmbientSource {
                               indoors: indoors, minutes: place.kind.dwellMinutes, weight: 1,
                               hours: TownOpeningHours(place.openingHours, defaults: place.kind.defaultHours)))
         }
-        for favorite in favorites {
-            guard let nearest = nodes.nearest(to: favorite.coordinate, within: 150) else { continue }
-            let place = TownPlace(coordinate: favorite.coordinate, kind: .favorite, name: favorite.name)
-            let weight = min(5, max(1, favorite.weight))
-            let ranges: [ClosedRange<Double>] = [3...8, 6...12, 10...20, 15...30, 25...45]
-            stops.append(Stop(place: place, node: nearest.id, doorstep: graph.nodes[nearest.id],
-                              minutes: ranges[weight - 1], weight: Double(weight),
-                              hours: TownOpeningHours(nil, defaults: place.kind.defaultHours)))
+        if includeFavorites {
+            for favorite in favorites {
+                guard let nearest = nodes.nearest(to: favorite.coordinate, within: 150) else { continue }
+                stops.append(favoriteStop(favorite, node: nearest.id, doorstep: graph.nodes[nearest.id]))
+            }
         }
-        let counts = Dictionary(grouping: stops, by: { $0.place.kind.rawValue })
-            .map { "\($0.key)=\($0.value.count)" }.sorted().joined(separator: " ")
-        ParrotLog.write(.wander, "Town streets adopted nodes=\(graph.nodes.count) edges=\(graph.edges.count) reachable=\(insideNodes.count) POIs \(counts)")
-        if stops.isEmpty {
-            ParrotLog.write(.wander, "Town has no reachable places; falling back to strolling", level: .warning)
+    }
+
+    private func favoriteStop(_ favorite: FavoriteSpot, node: Int, doorstep: Coordinate) -> Stop {
+        let place = TownPlace(coordinate: favorite.coordinate, kind: .favorite, name: favorite.name)
+        let weight = min(5, max(1, favorite.weight))
+        let ranges: [ClosedRange<Double>] = [3...8, 6...12, 10...20, 15...30, 25...45]
+        return Stop(place: place, node: node, doorstep: doorstep, minutes: ranges[weight - 1],
+                    weight: Double(weight), hours: TownOpeningHours(nil, defaults: place.kind.defaultHours))
+    }
+
+    private func addFallbackStops(_ places: [TownPlace]) {
+        for place in places where request.contains(place.coordinate) {
+            stops.append(Stop(place: place, node: 0, doorstep: place.coordinate, minutes: place.kind.dwellMinutes,
+                              weight: 1, hours: TownOpeningHours(place.openingHours, defaults: place.kind.defaultHours)))
         }
     }
 
@@ -290,42 +363,20 @@ final class TownWander: AmbientSource {
         pace * Double(min(300, max(10, settings.speedPercent))) / 100
     }
 
-    private func planOuting(in graph: StreetGraph, firstPaths: StreetGraph.Paths) {
-        var paths = firstPaths
-        var elapsed = clock
-        var choices: [Int] = []
-        let count = 2 + Int(random.uniform() * 3)
-        for index in 0..<count {
-            var selected: Int?
-            var best = Double.infinity
-            var arrival = elapsed
-            for id in stops.indices where !choices.contains(id) {
-                let stop = stops[id]
-                guard let length = paths.lengths[stop.node] else { continue }
-                let eta = elapsed + length / estimatedPace
-                guard eta >= cooldown[id, default: 0],
-                      !choices.contains(where: { samePlace(stops[$0], stop) }) else { continue }
-                let time = localTime(at: eta)
-                guard stop.hours.isOpen(weekday: time.weekday, minute: time.minute) else { continue }
-                let weight = stop.weight * stop.place.kind.preference(at: time.minute) / (1 + length / 350)
-                let score = -log(max(1e-12, random.uniform())) / weight
-                if score < best {
-                    selected = id
-                    best = score
-                    arrival = eta
-                }
-            }
-            guard let selected else { break }
-            choices.append(selected)
-            let stop = stops[selected]
-            elapsed = arrival + 30 * (stop.minutes.lowerBound + stop.minutes.upperBound)
-            if index + 1 < count { paths = graph.paths(from: stop.node) }
-        }
-        let plannedStops = choices.map { stopLabel(stops[$0].place) }.joined(separator: ", ")
-        ParrotLog.write(.wander, "Town outing stops=\(choices.count) \(plannedStops)",
-                        level: choices.isEmpty ? .debug : .info)
-        outing = choices[...]
-        nextPlan = clock + random.uniform(in: 90...180)
+    private func beginExploring(first: Bool = false) {
+        // A short isolated street has nowhere to explore before the first visit.
+        exploreUntil = explorationSeconds + (first && shortNetwork ? 0 : history.exploreDuration(
+            explored: explorationSeconds, approached: approachSeconds, random: &random))
+        explorationTarget = nil
+    }
+
+    private func canVisit(_ id: Int, at elapsed: Double) -> Bool {
+        let stop = stops[id]
+        let time = localTime(at: elapsed)
+        let date = start.addingTimeInterval(elapsed)
+        return elapsed >= cooldown[id, default: 0]
+            && stop.hours.isOpen(weekday: time.weekday, minute: time.minute)
+            && history.allows(stop.place.kind, at: date, minute: time.minute, calendar: calendar)
     }
 
     private func stopLabel(_ place: TownPlace) -> String {
@@ -354,7 +405,7 @@ final class TownWander: AmbientSource {
             guard clock >= visit.until else { return }
             ParrotLog.write(.wander, "Town departed \(stopLabel(stops[visit.stop].place))")
             self.visit = nil
-            hasVisitedStop = true
+            beginExploring()
             motion.useCalmRefixes()
             let street = graph.nodes[node]
             if motion.position != street {
@@ -364,9 +415,9 @@ final class TownWander: AmbientSource {
         }
         if route.isEmpty, let destination, startingEdge == nil, continuingEdge == nil {
             let stop = stops[destination]
-            let time = localTime(at: clock)
-            guard stop.hours.isOpen(weekday: time.weekday, minute: time.minute) else {
+            guard canVisit(destination, at: clock) else {
                 self.destination = nil
+                exploreUntil = explorationSeconds + 60
                 return
             }
             if motion.position != stop.doorstep {
@@ -377,61 +428,189 @@ final class TownWander: AmbientSource {
             return
         }
         if route.isEmpty, destination == nil, continuingEdge == nil { chooseRoute(in: graph) }
-        if !route.isEmpty || startingEdge != nil || continuingEdge != nil { startStreetStretch(in: graph) }
+        if movement == nil { startStreetStretch(in: graph) }
     }
 
     private func chooseRoute(in graph: StreetGraph) {
-        if !outing.isEmpty || (clock >= nextPlan && !stops.isEmpty) {
-            let paths = graph.paths(from: node)
-            if outing.isEmpty { planOuting(in: graph, firstPaths: paths) }
-            while let id = outing.popFirst() {
-                let stop = stops[id]
-                guard let path = paths.route(to: stop.node, in: graph),
-                      let length = paths.lengths[stop.node] else { continue }
-                let time = localTime(at: clock + length / estimatedPace)
-                guard stop.hours.isOpen(weekday: time.weekday, minute: time.minute),
-                      clock >= cooldown[id, default: 0] else { continue }
-                var leg = path
-                if hasVisitedStop, random.uniform() < 0.3 {
-                    leg = scenicLoop(along: path, in: graph)
-                }
-                route = leg[...]
-                destination = id
-                return
-            }
-        }
-        stroll(in: graph)
-    }
-
-    private func stroll(in graph: StreetGraph) {
         if !insideSet.contains(node) {
+            enteringCircle = true
             let paths = graph.paths(from: node)
             let nearest = insideNodes.min { paths.costs[$0, default: .infinity] < paths.costs[$1, default: .infinity] }
             if let nearest, let path = paths.route(to: nearest, in: graph) { route = path[...] }
             return
         }
-        let paths = graph.paths(from: node, maximumCost: 260)
-        var chosen: Int?
-        var best = -Double.infinity
-        // Sort the bounded set for repeatable random draws.
-        for id in paths.costs.keys.sorted() where insideSet.contains(id) && id != node {
-            let length = paths.lengths[id, default: 0]
-            guard MovementGeodesy.distance(from: graph.nodes[node], to: graph.nodes[id]) >= 1, let cost = paths.costs[id] else { continue }
-            let reverses = previousEdge.map { paths.parent[id] == $0 && graph.edges[$0].other(than: node) == id } ?? false
-            let score = random.uniform() + min(1, length / 100) * 0.8 - (cost / length - 1) * 0.5
-                - (reverses ? 1 : 0)
-            if score > best { chosen = id; best = score }
+        if startingEdge == nil, enteringCircle {
+            enteringCircle = false
+            walked = []
         }
-        if let chosen, let path = paths.route(to: chosen, in: graph) {
+        guard !enteringCircle, !stops.isEmpty, explorationSeconds >= exploreUntil else { return }
+        let paths = graph.paths(from: node, within: insideSet)
+        let chosen = chooseStop { paths.lengths[$0.node] }
+        if let chosen, let path = paths.route(to: stops[chosen].node, in: graph) {
             route = path[...]
-        } else if let id = graph.adjacent[node].filter({ id in
-            let edge = graph.edges[id]
-            return edge.length >= 1 && insideSet.contains(edge.other(than: node))
-        }).min(by: { graph.edges[$0].walkingCost < graph.edges[$1].walkingCost }) {
-            route = [id]
-        } else if startingEdge == nil {
-            paceAlongStreet(in: graph)
+            destination = chosen
+        } else {
+            exploreUntil = explorationSeconds + random.uniform(in: 45...90)
         }
+    }
+
+    private func chooseStop(distance: (Stop) -> Double?) -> Int? {
+        let visitTarget = max(0, explorationSeconds - approachSeconds)
+        var nearby = TownCoordinateIndex(frame: WanderPlane(origin: request.center))
+        let candidates = stops.indices.compactMap { id -> (id: Int, approach: Double, minute: Int)? in
+            guard let length = distance(stops[id]) else { return nil }
+            let approach = length / estimatedPace
+            let eta = clock + approach
+            guard canVisit(id, at: eta) else { return nil }
+            nearby.insert(stops[id].place.coordinate, id: id)
+            return (id, approach, localTime(at: eta).minute)
+        }
+
+        var chosen: Int?
+        var best = Double.infinity
+        for candidate in candidates {
+            let stop = stops[candidate.id]
+            let density = shortNetwork ? 1 : nearby.count(near: stop.place.coordinate, within: 100)
+            let weight = stop.weight * history.stopWeight(stop.place, minute: candidate.minute,
+                approach: candidate.approach, target: visitTarget, compact: shortNetwork)
+                / pow(Double(max(1, density)), 0.8)
+            let score = -log(max(1e-12, random.uniform())) / weight
+            if score < best { chosen = candidate.id; best = score }
+        }
+        return chosen
+    }
+
+    /// Called after a playback tick. The player owns the task and delivers its result
+    /// only to the same session. No subsequent leg is built until this one finishes.
+    func requestWalkingLeg() -> TownDirections.Leg? {
+        guard fallback, movement == nil, visit == nil, appleLeg == nil, applePath == nil,
+              clock >= fallbackRetryAt else { return nil }
+        let from = motion.position
+        if request.contains(from), explorationSeconds >= exploreUntil {
+            destination = chooseStop { stop in
+                let distance = MovementGeodesy.distance(from: from, to: stop.doorstep)
+                return distance >= 10 ? distance * 1.3 : nil
+            }
+            if destination == nil { exploreUntil = explorationSeconds + 60 }
+        }
+        let to = destination.map { stops[$0].doorstep } ?? explorePoint(from: from)
+        let leg = TownDirections.Leg(from: from, to: to)
+        appleLeg = leg
+        waitForDirections()
+        return leg
+    }
+
+    func useWalkingPath(_ points: [Coordinate]?, for leg: TownDirections.Leg) {
+        guard appleLeg == leg else { return }
+        appleLeg = nil
+        guard let points, let first = points.first, let last = points.last,
+              MovementGeodesy.distance(from: leg.from, to: first) <= 40,
+              MovementGeodesy.distance(from: last, to: leg.to) <= 65,
+              request.contains(last),
+              let firstInside = points.firstIndex(where: request.contains),
+              (!request.contains(leg.from) || firstInside == 0),
+              points[firstInside...].allSatisfy(request.contains) else {
+            if let destination { cooldown[destination] = clock + 180 }
+            destination = nil
+            fallbackRetryAt = clock + 20
+            ParrotLog.write(.wander, "Town walking leg unavailable or outside Wander circle", level: .debug)
+            return
+        }
+        applePath = points
+    }
+
+    private func explorePoint(from point: Coordinate) -> Coordinate {
+        if !request.contains(point) {
+            return MovementGeodesy.destination(from: request.center, bearing: random.uniform(in: 0...360),
+                                                distance: request.radius * 0.35)
+        }
+        var farthest = request.center
+        var farthestDistance = MovementGeodesy.distance(from: point, to: farthest)
+        for _ in 0..<32 {
+            let bearing = random.uniform(in: 0...360)
+            let distance = random.uniform(in: 150...400)
+            let target = MovementGeodesy.destination(from: point, bearing: bearing, distance: distance)
+            if request.contains(target),
+               lastExploreBearing.map({ abs(($0 - bearing).remainder(dividingBy: 360)) > 40 }) != false {
+                lastExploreBearing = bearing
+                return target
+            }
+            // Tight circles may have no point 150 m away from the current position.
+            let closer = MovementGeodesy.destination(from: request.center, bearing: bearing, distance: request.radius * 0.8)
+            let gap = MovementGeodesy.distance(from: point, to: closer)
+            if gap > farthestDistance { farthest = closer; farthestDistance = gap }
+        }
+        return farthest
+    }
+
+    private func prepareFallback() {
+        if let visit {
+            guard clock >= visit.until else { return }
+            self.visit = nil
+            beginExploring()
+            waitForDirections()
+        }
+        guard let points = applePath, let first = points.first else { return }
+        if first != motion.position {
+            // MapKit can snap the request origin to a nearby sidewalk. Walk to
+            // that first vertex at stroll speed before following the polyline.
+            moveDirectly(to: first, movement: .joiningAppleLeg)
+            return
+        }
+        applePath = nil
+        let length = zip(points, points.dropFirst()).reduce(0) {
+            $0 + MovementGeodesy.distance(from: $1.0, to: $1.1)
+        }
+        let route = PlannedRoute(mode: request.mode, waypoints: [first, points[points.count - 1]],
+            path: points, segments: [RouteSegment(startIndex: 0, endIndex: points.count - 1,
+                                                 typicalSpeedMps: pace, roadKind: .footpath)],
+            distanceMeters: length, expectedDuration: length / pace, source: .roads)
+        movement = .appleLeg
+        motion.move(route: route, speedFactor: 1, seed: random.nextSeed(), useWalkingSpeedLimits: true)
+    }
+
+    private func waitForDirections() {
+        motion.useCalmRefixes()
+        motion.refixInterval = 30...90
+        motion.refixMeters = 1...3
+        motion.hold(seed: random.nextSeed())
+    }
+
+    private func explorationEdge(in graph: StreetGraph) -> Int? {
+        let options = graph.adjacent[node].filter { insideSet.contains(graph.edges[$0].other(than: node)) }
+        let alternatives = options.filter { $0 != previousEdge }
+        let choices = alternatives.isEmpty ? options : alternatives
+        guard !choices.isEmpty else { return nil }
+
+        let point = graph.nodes[node]
+        if explorationTarget.map({ MovementGeodesy.distance(from: point, to: $0) < 85 }) ?? true {
+            explorationTarget = MovementGeodesy.destination(from: request.center,
+                bearing: random.uniform(in: 0...360), distance: request.radius * random.uniform(in: 0.45...0.85))
+        }
+        let wanderBearing = explorationTarget.map { MovementGeodesy.bearing(from: point, to: $0) } ?? 0
+        let incoming = previousEdge.map {
+            MovementGeodesy.bearing(from: graph.nodes[graph.edges[$0].other(than: node)], to: point)
+        }
+        var best: (edge: Int, score: Double)?
+        for id in choices {
+            let edge = graph.edges[id]
+            let end = graph.nodes[edge.other(than: node)]
+            let bearing = MovementGeodesy.bearing(from: point, to: end)
+            let alignment = incoming.map { cos(($0 - bearing) * .pi / 180) } ?? 0
+            let drift = cos((wanderBearing - bearing) * .pi / 180)
+            let storefronts: Int
+            if let count = storefrontCounts[id] {
+                storefronts = count
+            } else {
+                storefronts = edge.name == nil ? 0 : windows.shopCount(from: point, to: end)
+                storefrontCounts[id] = storefronts
+            }
+            let score = random.uniform() + 0.65 * alignment + 0.35 * drift
+                - 0.65 * log2(1 + Double(exploredEdges[id, default: 0]))
+                - 0.55 * (edge.walkingCost - 1) + 0.18 * Double(min(4, storefronts))
+            if score > (best?.score ?? -.infinity) { best = (id, score) }
+        }
+        return best?.edge
     }
 
     private func paceAlongStreet(in graph: StreetGraph) {
@@ -453,34 +632,10 @@ final class TownWander: AmbientSource {
             return (leg: leg, length: low)
         }
         guard let best = options.max(by: { $0.length < $1.length }) else { return }
-        let distance = best.length > 0.001 ? best.length : min(best.leg.length, limit)
+        guard best.length > 0.001 else { return }
+        let distance = best.length
         let spur = StreetLeg(from: best.leg.from, to: best.leg.point(at: distance), edge: best.leg.edge)
         move([spur, spur.reversed], in: graph, pace: pace, movement: .street)
-    }
-
-    private func scenicLoop(along path: [Int], in graph: StreetGraph) -> [Int] {
-        var junction = node
-        var anchors = [(index: 0, node: node)]
-        for (index, id) in path.prefix(24).enumerated() {
-            junction = graph.edges[id].other(than: junction)
-            anchors.append((index + 1, junction))
-        }
-        let offset = Int(random.uniform() * Double(anchors.count))
-        for attempt in 0..<min(anchors.count, 6) {
-            let anchor = anchors[(offset + attempt) % anchors.count]
-            let options = graph.adjacent[anchor.node].sorted { graph.edges[$0].walkingCost < graph.edges[$1].walkingCost }
-            for id in options.prefix(5) {
-                let edge = graph.edges[id]
-                guard edge.length < 400, edge.walkingCost <= 1.65,
-                      let back = graph.shortestPath(from: edge.other(than: anchor.node), to: anchor.node,
-                                                   avoiding: id, maximumCost: (400 - edge.length) * 1.65)
-                else { continue }
-                let length = back.reduce(edge.length) { $0 + graph.edges[$1].length }
-                guard (100...400).contains(length) else { continue }
-                return Array(path.prefix(anchor.index)) + [id] + back + path.dropFirst(anchor.index)
-            }
-        }
-        return path
     }
 
     private func startStreetStretch(in graph: StreetGraph) {
@@ -503,11 +658,16 @@ final class TownWander: AmbientSource {
                 self.startingEdge = nil
                 id = startingEdge
             } else {
-                guard let next = route.popFirst() else { break }
-                id = next
+                if let next = route.popFirst() {
+                    id = next
+                } else {
+                    guard destination == nil, !enteringCircle, let next = explorationEdge(in: graph) else { break }
+                    id = next
+                }
                 node = graph.edges[id].other(than: node)
             }
             let leg = StreetLeg(from: cursor, to: graph.nodes[node], edge: id)
+            if id != previousEdge { exploredEdges[id, default: 0] += 1 }
             let target = max(85, (walkingUntilTurnaround + 15) * estimatedPace)
             if request.mode == .walk, walkingUntilTurnaround > 0,
                leg.length > (target - length) + 35, target - length > 20 {
@@ -526,13 +686,15 @@ final class TownWander: AmbientSource {
             length += leg.length
             cursor = leg.to
             previousEdge = id
-            if request.mode == .walk, !route.isEmpty, graph.adjacent[node].count >= 3,
+            if request.mode == .walk, (!route.isEmpty || (destination == nil && !enteringCircle)),
+               graph.adjacent[node].count >= 3,
                graph.adjacent[node].contains(where: { graph.edges[$0].busyRoad }), random.uniform() < 0.27 {
                 waitAtEnd = true
                 break
             }
         }
-        if request.mode == .walk { legs = walkingVariations(legs) }
+        if legs.isEmpty, destination == nil, !enteringCircle { paceAlongStreet(in: graph); return }
+        if request.mode == .walk, !enteringCircle { legs = walkingVariations(legs) }
         move(legs, in: graph, pace: pace * random.uniform(in: 0.96...1.04), movement: .street)
     }
 
@@ -643,13 +805,21 @@ final class TownWander: AmbientSource {
             }
         case let .entering(stop): arrive(at: stop)
         case .park: motion.hold(seed: random.nextSeed())
-        case .leaving: break
+        case .appleLeg:
+            if let destination, canVisit(destination, at: clock) { arrive(at: destination) }
+            else {
+                destination = nil
+                waitForDirections()
+            }
+        case .leaving, .joiningAppleLeg: break
         }
     }
 
     private func arrive(at id: Int) {
         let stop = stops[id]
-        let until = clock + random.uniform(in: stop.minutes) * 60
+        let time = localTime(at: clock)
+        history.record(stop.place, at: start.addingTimeInterval(clock), minute: time.minute, calendar: calendar)
+        let until = clock + stop.place.kind.dwell(random: &random, minutes: stop.minutes)
         // Hold the cooldown from departure so a long meal does not exhaust it.
         for index in stops.indices where index == id || samePlace(stop, stops[index]) {
             cooldown[index] = until + 45 * 60
@@ -765,15 +935,38 @@ private struct TownCoordinateIndex {
         return best
     }
 
+    func count(near coordinate: Coordinate, within radius: Double) -> Int {
+        let point = frame.point(coordinate)
+        let low = Cell(point - SIMD2(repeating: radius + 1))
+        let high = Cell(point + SIMD2(repeating: radius + 1))
+        var count = 0
+        for x in low.x...high.x {
+            for y in low.y...high.y {
+                for entry in cells[Cell(x: x, y: y)] ?? [] {
+                    let offset = point - entry.point
+                    if offset.x * offset.x + offset.y * offset.y <= radius * radius { count += 1 }
+                }
+            }
+        }
+        return count
+    }
+
+    func shopCount(from: Coordinate, to: Coordinate) -> Int {
+        shops(from: from, to: to).count
+    }
+
     func shopFraction(from: Coordinate, to: Coordinate) -> Double? {
-        guard !cells.isEmpty else { return nil }
+        shops(from: from, to: to).min { $0.distance < $1.distance }?.fraction
+    }
+
+    private func shops(from: Coordinate, to: Coordinate) -> [(distance: Double, fraction: Double)] {
+        guard !cells.isEmpty else { return [] }
         let a = frame.point(from), delta = frame.point(to) - a
         let squaredLength = delta.x * delta.x + delta.y * delta.y
-        guard squaredLength > 0 else { return nil }
+        guard squaredLength > 0 else { return [] }
         let steps = max(1, Int(ceil(sqrt(squaredLength) / 40)))
         var seen = Set<Cell>()
-        var best: Double?
-        var distance = 15.0
+        var matches: [(distance: Double, fraction: Double)] = []
         for step in 0...steps {
             let cell = Cell(a + delta * (Double(step) / Double(steps)))
             for x in (cell.x - 1)...(cell.x + 1) {
@@ -785,11 +978,11 @@ private struct TownCoordinateIndex {
                         let fraction = min(1, max(0, (offset.x * delta.x + offset.y * delta.y) / squaredLength))
                         let gap = offset - fraction * delta
                         let meters = hypot(gap.x, gap.y)
-                        if meters <= distance { distance = meters; best = fraction }
+                        if meters <= 15 { matches.append((meters, fraction)) }
                     }
                 }
             }
         }
-        return best
+        return matches
     }
 }

@@ -18,7 +18,8 @@ struct ParrotApp: App {
         testTowerToken = services.testTowerToken
         model = AppModel(locationService: services.location, tunnel: services.tunnel,
                          routePlanner: services.routePlanner, routePlayer: services.routePlayer,
-                         signalEstimator: services.signalEstimator, routeConsent: services.routeConsent)
+                         signalEstimator: services.signalEstimator, routeConsent: services.routeConsent,
+                         townCache: services.townCache)
     }
 
     var body: some Scene {

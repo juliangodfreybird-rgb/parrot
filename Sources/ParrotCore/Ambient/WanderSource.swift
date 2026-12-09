@@ -23,7 +23,12 @@ final class WanderSource: AmbientSource {
     var request: StreetRequest? { town?.request }
     var activity: AmbientActivity? { source.activity }
     var isAwaitingStreets: Bool { town?.isAwaitingStreets ?? false }
-    var hasAdoptedStreets: Bool { town.map { !$0.isAwaitingStreets } ?? false }
+    var hasAdoptedStreets: Bool { town?.hasAdoptedStreets ?? false }
+
+    func useApplePlaces(_ places: [TownPlace]) { town?.useApplePlaces(places) }
+    func useWalkingDirections(osm: [TownPlace]) { town?.useWalkingDirections(osm: osm) }
+    func requestWalkingLeg() -> TownDirections.Leg? { town?.requestWalkingLeg() }
+    func useWalkingPath(_ points: [Coordinate]?, for leg: TownDirections.Leg) { town?.useWalkingPath(points, for: leg) }
 
     func holdForStreets() { town?.holdForStreets() }
     func update(settings: MovementSettings) { source.update(settings: settings) }

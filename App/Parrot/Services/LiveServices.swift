@@ -8,6 +8,7 @@ enum ServiceFactory {
         let routePlanner: any RoutePlanner
         let routeConsent: RoutePlanningConsent
         let routePlayer: any RoutePlaying
+        let townCache: TownCache
         let signalEstimator: any SignalEstimator
         let cellTowers: any CellTowerData
         let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
@@ -48,9 +49,12 @@ enum ServiceFactory {
         let estimator = LocalSignalEstimator(towers: store)
         let consent = RoutePlanningConsent()
         let planner = ValhallaRoutePlanner(consent: consent)
+        let streets = OverpassStreets(consent: consent)
+        let townCache = TownCache(source: streets)
         return Services(location: location, tunnel: tunnel, routePlanner: planner, routeConsent: consent,
                         routePlayer: RoutePlayer(locationService: location, signalEstimator: estimator,
-                                                 streetSource: OverpassStreets(consent: consent)),
+                                                 streetSource: streets, townCache: townCache),
+                        townCache: townCache,
                         signalEstimator: estimator, cellTowers: store, testTowerToken: testTowerToken)
     }
 }

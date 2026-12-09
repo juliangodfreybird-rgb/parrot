@@ -2,10 +2,18 @@ import Foundation
 
 struct StreetLookup: Sendable {
     let isAllowed: @Sendable () -> Bool
-    let fetch: @Sendable (StreetRequest) async -> StreetGraph?
+    struct Result: Sendable {
+        var graph: StreetGraph?
+        var places: [TownPlace] = []
+    }
+
+    var places: TownMapAccess? = nil
+    let result: @Sendable (StreetRequest) async -> Result
+
+    func fetch(_ area: StreetRequest) async -> StreetGraph? { await result(area).graph }
 }
 
-/// One bounded Overpass query for a town Wander session.
+/// Bounded live town queries and tiled offline downloads through the shared Overpass rotation.
 public struct OverpassStreets: Sendable {
     typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
@@ -19,7 +27,7 @@ public struct OverpassStreets: Sendable {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
-        configuration.timeoutIntervalForResource = timeout
+        configuration.timeoutIntervalForResource = 90
         return URLSession(configuration: configuration)
     }()
 
@@ -30,15 +38,18 @@ public struct OverpassStreets: Sendable {
     public init(consent: RoutePlanningConsent, session: URLSession? = nil) {
         self.consent = consent
         endpoints = .shared
+        mapProviders = TownMapProviders.live
         let session = session ?? Self.session
         transport = { request, ticket in
             try await session.roadData(for: request, ticket: ticket, byteLimit: Self.maxResponseBytes)
         }
     }
 
-    init(consent: RoutePlanningConsent, endpoints: OverpassEndpoints = OverpassEndpoints(), transport: @escaping Transport) {
+    init(consent: RoutePlanningConsent, endpoints: OverpassEndpoints = OverpassEndpoints(),
+         mapProviders: TownMapProviders? = nil, transport: @escaping Transport) {
         self.consent = consent
         self.endpoints = endpoints
+        self.mapProviders = mapProviders
         self.transport = { request, ticket in
             guard !Task.isCancelled, ticket.check() else { throw CancellationError() }
             return try await transport(request)
@@ -50,53 +61,96 @@ public struct OverpassStreets: Sendable {
             ParrotLog.write(.network, "Overpass streets consent denied", level: .warning)
             return nil
         }
-        return StreetLookup(isAllowed: ticket.check, fetch: { area in
-            await fetch(area, ticket: ticket)
+        return StreetLookup(isAllowed: ticket.check, places: mapAccess(ticket), result: { area in
+            guard let town = await fetch(area, ticket: ticket) else { return .init() }
+            let graph = town.graph(in: area)
+            guard !Task.isCancelled, ticket.check() else { return .init() }
+            return .init(graph: graph, places: town.places)
         })
     }
 
-    private func fetch(_ area: StreetRequest, ticket: RoutePlanningConsent.Ticket) async -> StreetGraph? {
+    private let mapProviders: TownMapProviders?
+
+    private func mapAccess(_ ticket: RoutePlanningConsent.Ticket) -> TownMapAccess? {
+        mapProviders.map { TownMapAccess(providers: $0, ticket: ticket) }
+    }
+
+    func downloadLookup() -> (@Sendable (StreetRequest, @escaping TownCache.Progress) async -> RawTown?)? {
+        guard let ticket = consent.capture() else { return nil }
+        return { area, progress in
+            guard area.center.isValid, area.radius.isFinite, (50...3_002).contains(area.radius) else { return nil }
+            let box = Self.boundingBox(center: area.center, radius: area.streetRadius)
+            let tiles = box.tiles(divisions: Int(ceil(area.streetRadius / 1_100)))
+            let highways = Array(Set(Self.commonHighways + Self.walkHighways + Self.bikeHighways)).sorted()
+            var elements: [Response.Element] = []
+            var timestamp: String?
+            for (index, tile) in tiles.enumerated() {
+                guard let body = await query(streetBox: tile, placeBox: tile, highways: highways,
+                                             ticket: ticket, download: true) else { return nil }
+                elements += body.elements
+                if let date = body.osm3s?.timestamp_osm_base {
+                    timestamp = min(timestamp ?? date, date)
+                }
+                await progress(Double(index + 1) / Double(tiles.count + 1))
+            }
+            guard !Task.isCancelled, ticket.check() else { return nil }
+            let town = Response(elements: elements, osm3s: timestamp.map(Response.Metadata.init))
+                .rawTown(in: area, download: true)
+            return !Task.isCancelled && ticket.check() ? town : nil
+        }
+    }
+
+    private func fetch(_ area: StreetRequest, ticket: RoutePlanningConsent.Ticket) async -> RawTown? {
         guard area.center.isValid, WanderArea.radiusRange.contains(area.radius), area.mode != .drive else { return nil }
         if let start = area.startPoint, !start.isValid
             || MovementGeodesy.distance(from: area.center, to: start) > area.radius + 805 { return nil }
-        let highways = (Self.commonHighways + (area.mode == .walk ? Self.walkHighways : Self.bikeHighways))
-            .joined(separator: "|")
-        let services = Self.excludedServices.joined(separator: "|")
+        let highways = Self.commonHighways + (area.mode == .walk ? Self.walkHighways : Self.bikeHighways)
         let streetBox = Self.boundingBox(center: area.center, radius: area.streetRadius, alsoCovering: area.startPoint)
         let placeBox = Self.boundingBox(center: area.center, radius: area.radius)
+        guard let body = await query(streetBox: streetBox, placeBox: placeBox, highways: highways,
+                                     ticket: ticket, download: false) else { return nil }
+        return body.rawTown(in: area, download: false)
+    }
+
+    private func query(streetBox: Box, placeBox: Box, highways: [String],
+                       ticket: RoutePlanningConsent.Ticket, download: Bool) async -> Response? {
+        let highways = highways.joined(separator: "|")
+        let timeout = download ? 90 : Int(Self.timeout)
+        func limit(_ count: Int) -> String { download ? "" : " \(count)" }
+        let services = Self.excludedServices.joined(separator: "|")
         let amenities = ["cafe", "restaurant", "fast_food", "ice_cream", "library", "pharmacy", "bench"]
         let amenityQueries = amenities.map {
-            "nwr[\"amenity\"=\"\($0)\"](\(placeBox)); out center 150;"
+            "nwr[\"amenity\"=\"\($0)\"](\(placeBox)); out center\(limit(150));"
         }.joined(separator: "\n")
         let query = """
-            [out:json][timeout:25][maxsize:67108864];
+            [out:json][timeout:\(timeout)][maxsize:67108864];
             way["highway"~"^(\(highways))$"]["area"!="yes"]["access"!~"^(private|no)$"]["service"!~"^(\(services))$"](\(streetBox))->.streets;
-            .streets out body \(Self.maxWays);
+            .streets out body\(limit(Self.maxWays));
             node(w.streets);
-            out skel \(Self.maxNodes);
+            out skel\(limit(Self.maxNodes));
             \(amenityQueries)
+            nwr["tourism"="museum"](\(placeBox));
+            out center\(limit(150));
             nwr["shop"](\(placeBox));
-            out center \(Self.placeCandidatesPerGroup);
+            out center\(limit(Self.placeCandidatesPerGroup));
             nwr["leisure"~"^(park|garden)$"](\(placeBox))->.parks;
-            .parks out center \(Self.placeCandidatesPerGroup);
-            .parks out bb \(Self.placeCandidatesPerGroup);
+            .parks out center\(limit(Self.placeCandidatesPerGroup));
+            .parks out bb\(limit(Self.placeCandidatesPerGroup));
             node["entrance"](\(placeBox));
-            out body 1200;
+            out body\(limit(1200));
             way["building"]["building"!="no"](\(placeBox));
-            out geom 1200;
+            out geom\(limit(1200));
             """
         guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
-        var request = URLRequest(url: OverpassEndpoints.urls[0], timeoutInterval: Self.timeout)
+        var request = URLRequest(url: OverpassEndpoints.urls[0], timeoutInterval: Double(timeout))
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("Parrot/0.3 (open-source location simulator)", forHTTPHeaderField: "User-Agent")
         request.httpBody = Data("data=\(encoded)".utf8)
 
-        guard let body = await endpoints.fetch(Response.self, request: request, purpose: "Overpass streets",
-                                               budget: OverpassEndpoints.streetBudget, ticket: ticket, transport: transport),
-              !Task.isCancelled, ticket.check() else { return nil }
-        let graph = body.graph(in: area)
-        return !Task.isCancelled && ticket.check() ? graph : nil
+        return await endpoints.fetch(Response.self, request: request,
+            purpose: download ? "Overpass town download" : "Overpass streets",
+            budget: download ? .seconds(360) : OverpassEndpoints.streetBudget, ticket: ticket, transport: transport)
     }
 
     private static let commonHighways = [
@@ -108,7 +162,33 @@ public struct OverpassStreets: Sendable {
     private static let walkHighways = ["pedestrian", "footway", "steps"]
     private static let bikeHighways = ["pedestrian", "footway", "bridleway"]
 
-    private static func boundingBox(center: Coordinate, radius: Double, alsoCovering start: Coordinate? = nil) -> String {
+    private struct Box: CustomStringConvertible {
+        let south: Double
+        let west: Double
+        let north: Double
+        let east: Double
+
+        var description: String {
+            let fullLongitude = east - west >= 360
+            return [south, fullLongitude ? -180 : west.remainder(dividingBy: 360),
+                    north, fullLongitude ? 180 : east.remainder(dividingBy: 360)]
+                .map { String(format: "%.7f", locale: Locale(identifier: "en_US_POSIX"), $0) }
+                .joined(separator: ",")
+        }
+
+        func tiles(divisions: Int) -> [Self] {
+            let lat = (north - south) / Double(divisions)
+            let lon = (east - west) / Double(divisions)
+            return (0..<divisions).flatMap { row in
+                (0..<divisions).map { col in
+                    Self(south: south + Double(row) * lat, west: west + Double(col) * lon,
+                         north: south + Double(row + 1) * lat, east: west + Double(col + 1) * lon)
+                }
+            }
+        }
+    }
+
+    private static func boundingBox(center: Coordinate, radius: Double, alsoCovering start: Coordinate? = nil) -> Box {
         func envelope(around point: Coordinate, radius: Double) -> (south: Double, north: Double, longitudeDelta: Double) {
             let angular = radius / MovementGeodesy.earthRadius
             let latitudeDelta = angular * 180 / .pi
@@ -129,11 +209,7 @@ public struct OverpassStreets: Sendable {
             west = min(west, longitude - departure.longitudeDelta)
             east = max(east, longitude + departure.longitudeDelta)
         }
-        let fullLongitude = east - west >= 360
-        return [south, fullLongitude ? -180 : (center.longitude + west).remainder(dividingBy: 360),
-                north, fullLongitude ? 180 : (center.longitude + east).remainder(dividingBy: 360)]
-            .map { String(format: "%.7f", locale: Locale(identifier: "en_US_POSIX"), $0) }
-            .joined(separator: ",")
+        return Box(south: south, west: center.longitude + west, north: north, east: center.longitude + east)
     }
 
     private struct Response: Decodable {
@@ -153,61 +229,48 @@ public struct OverpassStreets: Sendable {
                 let lon: Double
             }
         }
+        struct Metadata: Decodable { let timestamp_osm_base: String? }
         let elements: [Element]
+        let osm3s: Metadata?
 
-        func graph(in area: StreetRequest) -> StreetGraph? {
+        func rawTown(in area: StreetRequest, download: Bool) -> RawTown? {
             var points: [Int64: Coordinate] = [:]
             var considered = 0
             for node in elements where node.type == "node" {
-                guard !Task.isCancelled, considered < OverpassStreets.maxNodes else { break }
+                guard !Task.isCancelled else { return nil }
+                guard download || considered < OverpassStreets.maxNodes else { break }
                 considered += 1
                 guard let lat = node.lat, let lon = node.lon else { continue }
                 let point = Coordinate(latitude: lat, longitude: lon)
                 if area.containsStreet(point) { points[node.id] = point }
             }
-            var builder = StreetGraph.Builder()
-            var ids: [Int64: Int] = [:]
-            let ways = elements.lazy.filter { $0.type == "way" && $0.tags?["highway"] != nil }.prefix(OverpassStreets.maxWays).sorted { $0.id < $1.id }
-            for way in ways {
+            var seenWays = Set<Int64>()
+            var ways: [RawTown.Way] = []
+            let relevant = Set(["highway", "name", "area", "motorroad", "foot", "bicycle", "access",
+                                "service", "tunnel", "footway"])
+            for way in elements where way.type == "way" {
                 guard !Task.isCancelled else { return nil }
-                guard let nodes = way.nodes, let tags = way.tags, let kind = Self.roadKind(tags, mode: area.mode) else {
-                    continue
-                }
-                let name = tags["name"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-                var previous: Int?
-                for id in nodes {
-                    guard let point = points[id] else { previous = nil; continue }
-                    let node: Int
-                    if let known = ids[id] {
-                        node = known
-                    } else {
-                        node = builder.node(point)
-                        ids[id] = node
-                    }
-                    if let previous {
-                        let highway = tags["highway"] ?? ""
-                        let road = highway.replacingOccurrences(of: "_link", with: "")
-                        builder.connect(previous, node, name: name == "" ? nil : name, kind: kind,
-                                        drawn: false, walkingCost: Self.walkingCost(road),
-                                        busyRoad: ["primary", "secondary", "tertiary"].contains(road),
-                                        parkTrail: ["footway", "path", "pedestrian", "steps"].contains(road)
-                                            && tags["footway"] != "sidewalk")
-                    }
-                    previous = node
-                }
+                guard download || ways.count < OverpassStreets.maxWays else { break }
+                guard let nodes = way.nodes, let tags = way.tags, tags["highway"] != nil,
+                      seenWays.insert(way.id).inserted else { continue }
+                ways.append(RawTown.Way(id: way.id, nodes: nodes, tags: tags.filter { relevant.contains($0.key) }))
             }
+            ways.sort { $0.id < $1.id }
             let buildingWays = elements.filter { $0.type == "way" && $0.geometry != nil && $0.tags?["building"] != nil }
+            var seenBuildings = Set<Int64>()
             let buildings: [TownBuilding] = buildingWays.compactMap { way in
-                guard let points = way.geometry, way.nodes?.first == way.nodes?.last else { return nil }
+                guard let points = way.geometry, way.nodes?.first == way.nodes?.last,
+                      seenBuildings.insert(way.id).inserted else { return nil }
                 let outline = points.map { Coordinate(latitude: $0.lat, longitude: $0.lon) }
                 guard outline.count >= 4, outline.allSatisfy(\.isValid) else { return nil }
                 return TownBuilding(id: way.id, outline: Array(outline.dropLast()))
             }
-            let graph = builder.build(places: places(in: area, buildingWays: buildingWays), buildings: buildings)
-            return graph.edges.isEmpty ? nil : graph
+            return RawTown(points: points, ways: ways,
+                           places: places(in: area, buildingWays: buildingWays, download: download),
+                           buildings: buildings, osmTimestamp: osm3s?.timestamp_osm_base)
         }
 
-        private func places(in area: StreetRequest, buildingWays: [Element]) -> [TownPlace] {
+        private func places(in area: StreetRequest, buildingWays: [Element], download: Bool) -> [TownPlace] {
             var entrances: [Int64: Coordinate] = [:]
             for element in elements where element.type == "node" {
                 guard let tags = element.tags, let entrance = tags["entrance"],
@@ -249,6 +312,7 @@ public struct OverpassStreets: Sendable {
             let ranked = TownPlace.Kind.allCases.compactMap { kind in
                 groups[kind]?.sorted { $0.distance < $1.distance }.map(\.place)
             }
+            if download { return ranked.flatMap { $0 } }
             var places: [TownPlace] = []
             // Take the nearest of each kind first so shops do not crowd out benches and parks.
             for rank in 0..<(ranked.map(\.count).max() ?? 0) {
@@ -271,6 +335,7 @@ public struct OverpassStreets: Sendable {
             default: break
             }
             if tags["leisure"] == "park" || tags["leisure"] == "garden" { return .park }
+            if tags["tourism"] == "museum" { return .museum }
             switch tags["shop"] {
             case "bakery": return .bakery
             case "ice_cream": return .iceCream
@@ -278,6 +343,58 @@ public struct OverpassStreets: Sendable {
             case nil, "no", "vacant": return nil
             default: return .shop
             }
+        }
+
+    }
+
+    struct RawTown: Codable, Sendable {
+        struct Way: Codable, Sendable {
+            let id: Int64
+            let nodes: [Int64]
+            let tags: [String: String]
+        }
+
+        let points: [Int64: Coordinate]
+        let ways: [Way]
+        let places: [TownPlace]
+        let buildings: [TownBuilding]
+        let osmTimestamp: String?
+
+        func graph(in area: StreetRequest) -> StreetGraph? {
+            var builder = StreetGraph.Builder()
+            var ids: [Int64: Int] = [:]
+            for way in ways {
+                guard !Task.isCancelled else { return nil }
+                let tags = way.tags
+                guard let kind = Self.roadKind(tags, mode: area.mode) else {
+                    continue
+                }
+                let name = tags["name"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                var previous: Int?
+                for id in way.nodes {
+                    guard let point = points[id], area.containsStreet(point) else { previous = nil; continue }
+                    let node: Int
+                    if let known = ids[id] {
+                        node = known
+                    } else {
+                        node = builder.node(point)
+                        ids[id] = node
+                    }
+                    if let previous {
+                        let highway = tags["highway"] ?? ""
+                        let road = highway.replacingOccurrences(of: "_link", with: "")
+                        builder.connect(previous, node, name: name == "" ? nil : name, kind: kind,
+                                        drawn: false, walkingCost: Self.walkingCost(road),
+                                        busyRoad: ["primary", "secondary", "tertiary"].contains(road),
+                                        parkTrail: ["footway", "path", "pedestrian", "steps"].contains(road)
+                                            && tags["footway"] != "sidewalk")
+                    }
+                    previous = node
+                }
+            }
+            let graph = builder.build(places: places.filter { area.contains($0.coordinate) },
+                                      buildings: buildings)
+            return graph.edges.isEmpty ? nil : graph
         }
 
         private static func walkingCost(_ highway: String) -> Double {

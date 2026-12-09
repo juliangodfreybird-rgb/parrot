@@ -93,7 +93,12 @@ final class AmbientModel {
     /// 1 (very calm) ... 5 (very active). Night is always near-still.
     private(set) var houseActivityLevel: Int = 3 { didSet { saveHouse() } }
 
-    init(defaults: UserDefaults = .standard) {
+    let townCache: TownCache?
+
+    var townDownloadArea: WanderArea? { wanderStyle == .town ? wanderArea : nil }
+
+    init(defaults: UserDefaults = .standard, townCache: TownCache? = nil) {
+        self.townCache = townCache
         self.defaults = defaults
         if let data = defaults.object(forKey: Key.wander) as? Data,
            let setup = ParrotLog.optional(.ambient, "AmbientModel.init", operation: { try JSONDecoder().decode(WanderSetup.self, from: data) }) {

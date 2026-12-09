@@ -1,9 +1,9 @@
 import Foundation
 
-struct TownPlace: Sendable {
-    enum Kind: String, CaseIterable, Sendable {
+struct TownPlace: Codable, Sendable {
+    enum Kind: String, CaseIterable, Codable, Sendable {
         case favorite, cafe = "café", restaurant, shop, bakery, iceCream = "ice cream shop"
-        case pharmacy, library, bench, park
+        case pharmacy, library, museum, bench, park
 
         var indoor: Bool { ![.favorite, .bench, .park].contains(self) }
         var shopfront: Bool { [.shop, .bakery, .iceCream, .pharmacy].contains(self) }
@@ -11,20 +11,27 @@ struct TownPlace: Sendable {
 
         var dwellMinutes: ClosedRange<Double> {
             switch self {
-            case .favorite, .shop: 5...20
-            case .cafe, .library: 15...40
-            case .restaurant: 30...60
-            case .bakery, .iceCream: 4...12
+            case .favorite: 5...20
+            case .shop: 4...10
+            case .cafe: 12...30
+            case .library, .museum: 15...40
+            case .restaurant: 30...55
+            case .bakery, .iceCream: 4...10
             case .pharmacy: 4...10
-            case .bench: 5...15
-            case .park: 10...30
+            case .bench: 5...12
+            case .park: 10...25
             }
+        }
+
+        func dwell(random: inout SplitMix64, minutes: ClosedRange<Double>) -> Double {
+            let range = self == .shop && random.uniform() < 0.2 ? 10...18 : minutes
+            return random.uniform(in: range) * 60
         }
 
         var defaultHours: Range<Int> {
             switch self {
             case .favorite: 0..<1440
-            case .shop, .pharmacy, .library: 540..<1200
+            case .shop, .pharmacy, .library, .museum: 540..<1200
             case .cafe, .bakery: 420..<1080
             case .iceCream: 660..<1260
             case .restaurant: 660..<1320
@@ -42,7 +49,7 @@ struct TownPlace: Sendable {
         }
     }
 
-    struct Bounds: Decodable, Sendable {
+    struct Bounds: Codable, Sendable {
         let minlat: Double
         let minlon: Double
         let maxlat: Double

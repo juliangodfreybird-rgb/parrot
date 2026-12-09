@@ -311,6 +311,7 @@ final class PhoneSession {
     let control: any PhoneLocationControl
     @ObservationIgnored private var imageDownload: Task<Void, Error>?
     let settings: AppSettings
+    let townCache: TownCache
     let startSpots: StartSpotStore
     private let service: PhoneLocationService
     private let player: RoutePlayer
@@ -429,8 +430,10 @@ final class PhoneSession {
         self.planner = planner
         let service = PhoneLocationService(control: control)
         self.service = service
-        let player = RoutePlayer(locationService: service, planner: planner,
-                                 streetSource: OverpassStreets(consent: settings.consent))
+        let streets = OverpassStreets(consent: settings.consent)
+        let townCache = TownCache(source: streets)
+        self.townCache = townCache
+        let player = RoutePlayer(locationService: service, planner: planner, streetSource: streets, townCache: townCache)
         self.player = player
 
         settings.onMovementPreferencesChanged = { [weak self] signal in

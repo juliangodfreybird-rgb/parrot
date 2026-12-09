@@ -61,6 +61,11 @@ public actor RoutePlayer: RoutePlaying {
     private let phoneClock: PlaybackClock
     private let planner: (any RoutePlanner)?
     private let streetSource: OverpassStreets?
+    private let townCache: TownCache?
+    private var appleAccess: TownMapAccess?
+    private var placesTask: Task<Void, Never>?
+    private var directions: TownDirections?
+    private var directionsTask: Task<Void, Never>?
     private let signalEstimator: (any SignalEstimator)?
     private let realNow: @Sendable () -> Duration
     /// Real-time minimum between town street requests, kept across sessions.
@@ -129,16 +134,18 @@ public actor RoutePlayer: RoutePlaying {
     private var shuttingDown = false
 
     public init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
-                signalEstimator: (any SignalEstimator)? = nil, streetSource: OverpassStreets? = nil) {
+                signalEstimator: (any SignalEstimator)? = nil, streetSource: OverpassStreets? = nil,
+                townCache: TownCache? = nil) {
         self.init(locationService: locationService, planner: planner, seed: seed,
-                  signalEstimator: signalEstimator, streetSource: streetSource) { tick in
+                  signalEstimator: signalEstimator, streetSource: streetSource, townCache: townCache) { tick in
             await Self.runClock(every: .milliseconds(100), tick: tick)
         }
     }
 
     init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
          signalEstimator: (any SignalEstimator)? = nil, streetSource: OverpassStreets? = nil,
-         realNow: (@Sendable () -> Duration)? = nil, plannerTimeout: Duration = OverpassEndpoints.streetBudget,
+         townCache: TownCache? = nil, realNow: (@Sendable () -> Duration)? = nil,
+         plannerTimeout: Duration = OverpassEndpoints.streetBudget,
          phoneClock: @escaping PlaybackClock = { tick in
              await RoutePlayer.runClock(every: .seconds(1), tick: tick)
          },
@@ -146,6 +153,7 @@ public actor RoutePlayer: RoutePlaying {
         self.locationService = locationService
         self.planner = planner
         self.streetSource = streetSource
+        self.townCache = townCache
         self.signalEstimator = signalEstimator
         self.plannerTimeout = plannerTimeout
         if let realNow {
@@ -170,6 +178,8 @@ public actor RoutePlayer: RoutePlaying {
         driver?.cancel()
         planDeadlineTask?.cancel()
         plannerWork?.task.cancel()
+        placesTask?.cancel()
+        directionsTask?.cancel()
         activityContinuation.finish()
         sampleContinuation.finish()
         stateContinuation.finish()
@@ -215,6 +225,7 @@ public actor RoutePlayer: RoutePlaying {
         failedPhoneRoute = nil
         var newAmbient: (any AmbientSource)?
         var newStreetLookup: StreetLookup?
+        var cachedTown: TownCache.Town?
         if case let .ambient(plan) = content {
             if case let .wander(area) = plan, case .town = area.style, area.mode != .drive {
                 newStreetLookup = makeStreetLookup()
@@ -238,6 +249,15 @@ public actor RoutePlayer: RoutePlaying {
                 return
             }
         }
+        if let townCache, let wander = newAmbient as? WanderSource, let request = wander.request,
+           let cached = await townCache.lookup(for: request) {
+            guard transition == operation, !Task.isCancelled else { return }
+            if wander.useStreets(cached.graph) {
+                cachedTown = cached.town
+                newStreetLookup = nil
+            }
+        }
+        guard transition == operation, !Task.isCancelled else { return }
         if case let .phone(udid) = target {
             let pending = requestBinding(udid: udid)
             pendingBinding = pending
@@ -282,6 +302,7 @@ public actor RoutePlayer: RoutePlaying {
             simulator = nil
             ambient = newAmbient
             streetLookup = newStreetLookup
+            appleAccess = newStreetLookup?.places
             requestedStreets = false
             streetAttempts = 0
             streetToken = nil
@@ -296,6 +317,9 @@ public actor RoutePlayer: RoutePlaying {
         }
 
         guard generation == id else { return }
+        if let cachedTown, let townCache {
+            Task { await townCache.refreshIfStale(cachedTown) }
+        }
         switch target {
         case .preview:
             driver = Task { [weak self, previewClock] in
@@ -675,7 +699,7 @@ public actor RoutePlayer: RoutePlaying {
 
     private func advanceSimulation(by seconds: TimeInterval) -> MovementSample? {
         if let ambient {
-            if let streetLookup, !streetLookup.isAllowed() {
+            if streetLookup?.isAllowed() == false || appleAccess?.ticket.check() == false {
                 cancelRoadPlanning()
                 if self.ambient == nil { return nil }
             }
@@ -701,26 +725,71 @@ public actor RoutePlayer: RoutePlaying {
         if streetLookup != nil || plannerWork != nil {
             ParrotLog.write(.network, "Cancelling pending Town street planning", level: .debug)
         }
+        let wasUsingDirections = directions != nil
         streetLookup = nil
+        appleAccess = nil
+        placesTask?.cancel()
+        placesTask = nil
+        directionsTask?.cancel()
+        directionsTask = nil
+        directions = nil
         streetToken = nil
         planDeadlineTask?.cancel()
         planDeadlineTask = nil
         // The worker keeps its slot until it actually returns.
         plannerWork?.task.cancel()
-        // Town never walks without real streets; once walking, nothing changes.
-        if generation != nil, let wander = ambient as? WanderSource, wander.isAwaitingStreets {
+        // Adopted street graphs remain local after consent changes.
+        if generation != nil, let wander = ambient as? WanderSource,
+           wander.isAwaitingStreets || wasUsingDirections {
             failPlayback(Self.streetsNeedRoads)
         }
     }
 
-    /// A fetch failed or timed out: retry once after the gap, then stop cleanly.
+    /// An unavailable graph falls through to Apple directions when configured.
     private func streetFetchFailed() {
         ParrotLog.write(.wander, "Town street lookup returned no usable streets", level: .warning)
+        if startAppleDirections(osm: []) { return }
         if streetAttempts >= 2 {
             failPlayback(Self.streetsUnavailable)
         } else {
             requestedStreets = false
         }
+    }
+
+    private func startAppleDirections(osm: [TownPlace]) -> Bool {
+        guard let access = appleAccess, access.ticket.check(),
+              let wander = ambient as? WanderSource else { return false }
+        streetLookup = nil
+        directions = TownDirections(access: access)
+        wander.useWalkingDirections(osm: osm)
+        return true
+    }
+
+    private func planWithApple(id: UUID, wander: WanderSource) {
+        guard let request = wander.request, let access = appleAccess, access.ticket.check() else { return }
+        if placesTask == nil {
+            placesTask = Task.detached { [weak self] in
+                let places = await access.places(in: request)
+                await self?.applePlacesReturned(places, id: id)
+            }
+        }
+        if directionsTask == nil, let directions, let leg = wander.requestWalkingLeg() {
+            directionsTask = Task.detached { [weak self] in
+                let path = await directions.path(for: leg)
+                await self?.appleLegReturned(path, leg: leg, id: id)
+            }
+        }
+    }
+
+    private func applePlacesReturned(_ places: [TownPlace], id: UUID) {
+        guard generation == id, appleAccess?.ticket.check() == true else { return }
+        (ambient as? WanderSource)?.useApplePlaces(places)
+    }
+
+    private func appleLegReturned(_ path: [Coordinate]?, leg: TownDirections.Leg, id: UUID) {
+        guard generation == id, appleAccess?.ticket.check() == true else { return }
+        directionsTask = nil
+        (ambient as? WanderSource)?.useWalkingPath(path, for: leg)
     }
 
     private func makeStreetLookup() -> StreetLookup? {
@@ -729,13 +798,13 @@ public actor RoutePlayer: RoutePlaying {
         // Live town sessions use the street source exclusively.
         guard let planner, !(planner is ValhallaRoutePlanner) else { return nil }
         let estimator = signalEstimator
-        return StreetLookup(isAllowed: { true }, fetch: { request in
+        return StreetLookup(isAllowed: { true }, result: { request in
             let end = MovementGeodesy.destination(from: request.center, bearing: 90, distance: request.radius * 0.65)
             guard var route = await ParrotLog.optionalAsync(.planner, "RoutePlayer.makeStreetLookup", operation: { try await planner.plan(mode: request.mode, waypoints: [request.center, end]) }),
-                  !Task.isCancelled else { return nil }
+                  !Task.isCancelled else { return .init() }
             if let estimator { route = await estimator.annotate(route) }
-            guard !Task.isCancelled, route.source == .roads else { return nil }
-            return StreetGraph.fromRoute(route, inside: request)
+            guard !Task.isCancelled, route.source == .roads else { return .init() }
+            return .init(graph: StreetGraph.fromRoute(route, inside: request))
         })
     }
 
@@ -743,8 +812,10 @@ public actor RoutePlayer: RoutePlaying {
     private func afterAmbientAdvance(id: UUID) {
         guard let ambient else { return }
         publishActivity(ambient.activity)
+        guard let wander = ambient as? WanderSource else { return }
+        planWithApple(id: id, wander: wander)
         guard !requestedStreets, let lookup = streetLookup,
-              let request = (ambient as? WanderSource)?.request, lookup.isAllowed() else { return }
+              let request = wander.request, lookup.isAllowed() else { return }
         if isStreetLookupInFlight {
             waitForPlannerSlot(id: id)
             return
@@ -773,8 +844,8 @@ public actor RoutePlayer: RoutePlaying {
         }
         // An uncooperative fetch must never block movement or let another request overlap.
         let task = Task.detached { [weak self] in
-            let result = await lookup.fetch(request)
-            await self?.streetLookupReturned(Task.isCancelled ? nil : result, id: id, token: token)
+            let result = await lookup.result(request)
+            await self?.streetLookupReturned(Task.isCancelled ? .init() : result, id: id, token: token)
         }
         plannerWork = (token, task)
     }
@@ -799,7 +870,7 @@ public actor RoutePlayer: RoutePlaying {
             cancelRoadPlanning()
             return
         }
-        failPlayback(Self.streetsUnavailable)
+        if !startAppleDirections(osm: []) { failPlayback(Self.streetsUnavailable) }
     }
 
     private func streetLookupTimedOut(id: UUID, token: UUID) {
@@ -816,7 +887,7 @@ public actor RoutePlayer: RoutePlaying {
         if generation == id, isStreetLookupInFlight { waitForPlannerSlot(id: id) }
     }
 
-    private func streetLookupReturned(_ graph: StreetGraph?, id: UUID, token: UUID) {
+    private func streetLookupReturned(_ result: StreetLookup.Result, id: UUID, token: UUID) {
         guard plannerWork?.token == token else { return }
         plannerWork = nil
         planDeadlineTask?.cancel()
@@ -827,11 +898,12 @@ public actor RoutePlayer: RoutePlaying {
             cancelRoadPlanning()
             return
         }
-        guard let graph else {
-            streetFetchFailed()
+        guard let graph = result.graph else {
+            if !startAppleDirections(osm: result.places) { streetFetchFailed() }
             return
         }
-        if let wander = ambient as? WanderSource, !wander.useStreets(graph) {
+        if let wander = ambient as? WanderSource, !wander.useStreets(graph),
+           !startAppleDirections(osm: result.places) {
             failPlayback(Self.noStreetsNearby)
         }
     }

@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     let model: PhoneSession
     @Bindable var settings: AppSettings
+    let ambient: AmbientModel
     @Environment(\.dismiss) private var dismiss
 
     var search: any PlaceSearching = MapKitPlaceSearch()
@@ -40,12 +41,16 @@ struct SettingsView: View {
                         }
                     }
                 }
+                if settings.advancedControls, let cache = ambient.townCache {
+                    TownDownloadsSection(cache: cache, area: ambient.townDownloadArea,
+                                         realRoadsAllowed: settings.followRealRoads)
+                }
                 Section {
                     Toggle("Use real roads", isOn: $settings.followRealRoads)
                 } header: {
                     Text("Privacy")
                 } footer: {
-                    Text("Valhalla receives route waypoints, travel mode, and route shapes for road and speed data. Overpass receives a rough area for stop signs or Town streets. With real roads off, routes use straight lines and Town is unavailable.")
+                    Text("Valhalla receives route waypoints, travel mode, and route shapes for road and speed data. Overpass receives a rough area for stop signs or Town streets. Apple Maps receives the Town area for places and coordinates for walking directions when streets are unavailable. With real roads off, routes use straight lines and Town is unavailable.")
                 }
                 Section("iPhone connection") {
                     NavigationLink { SetupView(model: model) } label: {

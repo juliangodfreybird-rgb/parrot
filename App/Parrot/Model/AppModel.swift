@@ -112,14 +112,14 @@ final class AppModel {
          routePlanner: (any RoutePlanner)? = nil, routePlayer: (any RoutePlaying)? = nil,
          signalEstimator: (any SignalEstimator)? = nil, routeDefaults: UserDefaults = .standard,
          ambientDefaults: UserDefaults? = nil, routeConsent: RoutePlanningConsent? = nil,
-         library: LibraryModel? = nil) {
+         library: LibraryModel? = nil, townCache: TownCache? = nil) {
         self.locationService = locationService
         self.tunnel = tunnel
         self.places = places
         self.library = library ?? LibraryModel(gpx: GPX())
         route = RouteModel(planner: routePlanner, player: routePlayer,
                            signalEstimator: signalEstimator, defaults: routeDefaults, consent: routeConsent)
-        ambient = AmbientModel(defaults: ambientDefaults ?? routeDefaults)
+        ambient = AmbientModel(defaults: ambientDefaults ?? routeDefaults, townCache: townCache)
         lastError = places.loadError
         let library = self.library
         library.canLoad = { [weak self] in self?.canLoadSaved ?? false }

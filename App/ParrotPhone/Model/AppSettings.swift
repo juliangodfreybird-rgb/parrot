@@ -64,15 +64,7 @@ final class AppSettings {
 
     // CLGeocoder is available on the app's iOS 17.4 deployment target.
     static func reverseGeocodeHome(_ coordinate: Coordinate) async -> String? {
-        let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-        let geocoder = CLGeocoder()
-        let started = ContinuousClock.now
-        ParrotLog.write(.network, "Apple reverse geocoding started")
-        let placemark = await ParrotLog.optionalAsync(.network, "Apple reverse geocoding") {
-            try await geocoder.reverseGeocodeLocation(location).first
-        }
-        ParrotLog.write(.network, "Apple reverse geocoding result=\(placemark != nil) duration=\(started.duration(to: .now))")
-        guard let placemark else { return nil }
+        guard let placemark = await AppleReverseGeocoding.placemark(at: coordinate) else { return nil }
         return SavedHome.streetAddress(number: placemark.subThoroughfare, street: placemark.thoroughfare,
                                        town: placemark.locality)
     }

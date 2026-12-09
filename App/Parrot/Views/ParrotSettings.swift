@@ -50,6 +50,11 @@ struct ParrotSettings: View {
                 Toggle("Advanced controls", isOn: $route.advancedControls)
             }
 
+            if route.advancedControls, let cache = model.ambient.townCache {
+                TownDownloadsSection(cache: cache, area: model.ambient.townDownloadArea,
+                                     realRoadsAllowed: route.followRealRoads == true)
+            }
+
             Section("Cell towers") {
                 Text("Parrot can use the free OpenCelliD cell-tower map to estimate signal more accurately. Your route is never sent to OpenCelliD — Parrot downloads the towers for a country once and looks everything up on this Mac.")
                     .fixedSize(horizontal: false, vertical: true)

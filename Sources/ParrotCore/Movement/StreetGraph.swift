@@ -213,7 +213,7 @@ struct StreetGraph: Sendable {
     }
 
     func paths(from start: Int, stoppingAt destination: Int? = nil, avoiding excludedEdge: Int? = nil,
-               maximumCost: Double = .infinity) -> Paths {
+               maximumCost: Double = .infinity, within nodes: Set<Int>? = nil) -> Paths {
         var parent: [Int: Int] = [:]
         var costs = [start: 0.0]
         var lengths = [start: 0.0]
@@ -225,6 +225,7 @@ struct StreetGraph: Sendable {
             for id in adjacent[entry.node] where id != excludedEdge {
                 let edge = edges[id]
                 let next = edge.other(than: entry.node)
+                guard nodes?.contains(next) != false else { continue }
                 let candidate = entry.distance + edge.length * edge.walkingCost
                 guard candidate <= maximumCost, candidate < costs[next, default: .infinity] else { continue }
                 costs[next] = candidate

@@ -205,7 +205,7 @@ struct RouteSidebar: View {
             ))
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                Text("To follow real roads and paths, Parrot sends your route points and travel mode to the Valhalla server at valhalla1.openstreetmap.de. It sends the calculated route shape back to the same server for speed limits and traffic controls. OpenStreetMap’s Overpass service receives only the route’s rough area (a box around it) to look up stop signs. Choose straight lines to keep route planning on this Mac.")
+                Text("To follow real roads and paths, Parrot sends your route points and travel mode to the Valhalla server at valhalla1.openstreetmap.de. It sends the calculated route shape back to the same server for speed limits and traffic controls. OpenStreetMap’s Overpass service receives only the route’s rough area (a box around it) to look up stop signs and Town streets. Apple Maps receives the Town area for places and coordinates for walking directions when Town streets are unavailable. Choose straight lines to keep route planning on this Mac.")
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {

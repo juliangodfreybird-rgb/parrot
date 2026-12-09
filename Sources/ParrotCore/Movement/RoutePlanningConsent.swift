@@ -16,7 +16,7 @@ public final class RoutePlanningConsent: Sendable {
             withConsent { true } ?? false
         }
 
-        fileprivate func withConsent<Result: Sendable>(_ body: @Sendable () -> Result) -> Result? {
+        func withConsent<Result: Sendable>(_ body: @Sendable () -> Result) -> Result? {
             consent.state.withLock { state in
                 guard state.allowed, state.generation == generation else { return nil }
                 return body()

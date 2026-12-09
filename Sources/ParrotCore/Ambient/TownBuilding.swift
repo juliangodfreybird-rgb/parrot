@@ -1,6 +1,6 @@
 import Foundation
 
-struct TownBuilding: Sendable {
+struct TownBuilding: Codable, Sendable {
     let id: Int64
     let outline: [Coordinate]
 }
