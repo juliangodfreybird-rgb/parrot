@@ -44,8 +44,7 @@ struct PhoneRootView: View {
     @State private var tab = PhoneTab.teleport
     @State private var panelPosition = PanelPosition.collapsed
     @State private var panelDrag: PanelDrag?
-    @State private var cameraPanelPosition = PanelPosition.collapsed
-    @State private var panelMotionID = UUID()
+    @State private var panelDragCoverage: CGFloat = 0
     #if DEBUG
     @State private var attributionProbe = PanelAttributionProbe()
     #endif
@@ -258,7 +257,7 @@ struct PhoneRootView: View {
 
     private struct PanelDrag {
         let start: CGFloat
-        var coverage: CGFloat
+        let coverage: CGFloat
     }
 
     private func changePanelDrag(translation: CGFloat) {
@@ -267,12 +266,11 @@ struct PhoneRootView: View {
         let limit = min(expandedCoverage, max(collapsedCoverage, raw))
         let excess = raw - limit
         let resisted = excess * 0.35 / (1 + abs(excess) / 100)
-        // Interrupt a settling spring when a new drag takes control.
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            if panelDrag == nil { panelMotionID = UUID() }
-            panelDrag = PanelDrag(start: start, coverage: limit + resisted)
+        let coverage = max(collapsedCoverage, limit + resisted)
+        // Keep the last drag coverage as the origin for the release spring.
+        withTransaction(Transaction(animation: nil)) {
+            panelDragCoverage = coverage
+            panelDrag = PanelDrag(start: start, coverage: coverage)
         }
     }
 
@@ -286,16 +284,9 @@ struct PhoneRootView: View {
     }
 
     private func movePanel(to position: PanelPosition) {
-        let motionID = UUID()
-        panelMotionID = motionID
-        withAnimation(panelSpring, completionCriteria: .removed) {
+        withAnimation(panelSpring) {
             panelPosition = position
             panelDrag = nil
-        } completion: {
-            guard panelMotionID == motionID else { return }
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { cameraPanelPosition = position }
         }
     }
 
@@ -332,7 +323,9 @@ struct PhoneRootView: View {
     private var mapControlCount: Int { showsMapClearButton ? 8 : 7 }
 
     private var mapControlColumnCount: Int {
-        let height = mapHeight - rootInsets.top - max(rootInsets.bottom, panelTarget)
+        // Use the detent so the controls keep their layout during a drag.
+        let controlsCoverage = settledCoveredBottom
+        let height = mapHeight - rootInsets.top - max(rootInsets.bottom, controlsCoverage)
             - Self.mapControlsTopPadding - Self.mapControlsPanelGap
         let stride = Self.mapControlSize + Self.mapControlSpacing
         let fits = Int(((height + Self.mapControlSpacing) / stride).rounded(.down))
@@ -409,7 +402,7 @@ struct PhoneRootView: View {
                      onDrop: dropPin, onFavorite: chooseFavorite, onLaunchLocation: receivedLaunchLocation,
                      onRealLocation: receivedRealLocation,
                      isAwaitingRestoreLocation: isAwaitingRestoreLocation, restoreFallback: restoreFallback,
-                     coveredBottom: cameraCoveredBottom)
+                     coveredBottom: collapsedCoverage)
                 .onMapCameraChange { context in
                     guard mapWidth > 0, context.camera.distance > 0, context.rect.width > 0 else { return }
                     mapCameraDistance = context.camera.distance
@@ -473,8 +466,7 @@ struct PhoneRootView: View {
             GeometryReader { geometry in
                 let bottom = geometry.frame(in: .global).maxY
                 let keyboardClearance = max(0, (viewport?.bottom ?? bottom) - bottom)
-                panel(keyboardClearance: keyboardClearance)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                panel(in: geometry.size, keyboardClearance: keyboardClearance)
             }
             .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
         }
@@ -569,20 +561,25 @@ struct PhoneRootView: View {
             }
     }
 
-    private func panel(keyboardClearance: CGFloat) -> some View {
-        PanelMotion(coverage: panelTarget) { coverage in
+    private func panel(in size: CGSize, keyboardClearance: CGFloat) -> some View {
+        // The drag origin follows the finger, and the offset animates to the selected detent.
+        PanelMotion(coverageOffset: panelTarget - panelDragCoverage) { coverageOffset in
+            let coverage = max(collapsedCoverage, panelDragCoverage + coverageOffset)
             let mix = min(1, max(0, (coverage - collapsedCoverage) / (mediumCoverage - collapsedCoverage)))
             let detailProgress = min(1, mix / 0.35)
             let detailOpacity = detailProgress * detailProgress * (3 - 2 * detailProgress)
             let compact = 1 - mix
-            let isOpen = coverage > collapsedCoverage
-            let sideInset = isOpen ? 8 : Self.collapsedSideInset
-            let bottomInset = isOpen ? 10 : Self.collapsedBottomInset
-            let heightAtCollapsedInset = max(32, collapsedPanelHeight * compact,
-                                             coverage - Self.collapsedBottomInset - keyboardClearance)
-            let height = heightAtCollapsedInset + Self.collapsedBottomInset - bottomInset
-            let tabBottom = Self.collapsedBottomInset + Self.collapsedTabBottomInset - bottomInset
-            let tabSideInset = Self.collapsedSideInset + Self.collapsedTabSideInset - sideInset
+            // Coverage increases as the top rises, so compact is 1 at the collapsed top.
+            let sideInset = 8 + (Self.collapsedSideInset - 8) * compact
+            let bottomInset = 10 + (Self.collapsedBottomInset - 10) * compact
+            let tabBottomGap = Self.collapsedBottomInset + Self.collapsedTabBottomInset
+            let tabBottom = tabBottomGap - bottomInset
+            let compactHeight = Self.collapsedGrabberHeight + PhoneTabBar.collapsedHeight + tabBottom
+            let height = max(32, compactHeight * compact, coverage - keyboardClearance - bottomInset)
+            // Place the surface from one rectangle in viewport coordinates.
+            let panelFrame = CGRect(x: sideInset, y: size.height - bottomInset - height,
+                                    width: max(0, size.width - 2 * sideInset), height: height)
+            let tabSideGap = Self.collapsedSideInset + Self.collapsedTabSideInset
             let detailBottom = (collapsedPanelHeight - Self.collapsedGrabberHeight) * compact
             let collapsedRadius = collapsedPanelHeight / 2
             let shape = RoundedRectangle(cornerRadius: collapsedRadius, style: .continuous) // Same pill corners at every height.
@@ -615,14 +612,7 @@ struct PhoneRootView: View {
             }
             .frame(height: max(grabberHeight, height - detailBottom), alignment: .top)
             .clipped()
-            .frame(height: height, alignment: .top)
-            .overlay(alignment: .bottom) {
-                PhoneTabBar(tab: $tab, selection: tabSelection, glassOpacity: 1, mix: mix)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { tabBarTop = $0 }
-                    .padding(.horizontal, tabSideInset)
-                    .padding(.bottom, tabBottom)
-            }
+            .frame(width: panelFrame.width, height: panelFrame.height, alignment: .top)
             .clipShape(shape)
             .background {
                 if #available(iOS 26, *) {
@@ -644,7 +634,6 @@ struct PhoneRootView: View {
             .modifier(PanelPanGesture(isExpanded: panelPosition == .expanded, grabberHeight: grabberHeight,
                                       move: changePanelDrag, end: endPanelDrag))
             .overlay(alignment: .top) { grabber(height: grabberHeight, mix: mix) }
-            .padding(.horizontal, sideInset)
             #if DEBUG
             .overlay(alignment: .top) {
                 if attributionProbe.enabled {
@@ -654,20 +643,31 @@ struct PhoneRootView: View {
                 }
             }
             #endif
-            .padding(.bottom, bottomInset)
-            .animation(nil, value: isOpen)
-            .onGeometryChange(for: CGFloat.self) { (($0.size.height + keyboardClearance) * 4).rounded() / 4 } action: {
-                measuredPanelCoverage = $0
-            }
+            let attributionHeight = MapAttributionLayout.hostHeight
+            let attributionY = panelFrame.minY - MapAttributionLayout.defaultGap - attributionHeight / 2
+            let actualCoverage = ((size.height - panelFrame.minY + keyboardClearance) * 4).rounded() / 4
 
-            VStack(alignment: .leading, spacing: MapAttributionLayout.defaultGap) {
+            ZStack {
                 attributionHost(coverage: coverage)
-                    .frame(width: MapAttributionLayout.hostWidth, height: MapAttributionLayout.hostHeight)
+                    .frame(width: MapAttributionLayout.hostWidth, height: attributionHeight)
                     .padding(.leading, rootInsets.leading + MapAttributionLayout.leadingInset)
+                    .frame(width: size.width, alignment: .leading)
+                    .position(x: size.width / 2, y: attributionY)
+
                 panelBody
+                    .position(x: panelFrame.midX, y: panelFrame.midY)
+
+                // Anchor the pill to the viewport so the moving surface cannot shift it.
+                PhoneTabBar(tab: $tab, selection: tabSelection, glassOpacity: 1, mix: mix)
+                    .frame(width: max(0, size.width - 2 * tabSideGap))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { tabBarTop = $0 }
+                    .position(x: size.width / 2, y: size.height - tabBottomGap - PhoneTabBar.collapsedHeight / 2)
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .geometryGroup()
+            .frame(width: size.width, height: size.height)
+            .onChange(of: actualCoverage, initial: true) { _, coverage in
+                measuredPanelCoverage = coverage
+            }
         }
     }
 
@@ -1102,19 +1102,14 @@ struct PhoneRootView: View {
 
     private var livePanelCoverage: CGFloat { measuredPanelCoverage ?? panelTarget }
 
-    private var cameraCoveredBottom: CGFloat {
-        MapAttributionLayout.cameraCoverage(coverage(for: cameraPanelPosition), collapsed: collapsedCoverage, medium: mediumCoverage)
-    }
-
     private var settledCoveredBottom: CGFloat { coverage(for: panelPosition) }
 
     private func center(on coordinate: Coordinate, distance: Double = 2_100) {
         currentSpotDeadline = nil
         launchCenterFinished = true
         var target = MKMapPoint(coordinate.mapCoordinate)
-        // With capped camera padding, compensate for the rest of the expanded sheet
-        // when centering a search result in the visible map.
-        let extraCoverage = max(0, settledCoveredBottom - mediumCoverage)
+        // Account for coverage beyond the map's fixed bottom padding when centering explicitly.
+        let extraCoverage = max(0, settledCoveredBottom - collapsedCoverage)
         if extraCoverage > 0, let mapScalePerCameraMeter {
             let meters = extraCoverage / 2 * mapScalePerCameraMeter * distance
             target.y += meters * MKMapPointsPerMeterAtLatitude(coordinate.latitude)
@@ -1442,29 +1437,19 @@ extension Color {
     }
 }
 
-/// Interpolate one coverage value so the shape, its contents and its attribution
-/// anchor all use the same geometry during a spring.
+/// Drive panel geometry from the interpolated value without animating child layout again.
 private struct PanelMotion<Content: View>: View, Animatable {
-    nonisolated var coverage: CGFloat
-    private let target: CGFloat
+    nonisolated var animatableData: CGFloat
     let content: (CGFloat) -> Content
 
-    init(coverage: CGFloat, @ViewBuilder content: @escaping (CGFloat) -> Content) {
-        self.coverage = coverage
-        target = coverage
+    init(coverageOffset: CGFloat, @ViewBuilder content: @escaping (CGFloat) -> Content) {
+        animatableData = coverageOffset
         self.content = content
     }
 
-    nonisolated var animatableData: CGFloat {
-        get { coverage }
-        set { coverage = newValue }
-    }
-
     var body: some View {
-        content(coverage)
-            .transaction {
-                if coverage != target { $0.animation = nil }
-            }
+        content(animatableData)
+            .transaction(value: animatableData) { $0.animation = nil }
     }
 }
 
