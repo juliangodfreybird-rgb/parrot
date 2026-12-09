@@ -21,8 +21,6 @@ struct PhoneMap: View {
     let restoreFallback: (restoredAt: Date, coordinate: Coordinate?)?
     /// Bottom padding used by MapKit to center the camera.
     let coveredBottom: CGFloat
-    let attributionCoverage: CGFloat?
-    @Binding var positionsMapAttribution: Bool
 
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(TutorialPolicy.seenKey) private var hasSeenTutorial = false
@@ -143,11 +141,6 @@ struct PhoneMap: View {
             .mapStyle(.standard(elevation: .flat))
             .mapControls {}
             .safeAreaPadding(.bottom, coveredBottom)
-            .background {
-                MapAttributionPlacement(coverage: attributionCoverage, isAvailable: $positionsMapAttribution)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
             .simultaneousGesture(SpatialTapGesture().onEnded { tap in
                 for place in favorites {
                     guard let point = proxy.convert(place.coordinate.mapCoordinate, to: .local),

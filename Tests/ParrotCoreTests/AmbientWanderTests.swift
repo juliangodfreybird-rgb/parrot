@@ -291,6 +291,27 @@ struct AmbientWanderTests {
         #expect(graph.edges.allSatisfy { $0.drawn })
     }
 
+    @Test(arguments: [false, true])
+    func parkWalkerTurnsOntoAnotherPathAtAJunction(endpointJoin: Bool) throws {
+        let start = wanderPoint(-75, 0)
+        let branch = endpointJoin
+            ? [wanderCenter, wanderPoint(0, 80)]
+            : [wanderPoint(-40, -40 * sqrt(3)), wanderPoint(40, 40 * sqrt(3))]
+        let area = WanderArea(center: start, radiusMeters: 300,
+                              style: .park(paths: [[start, wanderPoint(75, 0)], branch]))
+        let source = try WanderSource(area: area, settings: .init(), seed: 18, start: wanderStart)
+        #expect(MovementGeodesy.distance(from: start, to: source.advance(by: 0).onPath) < 0.01)
+        var turned = false
+        for _ in 0..<450 {
+            let sample = source.advance(by: 1)
+            if abs(WanderPlane(origin: wanderCenter).point(sample.onPath).y) > 10 {
+                turned = true
+                break
+            }
+        }
+        #expect(turned)
+    }
+
     @Test func parkSplitsASelfCrossingIntoAJunction() throws {
         let loop = [wanderPoint(-60, 0), wanderPoint(60, 0), wanderPoint(60, 80),
                     wanderPoint(0, 80), wanderPoint(0, -60)]

@@ -750,7 +750,7 @@ import Testing
         #expect(ambient.canCloseParkLoop)
         #expect(ambient.wanderClick(point(6, 8)))
         let path = ambient.parkPaths[0]
-        #expect(path.count == 5)
+        #expect(path.count > 5)
         #expect(path.last == path.first)
         #expect(!ambient.canFinishParkPath)
         #expect(AmbientModel(defaults: defaults).parkPaths == [path])
@@ -836,16 +836,38 @@ import Testing
         #expect(!ambient.canFinishParkPath)
     }
 
-    @Test func parkPathMayCrossAnotherPathOnce() {
+    @Test(arguments: [60.0, 41.0, 40.0, 30.0])
+    func parkCrossingRequiresMoreThanFortyDegrees(angle: Double) {
         let ambient = AmbientModel(defaults: MemoryDefaults())
         ambient.wanderStyle = .park
-        drawFinishedParkPath([parkPin(-40, 0), parkPin(40, 0)], in: ambient)
+        // Exercise an interior crossing both on a drawn vertex and between vertices.
+        let base = angle == 41 ? [parkPin(-100, 0), parkPin(0, 0), parkPin(100, 0)] :
+            [parkPin(-100, 0), parkPin(100, 0)]
+        drawFinishedParkPath(base, in: ambient)
 
-        let start = parkPin(0, -30)
-        #expect(ambient.wanderClick(start))
-        #expect(ambient.wanderClick(parkPin(0, 30)))
-        #expect(ambient.parkPaths.last?.count == 2)
-        #expect(ambient.wanderEditMessage == nil)
+        let radians = angle * .pi / 180
+        let east = 70 * cos(radians), north = 70 * sin(radians)
+        #expect(ambient.wanderClick(parkPin(-east, -north)))
+        #expect(ambient.wanderClick(parkPin(east, north)) == (angle > 40))
+        #expect(ambient.wanderEditMessage == (angle > 40 ? nil :
+            "Cross at a wider angle — paths must meet at more than 40 degrees."))
+    }
+
+    @Test(arguments: [90.0, 41.0, 35.0])
+    func parkEndpointJoinRequiresMoreThanFortyDegrees(angle: Double) throws {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderStyle = .park
+        drawFinishedParkPath([parkPin(-100, 0), parkPin(100, 0)], in: ambient)
+
+        let radians = angle * .pi / 180
+        #expect(ambient.wanderClick(parkPin(70 * cos(radians), 70 * sin(radians))))
+        #expect(ambient.wanderClick(parkPin(0, 8)) == (angle > 40))
+        #expect(ambient.wanderEditMessage == (angle > 40 ? nil :
+            "Cross at a wider angle — paths must meet at more than 40 degrees."))
+        if angle > 40 {
+            let endpoint = try #require(ambient.parkPaths.last?.last)
+            #expect(AmbientGeometry.meters(from: endpoint, to: parkPin(0, 0).coordinate) < 0.001)
+        }
     }
 
     @Test func parkCrossingsMustBeFortyMetresApartAlongAPath() {
@@ -921,6 +943,49 @@ import Testing
         #expect(reloaded.wanderClick(replacement))
         reloaded.finishParkPath()
         #expect(reloaded.parkPaths.last == [otherStart.coordinate, replacement.coordinate])
+    }
+
+    @Test func finishingParkPathRoundsFreeCornersAndKeepsJunctionsFixed() throws {
+        let defaults = MemoryDefaults()
+        let ambient = AmbientModel(defaults: defaults)
+        ambient.wanderStyle = .park
+        drawFinishedParkPath([parkPin(-100, 0), parkPin(100, 0)], in: ambient)
+        for point in [parkPin(-70, 30), parkPin(20, 30), parkPin(20, 7)] {
+            #expect(ambient.wanderClick(point))
+        }
+        let original = try #require(ambient.parkPaths.last)
+        ambient.finishParkPath()
+        let rounded = try #require(ambient.parkPaths.last)
+        #expect(rounded.count == 4)
+        #expect(rounded.first == original.first)
+        #expect(rounded.last == original.last)
+        #expect(!rounded.contains(original[1]))
+
+        let reloaded = AmbientModel(defaults: defaults)
+        #expect(reloaded.parkPaths == ambient.parkPaths)
+        #expect(reloaded.parkPathWarning == nil)
+        let graph = try ParkStreetGraph.build(paths: reloaded.parkPaths, near: reloaded.parkPaths[0][0])
+        let snappedEnd = try #require(rounded.last)
+        let junction = try #require(graph.nearestNode(to: snappedEnd))
+        #expect(graph.adjacent[junction].count == 3)
+    }
+
+    @Test func finishingParkPathSkipsACornerIfRoundingWouldMoveACrossing() throws {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderStyle = .park
+        let protectedCorner = parkPin(0, 0)
+        for point in [parkPin(-100, 0), protectedCorner, parkPin(0, 130), parkPin(120, 130),
+                      parkPin(120, -110), parkPin(80, -83), parkPin(-83, 80)] {
+            try #require(ambient.wanderClick(point))
+        }
+        ambient.finishParkPath()
+        let path = try #require(ambient.parkPaths.last)
+        #expect(path.contains(protectedCorner.coordinate))
+        #expect(path.count > 7) // The other corners can still round.
+        let graph = try ParkStreetGraph.build(paths: [path], near: path[0])
+        let junction = try #require(graph.nearestNode(to: parkPin(-3, 0).coordinate))
+        #expect(graph.adjacent[junction].count == 4)
+        #expect(AmbientGeometry.meters(from: graph.nodes[junction], to: parkPin(-3, 0).coordinate) < 0.01)
     }
 
     @Test func parkPathCannotBacktrackOrApproachItsOwnNonAdjacentSegment() {

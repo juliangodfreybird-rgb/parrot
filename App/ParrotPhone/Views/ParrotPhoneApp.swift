@@ -8,12 +8,18 @@ struct ParrotPhoneApp: App {
     init() {
         ParrotLog.write(.ui, "Launch: \(DiagnosticsExport.deviceHeader)")
         let environment = ProcessInfo.processInfo.environment
+        #if DEBUG
         let demo = environment["PARROT_DEMO"] == "1"
+        let locator: any OneShotLocator = demo ? DemoLocator() : CoreLocationOneShot()
+        #else
+        let demo = false
+        let locator = CoreLocationOneShot()
+        #endif
         let settings = AppSettings(defaults: Self.settingsDefaults(demo: demo))
         settings.migrateHomeAddressIfNeeded()
         _session = State(initialValue: PhoneSession(
-            control: Self.makeControl(environment: environment),
-            startSpots: StartSpotStore(locator: demo ? DemoLocator() : CoreLocationOneShot()),
+            control: Self.makeControl(environment: environment, demo: demo),
+            startSpots: StartSpotStore(locator: locator),
             settings: settings,
             // The demo uses the real planner too (still gated by "Use real roads"), so it shows real routes.
             keepAlive: demo ? nil : KeepAlive()
@@ -22,8 +28,7 @@ struct ParrotPhoneApp: App {
 
     static func settingsDefaults(demo: Bool) -> UserDefaults {
         #if DEBUG
-        if demo {
-            let defaults = UserDefaults(suiteName: "app.parrot.demo.\(UUID().uuidString)")!
+        if demo, let defaults = UserDefaults(suiteName: "app.parrot.demo.\(UUID().uuidString)") {
             if ProcessInfo.processInfo.environment["PARROT_DEMO_ADVANCED"] == "1" {
                 defaults.set(true, forKey: "advanced")
             }
@@ -42,12 +47,14 @@ struct ParrotPhoneApp: App {
         return .standard
     }
 
-    @MainActor private static func makeControl(environment: [String: String]) -> any PhoneLocationControl {
+    @MainActor private static func makeControl(environment: [String: String], demo: Bool) -> any PhoneLocationControl {
+        #if DEBUG
         if environment["PARROT_DEMO_DISCONNECTED"] != nil {
             return MockPhoneLocationControl(status: .notConnected)
         }
+        #endif
         #if !targetEnvironment(simulator)
-        if environment["PARROT_DEMO"] == nil && environment["XCTestConfigurationFilePath"] == nil {
+        if !demo && environment["XCTestConfigurationFilePath"] == nil {
             return IDevicePhoneLocationControl(link: DeviceLink(ffi: IDeviceFFI()), loadPairing: {
                 try PairingStore.shared.load()
             }, automaticallyResends: false)
@@ -68,6 +75,8 @@ struct ParrotPhoneApp: App {
     }
 }
 
+#if DEBUG
 @MainActor private final class DemoLocator: OneShotLocator {
     func currentLocation() async -> Coordinate? { Coordinate(latitude: 37.8005, longitude: -122.4587) }
 }
+#endif

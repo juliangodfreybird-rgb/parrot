@@ -83,6 +83,7 @@ targets:
       path: build/ParrotPhone-Info.plist
       properties:
         NSLocalNetworkUsageDescription: Parrot uses the loopback VPN and local network discovery to connect to this iPhone’s developer services.
+        CADisableMinimumFrameDurationOnPhone: true
         NSBonjourServices: [_remotepairing._tcp]
         UIBackgroundModes: [audio, location]
         NSLocationWhenInUseUsageDescription: Parrot shows your real location on the map, uses it to take you home, and uses location updates while faking to help keep the connection open.
@@ -145,6 +146,23 @@ targets:
         SDKROOT: iphoneos
         SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
 
+  ParrotPhoneUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.4"
+    sources:
+      - path: App/ParrotPhoneUITests
+    dependencies:
+      - target: ParrotPhone
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.parrot.ParrotPhoneUITests
+        GENERATE_INFOPLIST_FILE: YES
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+        "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]": YES
+
 schemes:
   ParrotPhone:
     build:
@@ -152,3 +170,9 @@ schemes:
         ParrotPhone: all
     test:
       targets: [ParrotPhoneTests]
+  ParrotPhoneUITests:
+    build:
+      targets:
+        ParrotPhone: all
+    test:
+      targets: [ParrotPhoneUITests]

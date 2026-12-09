@@ -26,6 +26,10 @@ struct WanderTab: View {
             if session.playingAmbient == nil {
                 playbackBar.padding(.horizontal, 18)
             }
+            if let message = ambient.wanderEditMessage, ambient.wanderTool != .setCenter {
+                Text(message).font(.caption).foregroundStyle(ParrotPalette.warning)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 18)
+            }
             List {
                 if session.playingAmbient != nil {
                     Section { playbackBar.phonePlaybackListRow() }
@@ -100,9 +104,6 @@ struct WanderTab: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             Text(toolPrompt).font(.headline).fixedSize(horizontal: false, vertical: true)
-            if let message = ambient.wanderEditMessage, ambient.wanderTool != .setCenter {
-                Text(message).font(.caption).foregroundStyle(ParrotPalette.warning)
-            }
         }
     }
 

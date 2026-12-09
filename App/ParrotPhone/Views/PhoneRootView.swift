@@ -24,9 +24,11 @@ struct PhoneRootView: View {
     let session: PhoneSession
     let search: any PlaceSearching
 
-    private static let grabberClearance: CGFloat = 20
-    private static let playbackSpacing: CGFloat = 12
-    private static let estimatedPlaybackHeaderHeight: CGFloat = 50
+    private static let collapsedGrabberHeight: CGFloat = 14
+    private static let collapsedSideInset: CGFloat = 28
+    private static let collapsedBottomInset: CGFloat = 29
+    private static let collapsedTabSideInset: CGFloat = 13.5
+    private static let collapsedTabBottomInset: CGFloat = 13
     private static let mapAttributionClearance: CGFloat = 28
     private static let expandedMapClearance: CGFloat = 110
     private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
@@ -39,25 +41,28 @@ struct PhoneRootView: View {
     @AppStorage("joystickTurbo") private var joystickTurbo = false
     @Namespace private var tabSelection
     @State private var tab = PhoneTab.teleport
-    @State private var sheetSize = SheetSize.collapsed
-    @State private var measuredCollapsedHeight: CGFloat?
-    @State private var measuredPlaybackHeaderHeight: CGFloat?
-    @State private var calibratedPlaybackHeight: CGFloat?
-    @State private var playbackCalibration: PlaybackGapCalibration?
-    @State private var calibratedIdleHeight: CGFloat?
-    @State private var idleCalibration: IdleGapCalibration?
-    @State private var idleDragMonitor = PlaybackDragMonitor.Attachment()
-    @State private var playbackDragMonitor = PlaybackDragMonitor.Attachment()
-    @State private var attributionCoverage: CGFloat?
-    @State private var positionsMapAttribution = false
-    @State private var measuredSheetHeight: CGFloat?
+    @State private var panelPosition = PanelPosition.collapsed
+    @State private var panelDrag: PanelDrag?
+    @State private var cameraPanelPosition = PanelPosition.collapsed
+    @State private var panelMotionID = UUID()
+    #if DEBUG
+    @State private var attributionProbe = PanelAttributionProbe()
+    #endif
+    @State private var measuredPanelCoverage: CGFloat?
     @State private var routePlaybackButtonsFrame: CGRect?
     @State private var routeListFrame: CGRect?
     @State private var tabBarTop: CGFloat?
-    @State private var showsSheetDetails = false
-    @State private var showsCompactPlayback = true
-    @State private var mapHeight: CGFloat = 800
-    @State private var mapWidth: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var viewport: MapViewport?
+    private var mapHeight: CGFloat { viewport?.size.height ?? 800 }
+    private var mapWidth: CGFloat { viewport?.size.width ?? 0 }
+    private var rootInsets: EdgeInsets { viewport?.insets ?? EdgeInsets() }
+
+    private struct MapViewport: Equatable {
+        let size: CGSize
+        let insets: EdgeInsets
+        let bottom: CGFloat
+    }
     @State private var mapScalePerCameraMeter: Double?
     @State private var mapCameraDistance: Double?
     private var lastRealFix: RestoreMapCenter.Fix? { session.lastRealFix }
@@ -65,10 +70,8 @@ struct PhoneRootView: View {
     @State private var restoreCenter: RestoreMapCenter?
     @State private var restoreCommandPending = false
     @State private var restoreFallback: (restoredAt: Date, coordinate: Coordinate?)?
-    @State private var rootInsets = EdgeInsets()
     @State private var searchShowingResults = false
     @State private var searchReset = 0
-    @State private var panelPresented = false
     @State private var modal: Modal?
     @State private var tutorialPresentation: Bool?
     private let pairingStore = PairingStore.shared
@@ -89,7 +92,7 @@ struct PhoneRootView: View {
     @State private var ambient = AmbientModel()
     @State private var routeDraft: PhoneRouteDraft
 
-    private enum SheetSize {
+    private enum PanelPosition: CaseIterable {
         case collapsed, medium, expanded
     }
 
@@ -116,7 +119,11 @@ struct PhoneRootView: View {
         _camera = State(initialValue: Self.launchRegion(at: target))
         _launchCenterFinished = State(initialValue: !Self.allowsLaunchCenter || target != nil)
         #if DEBUG
-        if ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1" {
+        if environment["PARROT_DEMO"] == "1" {
+            if ["park", "park-reject"].contains(environment["PARROT_DEMO_TAB"] ?? ""),
+               let demoDefaults = UserDefaults(suiteName: "ParrotParkDemo") {
+                _ambient = State(initialValue: AmbientModel(defaults: demoDefaults))
+            }
             _places = State(initialValue: PlacesStore(file: URL.temporaryDirectory
                 .appending(path: "ParrotDemo-\(UUID())", directoryHint: .isDirectory).appending(path: "places.json")))
             return
@@ -208,87 +215,103 @@ struct PhoneRootView: View {
         if case let .house(area)? = session.playingAmbient { return area }
         return tab == .house ? draftHouse : nil
     }
-    private var collapsedTopPadding: CGFloat {
-        Self.grabberClearance + (session.hasPlayback ? Self.playbackSpacing : PhoneTabBar.edgeGap)
-    }
-    private var collapsedContentHeight: CGFloat {
-        let baseHeight = collapsedTopPadding + PhoneTabBar.bottomClearance
-        if session.hasPlayback {
-            let headerHeight = measuredPlaybackHeaderHeight ?? Self.estimatedPlaybackHeaderHeight
-            return baseHeight + headerHeight + Self.playbackSpacing
-        }
-        return measuredCollapsedHeight ?? baseHeight
-    }
-    private static let debugCollapsedAdjust: CGFloat = {
-        #if DEBUG
-        guard let rawValue = ProcessInfo.processInfo.environment["PARROT_DEBUG_COLLAPSED_ADJUST"],
-              let points = Double(rawValue), points.isFinite else { return 0 }
-        return CGFloat(points)
-        #else
-        return 0
-        #endif
-    }()
-
-    private var smallHeight: CGFloat {
-        if session.hasPlayback, let calibratedPlaybackHeight { return calibratedPlaybackHeight }
-        if !session.hasPlayback, let calibratedIdleHeight { return calibratedIdleHeight }
-        // Idle starts from the measured content height; the idle self-calibration refines it.
-        let height = collapsedContentHeight - rootInsets.bottom
-        return max(1, height + Self.debugCollapsedAdjust)
-    }
-    private var small: PresentationDetent { .height(smallHeight) }
-    private var mediumHeight: CGFloat {
-        max(smallHeight + 1, (mapHeight / 2).rounded() - rootInsets.bottom)
-    }
-    private var expandedHeight: CGFloat {
-        max(mediumHeight + 1, mapHeight - rootInsets.top - rootInsets.bottom - Self.expandedMapClearance)
-    }
-    private var expanded: PresentationDetent { .height(expandedHeight) }
-    private nonisolated static func detailOpacity(height: CGFloat, collapsed: CGFloat, medium: CGFloat) -> Double {
-        let travel = max(1, 0.35 * (medium - collapsed))
-        let progress = Double(min(1, max(0, (height - collapsed) / travel)))
-        return progress * progress * (3 - 2 * progress)
+    private var collapsedPanelHeight: CGFloat {
+        Self.collapsedGrabberHeight + PhoneTabBar.collapsedHeight + Self.collapsedTabBottomInset
     }
 
-    private nonisolated static func compactPlaybackOpacity(height: CGFloat, collapsed: CGFloat, medium: CGFloat) -> Double {
-        let fadeStart = collapsed + 4
-        let progress = Double(max(0, (height - fadeStart) / max(1, medium - fadeStart)))
-        return max(0, 1 - 2 * progress)
+    private var collapsedCoverage: CGFloat {
+        collapsedPanelHeight + Self.collapsedBottomInset
     }
 
-    private var selectedDetent: Binding<PresentationDetent> {
-        Binding {
-            switch sheetSize {
-            case .collapsed: small
-            case .medium: .medium
-            case .expanded: expanded
-            }
-        } set: { detent in
-            switch detent {
-            case small: sheetSize = .collapsed
-            case .medium: sheetSize = .medium
-            case expanded: sheetSize = .expanded
-            default: break
-            }
+    private var mediumCoverage: CGFloat {
+        max(collapsedCoverage + 1, (mapHeight / 2).rounded())
+    }
+
+    private var expandedCoverage: CGFloat {
+        max(mediumCoverage + 1, mapHeight - rootInsets.top - Self.expandedMapClearance)
+    }
+
+    private func coverage(for position: PanelPosition) -> CGFloat {
+        switch position {
+        case .collapsed: collapsedCoverage
+        case .medium: mediumCoverage
+        case .expanded: expandedCoverage
         }
     }
-    private var isCompact: Bool { sheetSize == .collapsed }
+
+    @GestureState private var grabberDragging = false
+
+    private var isCompact: Bool { panelPosition == .collapsed }
+    private var panelTarget: CGFloat { panelDrag?.coverage ?? settledCoveredBottom }
+    private var panelSpring: Animation? {
+        reduceMotion ? nil : .interactiveSpring(response: 0.35, dampingFraction: 0.85)
+    }
+
+    private struct PanelDrag {
+        let start: CGFloat
+        var coverage: CGFloat
+    }
+
+    private func changePanelDrag(translation: CGFloat) {
+        let start = panelDrag?.start ?? measuredPanelCoverage ?? settledCoveredBottom
+        let raw = start - translation
+        let limit = min(expandedCoverage, max(collapsedCoverage, raw))
+        let excess = raw - limit
+        let resisted = excess * 0.35 / (1 + abs(excess) / 100)
+        // Interrupt a settling spring when a new drag takes control.
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if panelDrag == nil { panelMotionID = UUID() }
+            panelDrag = PanelDrag(start: start, coverage: limit + resisted)
+        }
+    }
+
+    private func endPanelDrag(projectedTranslation: CGFloat?) {
+        guard let drag = panelDrag else { return }
+        let projection = projectedTranslation.map { drag.start - $0 } ?? settledCoveredBottom
+        let destination = PanelPosition.allCases.min {
+            abs(coverage(for: $0) - projection) < abs(coverage(for: $1) - projection)
+        } ?? panelPosition
+        movePanel(to: destination)
+    }
+
+    private func movePanel(to position: PanelPosition) {
+        let motionID = UUID()
+        panelMotionID = motionID
+        withAnimation(panelSpring, completionCriteria: .removed) {
+            panelPosition = position
+            panelDrag = nil
+        } completion: {
+            guard panelMotionID == motionID else { return }
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { cameraPanelPosition = position }
+        }
+    }
+
+    private func cyclePanel() {
+        switch panelPosition {
+        case .collapsed: movePanel(to: .medium)
+        case .medium: movePanel(to: .expanded)
+        case .expanded: movePanel(to: .collapsed)
+        }
+    }
 
     private var joystickInputActive: Bool {
         joystickRendered && modal == nil && scenePhase != .background
     }
 
     private var joystickCoveredBottom: CGFloat {
-        guard panelPresented else { return 0 }
-        let coverage = max(cameraCoveredBottom, measuredSheetHeight ?? settledCoveredBottom)
-        return sheetSize == .expanded ? max(coverage, settledCoveredBottom) : coverage
+        max(MapAttributionLayout.cameraCoverage(livePanelCoverage, collapsed: collapsedCoverage,
+                                                medium: mediumCoverage), livePanelCoverage)
     }
 
     // Includes the top padding for the controls: each 46 pt button gets 8 pt of spacing.
     private var verticalControlsHeight: CGFloat { pin == nil ? 324 : 378 }
 
     private var usesHorizontalMapControls: Bool {
-        sheetSize == .expanded || (pin != nil &&
+        panelPosition == .expanded || (pin != nil &&
             mapHeight - rootInsets.top - max(joystickCoveredBottom, settledCoveredBottom) < verticalControlsHeight + 6)
     }
 
@@ -302,7 +325,7 @@ struct PhoneRootView: View {
     private var joystickBottomClearance: CGFloat {
         let sheetClearance = max(rootInsets.bottom, joystickCoveredBottom) + joystickBottomMargin
         // Leave space for the attribution above the current sheet edge.
-        let attributionClearance = max(rootInsets.bottom, liveAttributionCoverage) + Self.mapAttributionClearance
+        let attributionClearance = max(rootInsets.bottom, livePanelCoverage) + Self.mapAttributionClearance
         return max(sheetClearance, attributionClearance)
     }
 
@@ -342,9 +365,7 @@ struct PhoneRootView: View {
                      onDrop: dropPin, onFavorite: chooseFavorite, onLaunchLocation: receivedLaunchLocation,
                      onRealLocation: receivedRealLocation,
                      isAwaitingRestoreLocation: isAwaitingRestoreLocation, restoreFallback: restoreFallback,
-                     coveredBottom: positionsMapAttribution ? cameraCoveredBottom : liveAttributionCoverage,
-                     attributionCoverage: panelPresented ? liveAttributionCoverage : nil,
-                     positionsMapAttribution: $positionsMapAttribution)
+                     coveredBottom: cameraCoveredBottom)
                 .onMapCameraChange { context in
                     guard mapWidth > 0, context.camera.distance > 0, context.rect.width > 0 else { return }
                     mapCameraDistance = context.camera.distance
@@ -352,12 +373,6 @@ struct PhoneRootView: View {
                     mapScalePerCameraMeter = context.rect.width * metersPerMapPoint / (mapWidth * context.camera.distance)
                 }
                 .ignoresSafeArea()
-                .onGeometryChange(for: CGSize.self) { geometry in
-                    CGSize(width: geometry.size.width.rounded(), height: geometry.size.height.rounded())
-                } action: { size in
-                    mapWidth = size.width
-                    mapHeight = size.height
-                }
         }
     }
 
@@ -399,6 +414,47 @@ struct PhoneRootView: View {
     }
 
     var body: some View {
+        ZStack {
+            mapLayer
+                .onGeometryChange(for: MapViewport.self) { geometry in
+                    let insets = geometry.safeAreaInsets
+                    return MapViewport(
+                        size: CGSize(width: geometry.size.width + insets.leading + insets.trailing,
+                                     height: geometry.size.height + insets.top + insets.bottom),
+                        insets: insets,
+                        bottom: geometry.frame(in: .global).maxY + insets.bottom
+                    )
+                } action: { viewport = $0 }
+                .ignoresSafeArea(.keyboard, edges: .bottom)
+            GeometryReader { geometry in
+                let bottom = geometry.frame(in: .global).maxY
+                let keyboardClearance = max(0, (viewport?.bottom ?? bottom) - bottom)
+                panel(keyboardClearance: keyboardClearance)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
+            .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
+        }
+        .overlay(alignment: .top) { installerPairingConfirmation }
+        .showsTutorialOnFirstLaunch { tutorialPresentation = $0 }
+        .alert("The Mac sent a new pairing file. Use it?", isPresented: installerPairingPrompt) {
+            Button("Use") { pairingStore.resolveInstallerPairing(use: true) }
+            Button("Keep current", role: .cancel) { pairingStore.resolveInstallerPairing(use: false) }
+        }
+        .sheet(item: $modal, onDismiss: session.cancelGoHomeDialog) { modal in
+            switch modal {
+            case .settings: SettingsView(model: session, settings: session.settings)
+            case .setup: NavigationStack { SetupView(model: session, showsDone: true) }
+            case .routeHome:
+                HomeSetupSheet(session: session, settings: session.settings, search: search,
+                               onSaved: addSavedHomeAsStop)
+            case .goHome:
+                GoHomeConfirmation(session: session)
+                    .presentationDetents([.medium, .large])
+            }
+        }
+    }
+
+    private var mapLayer: some View {
         launchMap
             .task(id: restoreCenter) { [request = restoreCenter] in
                 guard let request else { return }
@@ -412,33 +468,6 @@ struct PhoneRootView: View {
                 mapControls.padding(.top, 8).padding(.trailing, usesHorizontalMapControls ? 8 : 16)
             }
             .sensoryFeedback(.impact, trigger: pinHaptic)
-            .sheet(isPresented: $panelPresented) {
-                sheetWithBackground
-                    .presentationDetents([small, .medium, expanded], selection: selectedDetent)
-                    .presentationDragIndicator(.visible)
-                    .presentationContentInteraction(.scrolls)
-                    .presentationBackgroundInteraction(.enabled(upThrough: expanded))
-                    .interactiveDismissDisabled()
-                    // Presented from inside the always-open panel: a cover on the root would be blocked by it.
-                    .overlay(alignment: .top) { installerPairingConfirmation }
-                    .showsTutorialOnFirstLaunch { tutorialPresentation = $0 }
-                    .alert("The Mac sent a new pairing file. Use it?", isPresented: installerPairingPrompt) {
-                        Button("Use") { pairingStore.resolveInstallerPairing(use: true) }
-                        Button("Keep current", role: .cancel) { pairingStore.resolveInstallerPairing(use: false) }
-                    }
-                    .sheet(item: $modal, onDismiss: session.cancelGoHomeDialog) { modal in
-                        switch modal {
-                        case .settings: SettingsView(model: session, settings: session.settings)
-                        case .setup: NavigationStack { SetupView(model: session, showsDone: true) }
-                        case .routeHome:
-                            HomeSetupSheet(session: session, settings: session.settings, search: search,
-                                           onSaved: addSavedHomeAsStop)
-                        case .goHome:
-                            GoHomeConfirmation(session: session)
-                                .presentationDetents([.medium, .large])
-                        }
-                    }
-            }
             .onChange(of: joystickTurbo, initial: true) { _, enabled in
                 session.joystickTurbo = enabled
             }
@@ -477,18 +506,8 @@ struct PhoneRootView: View {
             }
             // Watched here (not in RouteTab) so a change made from any tab re-plans the draft.
             .onChange(of: session.settings.realRoadsChoice) { _, _ in routeDraft.replan() }
-            .onChange(of: isCompact) { _, compact in
-                if !compact {
-                    playbackCalibration?.settled = false
-                    idleCalibration?.settled = false
-                }
-            }
             .onChange(of: session.hasPlayback) { _, playing in
-                if !playing {
-                    library.reportLoad(nil)
-                    calibratedPlaybackHeight = nil
-                    playbackCalibration = nil
-                }
+                if !playing { library.reportLoad(nil) }
             }
             .onOpenURL { url in
                 guard url.isFileURL else { return }
@@ -501,288 +520,144 @@ struct PhoneRootView: View {
             .task {
                 await configureDemo()
                 if typeSize.isAccessibilitySize { expandDetails() }
-                panelPresented = true
             }
-            // Observe the root proposal outside the map's coverage padding.
-            .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets in
-                rootInsets = insets
-            }
-            .ignoresSafeArea(.keyboard, edges: .bottom)
     }
 
-    @ViewBuilder private var sheetWithBackground: some View {
-        if #available(iOS 26, *) {
-            // The default sheet turns opaque at full height.
-            sheet.presentationBackground {
-                Color.clear
-                    .glassEffect(.regular, in: Rectangle())
-                    .opacity(0.83)
-                    .ignoresSafeArea()
-            }
-        } else {
-            sheet.presentationBackground(.thinMaterial)
-        }
-    }
+    private func panel(keyboardClearance: CGFloat) -> some View {
+        PanelMotion(coverage: panelTarget) { coverage in
+            let mix = min(1, max(0, (coverage - collapsedCoverage) / (mediumCoverage - collapsedCoverage)))
+            let detailProgress = min(1, mix / 0.35)
+            let detailOpacity = detailProgress * detailProgress * (3 - 2 * detailProgress)
+            let compact = 1 - mix
+            let inset = Self.collapsedBottomInset * compact
+            let height = max(32, collapsedPanelHeight * compact, coverage - inset - keyboardClearance)
+            let tabBottom = Self.collapsedTabBottomInset * compact
+                + max(PhoneTabBar.edgeGap, rootInsets.bottom - keyboardClearance) * mix
+            let tabSideInset = Self.collapsedTabSideInset * compact + PhoneTabBar.edgeGap * mix
+            let detailBottom = (collapsedPanelHeight - Self.collapsedGrabberHeight) * compact
+            let collapsedRadius = collapsedPanelHeight / 2
+            let shape = RoundedRectangle(cornerRadius: collapsedRadius * compact + 28 * mix, style: .continuous)
+            let grabberHeight = Self.collapsedGrabberHeight * compact + 22 * mix
 
-    private var sheet: some View {
-        // This layout includes the bottom safe area outside the detent height.
-        let collapsedDetent = smallHeight
-        let collapsed = collapsedDetent + rootInsets.bottom
-        let medium = cameraCoverageLimit
-        let settled = settledCoveredBottom
-        let tracksJoystick = joystickVisible
-        let rootWidth = mapWidth
-        let playbackHeaderHeight = measuredPlaybackHeaderHeight
-        let bottomInset = rootInsets.bottom
-        let sheetSpace = "PhoneRootView.sheet"
-
-        return Color.clear
-            .overlay(alignment: .top) {
+            let panelBody = VStack(spacing: 0) {
+                Color.clear.frame(height: grabberHeight)
                 VStack(spacing: 0) {
                     header
                         .padding(.horizontal, 16)
-                        .padding(.top, 22)
                         .padding(.bottom, 12)
 
                     PlaceSearchPanel(search: search, prompt: searchPrompt, onChoose: chooseSearchResult,
-                                     currentLocation: currentLocationSource, home: homeRowSource, onFocus: expandDetails, isCompact: isCompact,
-                                     showsSheetDetails: showsSheetDetails, isShowingResults: $searchShowingResults)
+                                     currentLocation: currentLocationSource, home: homeRowSource,
+                                     onFocus: { movePanel(to: .expanded) }, isCompact: isCompact,
+                                     showsSheetDetails: detailOpacity > 0.01,
+                                     isAtSearchHeight: panelPosition == .expanded,
+                                     isShowingResults: $searchShowingResults)
                         .id("\(tab.rawValue)-\(searchReset)")
                         .padding(.bottom, searchShowingResults ? 0 : 14)
 
                     if !searchShowingResults { tabContent }
                 }
-                .allowsHitTesting(showsSheetDetails)
-                .accessibilityHidden(!showsSheetDetails)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .environment(\.phoneTabBarClearance, max(0, PhoneTabBar.height(at: mix) + tabBottom - detailBottom))
+                .opacity(detailOpacity)
+                .allowsHitTesting(detailOpacity > 0.01)
+                .accessibilityHidden(detailOpacity <= 0.01)
             }
-            .visualEffect { content, geometry in
-                content.opacity(Self.detailOpacity(height: geometry.size.height, collapsed: collapsed, medium: medium))
-            }
+            .frame(height: max(grabberHeight, height - detailBottom), alignment: .top)
             .clipped()
+            .frame(height: height, alignment: .top)
             .overlay(alignment: .bottom) {
-                VStack(spacing: Self.playbackSpacing) {
-                    if session.hasPlayback {
-                        statusHeader(showsPlaybackButtons: true, measuresPlaybackButtons: isCompact)
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                measuredPlaybackHeaderHeight = PlaybackGapSample.quarterPoint(height)
-                            }
-                            .padding(.horizontal, PhoneTabBar.edgeGap)
-                            .visualEffect { content, geometry in
-                                let height = geometry.bounds(of: .named(sheetSpace))?.height ?? collapsed
-                                return content.opacity(Self.compactPlaybackOpacity(height: height, collapsed: collapsed, medium: medium))
-                            }
-                            .allowsHitTesting(showsCompactPlayback)
-                            .accessibilityHidden(!showsCompactPlayback)
-                    }
+                PhoneTabBar(tab: $tab, selection: tabSelection, glassOpacity: 1, mix: mix)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { tabBarTop = $0 }
+                    .padding(.horizontal, tabSideInset)
+                    .padding(.bottom, tabBottom)
+            }
+            .clipShape(shape)
+            .background {
+                if #available(iOS 26, *) {
+                    Color.clear.glassEffect(.regular, in: shape)
+                        .opacity(1 - 0.17 * mix)
+                        .overlay { shape.fill(Color.white.opacity(0.12 * compact)) }
+                } else {
+                    shape.fill(.thinMaterial)
+                }
+            }
+            .overlay {
+                shape.strokeBorder(Color.primary.opacity(0.10 * (1 - mix)), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.23 * compact + 0.12 * mix),
+                    radius: 24 * compact + 8 * mix, y: 3)
+            .contentShape(shape)
+            .modifier(PanelPanGesture(isExpanded: panelPosition == .expanded, grabberHeight: grabberHeight,
+                                      move: changePanelDrag, end: endPanelDrag))
+            .overlay(alignment: .top) { grabber(height: grabberHeight, mix: mix) }
+            .padding(.horizontal, Self.collapsedSideInset * compact)
+            #if DEBUG
+            .overlay(alignment: .top) {
+                if attributionProbe.enabled {
+                    PanelAttributionProbe.Marker(probe: attributionProbe)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            #endif
+            .padding(.bottom, inset)
+            .onGeometryChange(for: CGFloat.self) { (($0.size.height + keyboardClearance) * 4).rounded() / 4 } action: {
+                measuredPanelCoverage = $0
+            }
 
-                    PhoneTabBar(tab: $tab, selection: tabSelection)
-                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { top in
-                            tabBarTop = top
-                        }
-                        .anchorPreference(key: PlaybackGapAnchors.self, value: .bounds) { bounds in
-                            PlaybackGapAnchors(capsule: bounds)
-                        }
-                        .padding([.horizontal, .bottom], PhoneTabBar.edgeGap)
-                        .background {
-                            if #unavailable(iOS 26) {
-                                let background = Color(uiColor: .systemGroupedBackground).opacity(0.83)
-                                LinearGradient(stops: [
-                                    .init(color: background.opacity(0), location: 0),
-                                    .init(color: background, location: 0.25),
-                                    .init(color: background, location: 1)
-                                ], startPoint: .top, endPoint: .bottom)
-                                .visualEffect { content, geometry in
-                                    let height = geometry.bounds(of: .named(sheetSpace))?.height ?? collapsed
-                                    return content.opacity(Self.detailOpacity(height: height, collapsed: collapsed, medium: medium))
-                                }
-                                .allowsHitTesting(false)
-                            }
-                        }
-                }
-                .padding(.top, collapsedTopPadding)
-                .fixedSize(horizontal: false, vertical: true)
-                // The fixed-size stack measures its content independently of the current detent.
-                .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
-                    if !session.hasPlayback { measuredCollapsedHeight = height }
-                }
+            VStack(alignment: .leading, spacing: MapAttributionLayout.defaultGap) {
+                attributionHost(coverage: coverage)
+                    .frame(width: MapAttributionLayout.hostWidth, height: MapAttributionLayout.hostHeight)
+                    .padding(.leading, rootInsets.leading + MapAttributionLayout.leadingInset)
+                panelBody
             }
-            .overlayPreferenceValue(PlaybackGapAnchors.self) { anchors in
-                if isCompact, session.hasPlayback, let buttons = anchors.buttons, let capsule = anchors.capsule {
-                    GeometryReader { geometry in
-                        let buttonFrame = geometry[buttons]
-                        let capsuleFrame = geometry[capsule]
-                        let sample = PlaybackGapSample(
-                            top: buttonFrame.minY,
-                            mid: capsuleFrame.minY - buttonFrame.maxY,
-                            detent: collapsedDetent,
-                            presentedHeight: geometry.size.height,
-                            context: .init(width: rootWidth,
-                                           inset: bottomInset,
-                                           headerHeight: playbackHeaderHeight,
-                                           buttonHeight: PlaybackGapSample.quarterPoint(buttonFrame.height))
-                        )
-                        Color.clear
-                            .background { PlaybackDragMonitor(attachment: playbackDragMonitor) }
-                            .onChange(of: sample.context, initial: true) { _, context in
-                                if playbackCalibration?.context != context {
-                                    playbackCalibration = PlaybackGapCalibration(context: context)
-                                }
-                            }
-                            .task(id: sample) {
-                                // Wait for stable geometry and let a held pan finish, even
-                                // when its release leaves the geometry at the same height.
-                                repeat {
-                                    do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                                    guard !Task.isCancelled else { return }
-                                } while playbackDragMonitor.isDragging
-                                settlePlaybackGap(sample)
-                            }
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-            }
-            .overlayPreferenceValue(PlaybackGapAnchors.self) { anchors in
-                if isCompact, !session.hasPlayback, let capsule = anchors.capsule {
-                    GeometryReader { geometry in
-                        let capsuleFrame = geometry[capsule]
-                        let sample = IdleGapSample(
-                            top: capsuleFrame.minY,
-                            bottom: geometry.size.height - capsuleFrame.maxY,
-                            detent: collapsedDetent,
-                            presentedHeight: geometry.size.height,
-                            context: .init(width: rootWidth, inset: bottomInset,
-                                           contentHeight: measuredCollapsedHeight)
-                        )
-                        Color.clear
-                            .background { PlaybackDragMonitor(attachment: idleDragMonitor) }
-                            .onChange(of: sample.context, initial: true) { _, context in
-                                if idleCalibration?.context != context {
-                                    idleCalibration = IdleGapCalibration(context: context)
-                                }
-                            }
-                            .task(id: sample) {
-                                repeat {
-                                    do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                                    guard !Task.isCancelled else { return }
-                                } while idleDragMonitor.isDragging
-                                settleIdleGap(sample)
-                            }
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-            }
-            .coordinateSpace(.named(sheetSpace))
-            .onGeometryChange(for: Bool.self) { geometry in
-                Self.detailOpacity(height: geometry.size.height, collapsed: collapsed, medium: medium) > 0.01
-            } action: { visible in
-                showsSheetDetails = visible
-            }
-            .onGeometryChange(for: Bool.self) { geometry in
-                Self.compactPlaybackOpacity(height: geometry.size.height, collapsed: collapsed, medium: medium) > 0
-            } action: { visible in
-                showsCompactPlayback = visible
-            }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { coverage in
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    attributionCoverage = coverage
-                }
-            }
-            .onGeometryChange(for: CGFloat?.self) { geometry in
-                guard tracksJoystick else { return nil }
-                // Anchor the steps at the selected detent for exact placement when it settles.
-                let step: CGFloat = 8
-                let steps = ((geometry.size.height - settled) / step).rounded()
-                return settled + steps * step
-            } action: { height in
-                if measuredSheetHeight != height { measuredSheetHeight = height }
-            }
-            .ignoresSafeArea(.container, edges: .bottom)
+            .fixedSize(horizontal: false, vertical: true)
+            .geometryGroup()
+        }
     }
 
-    private func settleIdleGap(_ sample: IdleGapSample) {
-        guard isCompact, !session.hasPlayback, sample.detent == smallHeight,
-              sample.context.width > 0,
-              CollapsedPlaybackDetent.acceptsIdleSample(
-                  requestedHeight: sample.detent,
-                  inset: sample.context.inset,
-                  presentedHeight: sample.presentedHeight,
-                  top: sample.top, bottom: sample.bottom,
-                  isDragging: idleDragMonitor.isDragging
-              ) else { return }
-        var calibration = IdleGapCalibration(context: sample.context)
-        if let previous = idleCalibration, previous.context == sample.context {
-            calibration = previous
-        }
-        guard !calibration.settled else { return }
-
-        // The stack is bottom-aligned, so the detent changes only the top gap.
-        if calibration.corrections < 2,
-           let height = CollapsedPlaybackDetent.idleCorrection(
-               detent: sample.detent, top: sample.top, bottom: sample.bottom, adjustment: Self.debugCollapsedAdjust
-           ) {
-            calibration.corrections += 1
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                idleCalibration = calibration
-                calibratedIdleHeight = height
-            }
-            return
-        }
-
-        calibration.settled = true
-        idleCalibration = calibration
+    private func attributionHost(coverage: CGFloat) -> some View {
         #if DEBUG
-        if ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1" {
-            print(String(format: "PARROT_GAP state=idle top=%.2f bottom=%.2f detent=%.2f inset=%.2f",
-                         Double(sample.top), Double(sample.bottom), Double(sample.detent), Double(sample.context.inset)))
-        }
+        MapAttributionPlacement(probe: attributionProbe, sampleCoverage: coverage, dragging: panelDrag != nil)
+        #else
+        MapAttributionPlacement()
         #endif
     }
 
-    private func settlePlaybackGap(_ sample: PlaybackGapSample) {
-        guard isCompact, session.hasPlayback, sample.detent == smallHeight,
-              sample.context.width > 0,
-              CollapsedPlaybackDetent.acceptsSample(
-                  requestedHeight: sample.detent + sample.context.inset,
-                  presentedHeight: sample.presentedHeight,
-                  top: sample.top, mid: sample.mid,
-                  isDragging: playbackDragMonitor.isDragging
-              ) else { return }
-        var calibration = PlaybackGapCalibration(context: sample.context)
-        if let previous = playbackCalibration, previous.context == sample.context {
-            calibration = previous
+    private func grabber(height: CGFloat, mix: CGFloat) -> some View {
+        Button(action: cyclePanel) {
+            Capsule()
+                .fill(.white.opacity(0.45 * (1 - mix)))
+                .overlay { Capsule().fill(.secondary.opacity(0.55 * mix)) }
+                .frame(width: 52 - 16 * mix, height: 3.5 + 1.5 * mix)
+                .padding(.top, 5 * (1 - mix) + 8.5 * mix)
+                .frame(maxWidth: .infinity)
+                .frame(height: height, alignment: .top)
+                .contentShape(Rectangle())
         }
-        guard !calibration.settled else { return }
-
-        // The stack is bottom-aligned and fixed-height, so the detent changes only the top gap.
-        // Bound corrections even if the system clamps or rounds the requested detent.
-        if calibration.corrections < 2,
-           let height = CollapsedPlaybackDetent.correction(
-               detent: sample.detent, top: sample.top, mid: sample.mid, adjustment: Self.debugCollapsedAdjust
-           ) {
-            calibration.corrections += 1
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                playbackCalibration = calibration
-                calibratedPlaybackHeight = height
+        .buttonStyle(.plain)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                .updating($grabberDragging) { _, dragging, _ in dragging = true }
+                .onChanged { changePanelDrag(translation: $0.translation.height) }
+                .onEnded { endPanelDrag(projectedTranslation: $0.predictedEndTranslation.height) }
+        )
+        .onChange(of: grabberDragging) { _, dragging in
+            if !dragging { endPanelDrag(projectedTranslation: nil) }
+        }
+        .accessibilityLabel("Panel grabber")
+        .accessibilityIdentifier("phone-panel-grabber")
+        .accessibilityValue(panelPosition == .expanded ? "Large" : panelPosition == .medium ? "Medium" : "Collapsed")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: movePanel(to: isCompact ? .medium : .expanded)
+            case .decrement: movePanel(to: panelPosition == .expanded ? .medium : .collapsed)
+            @unknown default: break
             }
-            return
         }
-
-        calibration.settled = true
-        playbackCalibration = calibration
-        #if DEBUG
-        if ProcessInfo.processInfo.environment["PARROT_DEMO"] == "1" {
-            print(String(format: "PARROT_GAP state=playback top=%.2f mid=%.2f detent=%.2f inset=%.2f",
-                         Double(sample.top), Double(sample.mid), Double(sample.detent), Double(sample.context.inset)))
-        }
-        #endif
     }
 
     @ViewBuilder private var tabContent: some View {
@@ -892,7 +767,7 @@ struct PhoneRootView: View {
         }
     }
 
-    private func statusHeader(showsPlaybackButtons: Bool, measuresPlaybackButtons: Bool = false) -> some View {
+    private func statusHeader(showsPlaybackButtons: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "iphone.gen3")
                 .font(.system(size: 16, weight: .semibold))
@@ -914,9 +789,7 @@ struct PhoneRootView: View {
                     .font(.subheadline.weight(.semibold))
             }
             if showsPlaybackButtons {
-                playbackButtons.anchorPreference(key: PlaybackGapAnchors.self, value: .bounds) { bounds in
-                    PlaybackGapAnchors(buttons: measuresPlaybackButtons ? bounds : nil)
-                }
+                playbackButtons
             }
         }
     }
@@ -1112,7 +985,7 @@ struct PhoneRootView: View {
     }
 
     private func expandDetails() {
-        if isCompact { sheetSize = .medium }
+        if isCompact { movePanel(to: .medium) }
     }
 
     private func chooseFavorite(_ place: Place) {
@@ -1126,27 +999,13 @@ struct PhoneRootView: View {
         center(on: place.coordinate)
     }
 
-    private var cameraCoverageLimit: CGFloat { mediumHeight + rootInsets.bottom }
-
-    private var liveAttributionCoverage: CGFloat {
-        guard panelPresented else { return 0 }
-        return attributionCoverage ?? settledCoveredBottom
-    }
+    private var livePanelCoverage: CGFloat { measuredPanelCoverage ?? panelTarget }
 
     private var cameraCoveredBottom: CGFloat {
-        guard panelPresented else { return 0 }
-        return MapAttributionLayout.cameraCoverage(
-            liveAttributionCoverage, collapsed: smallHeight + rootInsets.bottom, medium: cameraCoverageLimit
-        )
+        MapAttributionLayout.cameraCoverage(coverage(for: cameraPanelPosition), collapsed: collapsedCoverage, medium: mediumCoverage)
     }
 
-    private var settledCoveredBottom: CGFloat {
-        guard panelPresented else { return 0 }
-        if isCompact { return smallHeight + rootInsets.bottom }
-        // SwiftUI adds the bottom safe area outside the requested detent height.
-        if sheetSize == .medium { return mediumHeight + rootInsets.bottom }
-        return expandedHeight + rootInsets.bottom
-    }
+    private var settledCoveredBottom: CGFloat { coverage(for: panelPosition) }
 
     private func center(on coordinate: Coordinate, distance: Double = 2_100) {
         currentSpotDeadline = nil
@@ -1154,7 +1013,7 @@ struct PhoneRootView: View {
         var target = MKMapPoint(coordinate.mapCoordinate)
         // With capped camera padding, compensate for the rest of the expanded sheet
         // when centering a search result in the visible map.
-        let extraCoverage = positionsMapAttribution ? max(0, settledCoveredBottom - cameraCoverageLimit) : 0
+        let extraCoverage = max(0, settledCoveredBottom - mediumCoverage)
         if extraCoverage > 0, let mapScalePerCameraMeter {
             let meters = extraCoverage / 2 * mapScalePerCameraMeter * distance
             target.y += meters * MKMapPointsPerMeterAtLatitude(coordinate.latitude)
@@ -1175,6 +1034,10 @@ struct PhoneRootView: View {
         }
         let palace = place("Palace of Fine Arts", 37.8029, -122.4484)
         let presidio = place("Presidio Tunnel Tops", 37.8010, -122.4558)
+        if let demoTab = environment["PARROT_DEMO_TAB"], ["park", "park-reject"].contains(demoTab) {
+            await configureParkDemo(at: presidio.coordinate, reject: demoTab == "park-reject")
+            return
+        }
         let crissy = place("Crissy Field", 37.8062, -122.4660)
         let fort = place("Fort Point", 37.8106, -122.4769)
         try? places.addFavorite(name: palace.name, coordinate: palace.coordinate)
@@ -1185,10 +1048,10 @@ struct PhoneRootView: View {
         pin = palace
         center(on: Coordinate(latitude: 37.7992, longitude: -122.4568), distance: 6_900)
         switch environment["PARROT_DEMO_SCREEN"] {
-        case "medium": sheetSize = .medium
-        case "large": sheetSize = .expanded
+        case "medium": panelPosition = .medium
+        case "large": panelPosition = .expanded
         case "settings":
-            sheetSize = .medium
+            panelPosition = .medium
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1))
                 modal = .settings
@@ -1232,131 +1095,58 @@ struct PhoneRootView: View {
         }
         #endif
     }
-}
+    #if DEBUG
+    private func configureParkDemo(at origin: Coordinate, reject: Bool) async {
+        tab = .wander
+        panelPosition = .medium
+        ambient.clearWander()
+        ambient.wanderStyle = .park
+        ambient.wanderMode = .walk
+        ambient.wanderCenter = origin
+        ambient.setRadius(250)
+        ambient.resetWanderTool()
+        pin = nil
+        center(on: origin, distance: 620)
 
-private struct PlaybackGapAnchors: PreferenceKey {
-    var buttons: Anchor<CGRect>?
-    var capsule: Anchor<CGRect>?
-
-    static var defaultValue: Self { Self() }
-
-    static func reduce(value: inout Self, nextValue: () -> Self) {
-        let next = nextValue()
-        value.buttons = next.buttons ?? value.buttons
-        value.capsule = next.capsule ?? value.capsule
-    }
-}
-
-// Inspect UIKit's existing pans without adding a competing gesture to the sheet.
-private struct PlaybackDragMonitor: UIViewRepresentable {
-    let attachment: Attachment
-
-    @MainActor
-    final class Attachment {
-        weak var view: UIView?
-
-        var isDragging: Bool {
-            guard let window = view?.window else { return true }
-            // UIKit can attach the pan to the grabber or presentation
-            // container, outside the SwiftUI content's own view hierarchy.
-            return PlaybackDragMonitor.hasActivePan(in: window)
+        let mapOrigin = MKMapPoint(origin.mapCoordinate)
+        let pointsPerMeter = MKMapPointsPerMeterAtLatitude(origin.latitude)
+        func draw(_ points: [(Double, Double)], finish: Bool = true) {
+            for (east, north) in points {
+                let point = MKMapPoint(x: mapOrigin.x + east * pointsPerMeter, y: mapOrigin.y - north * pointsPerMeter)
+                let coordinate = Coordinate(latitude: point.coordinate.latitude, longitude: point.coordinate.longitude)
+                ambient.wanderClick(MapPin(coordinate: coordinate, name: "Dropped pin"))
+            }
+            if finish { ambient.finishParkPath() }
         }
-    }
 
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.isUserInteractionEnabled = false
-        attachment.view = view
-        return view
-    }
-
-    func updateUIView(_ view: UIView, context: Context) {
-        attachment.view = view
-    }
-
-    private static func hasActivePan(in view: UIView) -> Bool {
-        if view.gestureRecognizers?.contains(where: { gesture in
-            gesture is UIPanGestureRecognizer && (gesture.state == .began || gesture.state == .changed)
-        }) == true {
-            return true
+        draw([(-110, 0), (110, 0), (145, 38), (145, 88)])
+        if reject {
+            let rise = 65 * tan(25 * Double.pi / 180)
+            draw([(-65, -rise), (65, rise)], finish: false)
+        } else {
+            draw([(-65, -60.62), (5, 60.62), (45, 85)])
+            draw([(100, -90), (65, -65), (65, -6)])
         }
-        return view.subviews.contains(where: { hasActivePan(in: $0) })
+        draftWander = ambient.wanderArea
+        if !reject { await AmbientGlue.start(.wander, ambient: ambient, session: session) }
     }
-}
+    #endif
 
-private struct PlaybackGapSample: Equatable {
-    struct Context: Equatable {
-        let width: CGFloat
-        let inset: CGFloat
-        let headerHeight: CGFloat?
-        let buttonHeight: CGFloat
-    }
-
-    let top: CGFloat
-    let mid: CGFloat
-    let detent: CGFloat
-    let presentedHeight: CGFloat
-    let context: Context
-
-    private var hasPlausibleGaps: Bool {
-        CollapsedPlaybackDetent.hasPlausibleGaps(top: top, mid: mid)
-    }
-
-    // Quantize the gap measurements in the task identity while keeping the measured gaps for correction and logging.
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.context == rhs.context && lhs.detent == rhs.detent
-            && lhs.presentedHeight == rhs.presentedHeight
-            && lhs.hasPlausibleGaps == rhs.hasPlausibleGaps
-            && quarterPoint(lhs.top) == quarterPoint(rhs.top)
-            && quarterPoint(lhs.mid) == quarterPoint(rhs.mid)
-    }
-
-    static func quarterPoint(_ points: CGFloat) -> CGFloat {
-        (points * 4).rounded() / 4
-    }
-}
-
-private struct IdleGapSample: Equatable {
-    struct Context: Equatable {
-        let width: CGFloat
-        let inset: CGFloat
-        let contentHeight: CGFloat?
-    }
-
-    let top: CGFloat
-    let bottom: CGFloat
-    let detent: CGFloat
-    let presentedHeight: CGFloat
-    let context: Context
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.context == rhs.context && lhs.detent == rhs.detent
-            && lhs.presentedHeight == rhs.presentedHeight
-            && PlaybackGapSample.quarterPoint(lhs.top) == PlaybackGapSample.quarterPoint(rhs.top)
-            && PlaybackGapSample.quarterPoint(lhs.bottom) == PlaybackGapSample.quarterPoint(rhs.bottom)
-    }
-}
-
-private struct IdleGapCalibration {
-    let context: IdleGapSample.Context
-    var corrections = 0
-    var settled = false
-}
-
-private struct PlaybackGapCalibration {
-    let context: PlaybackGapSample.Context
-    var corrections = 0
-    var settled = false
 }
 
 private struct PhoneTabBar: View {
     private static let itemHeight: CGFloat = 48
     private static let padding: CGFloat = 5
+    static let collapsedHeight: CGFloat = 50
     static let edgeGap: CGFloat = 16
-    static let bottomClearance = itemHeight + 2 * padding + edgeGap
+    static func height(at mix: CGFloat) -> CGFloat {
+        collapsedHeight + (itemHeight + 2 * padding - collapsedHeight) * mix
+    }
 
     @Binding var tab: PhoneTab
     let selection: Namespace.ID
+    let glassOpacity: Double
+    let mix: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1374,8 +1164,9 @@ private struct PhoneTabBar: View {
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                    .scaleEffect(0.865 + 0.135 * mix)
                     .frame(maxWidth: .infinity)
-                    .frame(height: Self.itemHeight)
+                    .frame(height: Self.height(at: mix) - 2 * Self.padding)
                     .foregroundStyle(tab == item ? ParrotPalette.accent : Color.primary)
                     .matchedGeometryEffect(id: item, in: selection)
                     .contentShape(Capsule())
@@ -1399,15 +1190,17 @@ private struct PhoneTabBar: View {
                     Capsule()
                         .fill(.clear)
                         .glassEffect(.regular, in: Capsule())
+                        .overlay { Capsule().fill(Color.white.opacity(0.05 * (1 - mix))) }
                 } else {
                     Capsule().fill(.regularMaterial)
                 }
             }
             .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+            .opacity(glassOpacity)
         }
         .overlay {
             Capsule()
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                .strokeBorder(Color.primary.opacity(0.10 * glassOpacity), lineWidth: 0.5)
                 .allowsHitTesting(false)
         }
         .accessibilityElement(children: .contain)
@@ -1425,16 +1218,33 @@ extension View {
     }
 
     func phoneTabBarScrollClearance() -> some View {
-        tabBarScrollEdge
-            .contentMargins(.bottom, PhoneTabBar.bottomClearance, for: .scrollContent)
+        modifier(PhoneTabBarScrollClearance())
     }
+}
 
-    @ViewBuilder private var tabBarScrollEdge: some View {
-        if #available(iOS 26, *) {
-            scrollEdgeEffectStyle(.soft, for: .bottom)
-        } else {
-            self
+private struct PhoneTabBarClearanceKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+private extension EnvironmentValues {
+    var phoneTabBarClearance: CGFloat? {
+        get { self[PhoneTabBarClearanceKey.self] }
+        set { self[PhoneTabBarClearanceKey.self] = newValue }
+    }
+}
+
+private struct PhoneTabBarScrollClearance: ViewModifier {
+    @Environment(\.phoneTabBarClearance) private var clearance
+
+    func body(content: Content) -> some View {
+        Group {
+            if #available(iOS 26, *) {
+                content.scrollEdgeEffectStyle(.soft, for: .bottom)
+            } else {
+                content
+            }
         }
+        .contentMargins(.bottom, clearance ?? PhoneTabBar.height(at: 1) + PhoneTabBar.edgeGap, for: .scrollContent)
     }
 }
 
@@ -1530,5 +1340,169 @@ private struct GoHomeConfirmation: View {
 extension Color {
     static var phoneSheetCard: Color {
         Color(uiColor: .secondarySystemGroupedBackground).opacity(0.38)
+    }
+}
+
+/// Interpolate one coverage value so the shape, its contents and its attribution
+/// anchor all use the same geometry during a spring.
+private struct PanelMotion<Content: View>: View, Animatable {
+    nonisolated var coverage: CGFloat
+    private let target: CGFloat
+    let content: (CGFloat) -> Content
+
+    init(coverage: CGFloat, @ViewBuilder content: @escaping (CGFloat) -> Content) {
+        self.coverage = coverage
+        target = coverage
+        self.content = content
+    }
+
+    nonisolated var animatableData: CGFloat {
+        get { coverage }
+        set { coverage = newValue }
+    }
+
+    var body: some View {
+        content(coverage)
+            .transaction {
+                if coverage != target { $0.animation = nil }
+            }
+    }
+}
+
+private struct PanelPanGesture: ViewModifier {
+    let isExpanded: Bool
+    let grabberHeight: CGFloat
+    let move: (CGFloat) -> Void
+    let end: (CGFloat?) -> Void
+
+    func body(content: Content) -> some View {
+        content.background {
+            PanelPanSurface(configuration: self)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// A window pan scoped to the panel body cooperates with its scroll views.
+private struct PanelPanSurface: UIViewRepresentable {
+    let configuration: PanelPanGesture
+
+    func makeCoordinator() -> PanelPanCoordinator { PanelPanCoordinator() }
+
+    func makeUIView(context: Context) -> Marker {
+        let marker = Marker()
+        marker.isUserInteractionEnabled = false
+        marker.coordinator = context.coordinator
+        context.coordinator.marker = marker
+        return marker
+    }
+
+    func updateUIView(_ view: Marker, context: Context) {
+        context.coordinator.configuration = configuration
+    }
+
+    static func dismantleUIView(_ view: Marker, coordinator: PanelPanCoordinator) {
+        coordinator.pan.view?.removeGestureRecognizer(coordinator.pan)
+        coordinator.reset()
+    }
+
+    final class Marker: UIView {
+        weak var coordinator: PanelPanCoordinator?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard let coordinator else { return }
+            let pan = coordinator.pan
+            guard pan.view !== window else { return }
+            pan.view?.removeGestureRecognizer(pan)
+            coordinator.reset()
+            window?.addGestureRecognizer(pan)
+        }
+    }
+}
+
+@MainActor
+private final class PanelPanCoordinator: NSObject, UIGestureRecognizerDelegate {
+    var configuration: PanelPanGesture?
+    weak var marker: UIView?
+    private weak var scroll: UIScrollView?
+    private var takeover: CGFloat?
+    private var scrollWasBouncing: Bool?
+
+    lazy var pan: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.delegate = self
+        pan.maximumNumberOfTouches = 1
+        return pan
+    }()
+
+    @objc func handlePan(_ pan: UIPanGestureRecognizer) {
+        guard let configuration else { return }
+        let translation = pan.translation(in: pan.view?.window).y
+        let velocity = pan.velocity(in: pan.view?.window).y
+        switch pan.state {
+        case .began, .changed:
+            if takeover == nil {
+                if let scroll {
+                    let top = -scroll.adjustedContentInset.top
+                    guard scroll.contentOffset.y <= top + 0.5, velocity > 0 || !configuration.isExpanded else { return }
+                    // Start at the handoff point if this pan first scrolled the list.
+                    takeover = pan.state == .began ? 0 : translation
+                    scrollWasBouncing = scroll.bounces
+                    scroll.bounces = false
+                } else {
+                    takeover = 0
+                }
+            }
+            if let start = takeover {
+                if let scroll { scroll.contentOffset.y = -scroll.adjustedContentInset.top }
+                configuration.move(translation - start)
+            }
+        case .ended, .cancelled, .failed:
+            if let start = takeover {
+                let projected = translation - start + velocity * 0.20
+                configuration.end(pan.state == .ended ? projected : nil)
+            }
+            reset()
+        default: break
+        }
+    }
+
+    func reset() {
+        if let scroll, let scrollWasBouncing { scroll.bounces = scrollWasBouncing }
+        scroll = nil
+        takeover = nil
+        scrollWasBouncing = nil
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard let marker, let configuration,
+              marker.window?.rootViewController?.presentedViewController == nil else { return false }
+        let point = touch.location(in: marker)
+        guard marker.bounds.contains(point),
+              point.y >= marker.bounds.minY + configuration.grabberHeight else { return false }
+        // A second finger must never reset the scroll handoff for the active pan.
+        guard gestureRecognizer.state == .possible else { return false }
+        reset()
+        var view = touch.view
+        while let current = view {
+            if let candidate = current as? UIScrollView {
+                scroll = candidate
+                break
+            }
+            view = current.superview
+        }
+        return true
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let recognizer = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+        let velocity = recognizer.velocity(in: recognizer.view?.window)
+        return abs(velocity.y) > abs(velocity.x)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        other === scroll?.panGestureRecognizer
     }
 }

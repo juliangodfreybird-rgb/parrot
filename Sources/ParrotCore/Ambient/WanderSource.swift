@@ -78,7 +78,10 @@ final class WanderSource: AmbientSource {
             favoriteNodes = area.favorites.map { _ in nil }
         case let .park(paths):
             isPark = true
-            let drawn = try ParkStreetGraph.build(paths: paths, near: area.center)
+            // Use the drawing's metre frame so a saved endpoint snap stays on its segment
+            // even when the selected start is far from the junction.
+            let drawingOrigin = paths.lazy.joined().first(where: \.isValid) ?? area.center
+            let drawn = try ParkStreetGraph.build(paths: paths, near: drawingOrigin)
             guard !drawn.edges.isEmpty else {
                 throw ParrotError(code: "wander_no_park_paths", message: "Draw at least one path for Park mode.")
             }
@@ -86,7 +89,8 @@ final class WanderSource: AmbientSource {
             graph = snapped.graph
             node = snapped.nodes[0]
             origin = snapped.graph.nodes[node]
-            let reachable = Self.reachable(from: node, in: graph)
+            let reachable = graph.reachableNodes(from: node)
+            componentEdgeCount = graph.edges.filter { reachable.contains($0.a) }.count
             favoriteNodes = snapped.nodes.dropFirst().map { reachable.contains($0) ? $0 : nil }
         }
         self.area = area
@@ -254,12 +258,10 @@ final class WanderSource: AmbientSource {
             let edge = graph.edges[id]
             node = edge.other(than: node)
             append(graph.nodes[node], kind: edge.kind, name: edge.name)
-            if !isPark {
-                visited.insert(id)
-                if visited.count >= componentEdgeCount {
-                    visited.removeAll(keepingCapacity: true)
-                    coveragePath = []
-                }
+            visited.insert(id)
+            if visited.count >= componentEdgeCount {
+                visited.removeAll(keepingCapacity: true)
+                coveragePath = []
             }
             previousEdge = id
             if points.count >= 129 { break }
@@ -278,7 +280,6 @@ final class WanderSource: AmbientSource {
 
     private func explorationEdge() -> Int {
         let options = graph.adjacent[node]
-        if isPark { return chooseTurn(from: options) }
         if let next = coveragePath.popFirst() { return next }
         let unvisited = options.filter { !visited.contains($0) }
         if !unvisited.isEmpty { return chooseTurn(from: unvisited) }
@@ -354,16 +355,4 @@ final class WanderSource: AmbientSource {
 
     private func weight(_ index: Int) -> Int { min(5, max(1, area.favorites[index].weight)) }
     private func favoriteName(_ index: Int) -> String { area.favorites[index].name ?? "a favourite spot" }
-
-    private static func reachable(from node: Int, in graph: StreetGraph) -> Set<Int> {
-        var seen = Set([node])
-        var pending = [node]
-        while let current = pending.popLast() {
-            for id in graph.adjacent[current] {
-                let next = graph.edges[id].other(than: current)
-                if seen.insert(next).inserted { pending.append(next) }
-            }
-        }
-        return seen
-    }
 }

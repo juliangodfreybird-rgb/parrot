@@ -59,7 +59,8 @@ struct ParkMapPath: Equatable, Identifiable {
     let start: Coordinate?
 
     static func prepare(_ paths: [[Coordinate]]) -> [Self] {
-        DisplayPath.simplify(paths.map { $0[...] }).enumerated().map { index, path in
+        // Park drawings are already bounded by the editor. Preserve their joins and small bevels.
+        paths.enumerated().map { index, path in
             if path.count >= 2 {
                 return Self(id: index, polyline: DisplayPath.polyline(path), start: nil)
             }

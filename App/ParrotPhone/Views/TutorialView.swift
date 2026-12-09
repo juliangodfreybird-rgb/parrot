@@ -7,10 +7,9 @@ enum TutorialPolicy {
     static func shouldAutoShow(hasSeen: Bool, environment: [String: String]) -> Bool {
         #if DEBUG
         if environment["PARROT_DEMO_TUTORIAL"] == "1" { return true }
+        if environment["PARROT_DEMO"] == "1" { return false }
         #endif
-        if hasSeen { return false }
-        if environment["PARROT_DEMO"] == "1" || environment["XCTestConfigurationFilePath"] != nil { return false }
-        return true
+        return !hasSeen && environment["XCTestConfigurationFilePath"] == nil
     }
 
     static func startPage(environment: [String: String], pageCount: Int) -> Int {

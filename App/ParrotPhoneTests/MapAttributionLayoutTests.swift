@@ -3,14 +3,18 @@ import Testing
 @testable import ParrotPhone
 
 @Suite struct MapAttributionLayoutTests {
-    @Test func keepsEightPointGapFromCollapsedThroughExpanded() {
-        let coverages: [CGFloat] = [122, 122.25, 401, 401.5, 698]
-        for coverage in coverages {
-            let translation = MapAttributionLayout.translation(
-                mapBottom: 820, sheetCoverage: coverage, attributionBottom: 690
-            )
-            #expect(690 + translation == 820 - coverage - 8)
-        }
+    @Test func alignsLogoArtworkAndLegalWithHostBottom() {
+        let logo = CGSize(width: 50, height: 39)
+        let legal = CGSize(width: 29, height: 11)
+        let bounds = CGRect(x: 0, y: 0, width: MapAttributionLayout.hostWidth, height: MapAttributionLayout.hostHeight)
+        let frames = MapAttributionLayout.labelFrames(logo: logo, legal: legal, in: bounds)
+
+        #expect(frames.logo.minX == bounds.minX)
+        #expect(frames.legal.minX - frames.logo.maxX == 10)
+        #expect(frames.legal.maxY == bounds.maxY)
+        #expect(frames.logo.maxY - 13 == frames.legal.maxY)
+        #expect(frames.logo.size == logo)
+        #expect(frames.legal.size == legal)
     }
 
     @Test func preservesCameraPaddingStepsAndMediumCap() {

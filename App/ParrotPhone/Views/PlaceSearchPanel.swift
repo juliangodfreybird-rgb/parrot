@@ -12,6 +12,7 @@ struct PlaceSearchPanel: View {
     let onFocus: () -> Void
     let isCompact: Bool
     let showsSheetDetails: Bool
+    var isAtSearchHeight = true
     @Binding var isShowingResults: Bool
 
     @State private var query = ""
@@ -84,6 +85,7 @@ struct PlaceSearchPanel: View {
             await locationRead.refresh(cached: currentLocation?.cachedReal,
                                        canReadReal ? currentLocation?.readReal : nil)
         }
+        .onChange(of: isAtSearchHeight) { _, atSearchHeight in if !atSearchHeight { focused = false } }
         .onChange(of: isCompact) { _, compact in if compact { focused = false } }
         .onChange(of: showsSheetDetails) { _, visible in if !visible { focused = false } }
         .onChange(of: query) { _, _ in clearResults() }
