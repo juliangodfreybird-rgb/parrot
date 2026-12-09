@@ -11,6 +11,7 @@ struct InstallAnswer: Encodable {
     var automatic: Bool?
     var reconcile: Bool?
     var target: InstallTarget?
+    var address: String?
     var previousExpiry: UInt64?
     var accountKey: String?
     var index: Int?
@@ -18,7 +19,7 @@ struct InstallAnswer: Encodable {
     var code: String?
 
     enum CodingKeys: String, CodingKey {
-        case type, email, password, stagePairing = "stage_pairing", automatic, reconcile, target, index, action, code
+        case type, email, password, stagePairing = "stage_pairing", automatic, reconcile, target, address, index, action, code
         case previousExpiry = "previous_expiry", accountKey = "account_key"
     }
 }

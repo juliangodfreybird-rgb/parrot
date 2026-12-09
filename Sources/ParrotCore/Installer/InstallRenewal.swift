@@ -4,14 +4,16 @@ public struct InstallRenewal: Codable, Equatable, Sendable {
     public let target: InstallTarget
     public let expires: Date
     public let enabled: Bool
+    public var address: String?
     public var lastAttempt: Date?
     public var lastReminder: Date?
     public var needsSignIn = false
 
-    public init(target: InstallTarget, expires: Date, enabled: Bool) {
+    public init(target: InstallTarget, expires: Date, enabled: Bool, address: String? = nil) {
         self.target = target
         self.expires = expires
         self.enabled = enabled
+        self.address = address
     }
 
     public func shouldAttempt(at now: Date) -> Bool {

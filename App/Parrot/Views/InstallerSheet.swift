@@ -11,10 +11,15 @@ struct InstallerSheet: View {
     @State private var code = ""
     @State private var selection = 0
     @State private var passwordVisible = false
+    @State private var showingAddress = false
     @State private var showingHelp = false
     @State private var resumedSignIn = false
 
-    private enum Field { case appleID, password, revealedPassword, code }
+    private var showsUSBConnection: Bool {
+        hasUSBPhone && (installer.renewing || installer.normalizedAddress.isEmpty)
+    }
+
+    private enum Field { case appleID, password, revealedPassword, address, code }
 
     private var dark: Bool { colorScheme == .dark }
     private var complete: Bool { installer.progress == 100 }
@@ -29,7 +34,7 @@ struct InstallerSheet: View {
         installer.prompt == nil && (installer.busy || installer.progress > 0)
     }
     private var sheetHeight: CGFloat {
-        showsSignIn && !hasUSBPhone && !installer.renewing && installer.status.isEmpty ? 440 : 490
+        showsSignIn && !showingAddress && !hasUSBPhone && !installer.renewing && installer.status.isEmpty ? 440 : 490
     }
 
     var body: some View {
@@ -100,8 +105,8 @@ struct InstallerSheet: View {
                 .padding(.top, 10)
 
             VStack(alignment: .leading, spacing: 11) {
-                step(1, hasUSBPhone ? "iPhone plugged in" : "Plug in and unlock your iPhone",
-                     done: hasUSBPhone)
+                step(1, showsUSBConnection ? "iPhone plugged in" : "Unlock your iPhone and connect by USB or Wi-Fi",
+                     done: showsUSBConnection)
                 step(2, "Sign in with Apple ID", current: installer.prompt != nil || (showsSignIn && !installing),
                      done: installing)
                 step(3, installer.renewing ? "Parrot renews" : "Parrot installs",
@@ -217,7 +222,7 @@ struct InstallerSheet: View {
             heading("Sign in")
             detail("Use the Apple ID you use on your iPhone. Your normal password works. App-specific passwords don’t.")
         }
-        if hasUSBPhone {
+        if showsUSBConnection {
             Label {
                 Text("iPhone · connected by USB")
             } icon: {
@@ -269,13 +274,35 @@ struct InstallerSheet: View {
         .disabled(!installer.canAcceptCredentials)
         .onSubmit { installer.startManual() }
 
+        DisclosureGroup("Advanced", isExpanded: $showingAddress) {
+            VStack(alignment: .leading, spacing: 6) {
+                field("iPhone's Wi-Fi address (optional)", focused: focus == .address) {
+                    TextField("", text: $installer.address, prompt: Text("IP address or hostname"))
+                        .accessibilityLabel("iPhone's Wi-Fi address (optional)")
+                        .focused($focus, equals: .address)
+                        .onSubmit { installer.saveAddress() }
+                }
+                detail("Only needed if Parrot can't find the iPhone on this Wi-Fi.")
+                detail("Pair your iPhone with this Mac over USB first.")
+                if !installer.addressIsValid {
+                    detail("Enter an IP address or hostname without a port.")
+                }
+                Button("Save address") { installer.saveAddress() }
+                    .buttonStyle(InstallerActionStyle(primary: false, dark: dark))
+                    .disabled(!installer.addressIsValid || installer.normalizedAddress == installer.savedAddress)
+            }
+            .padding(.top, 8)
+        }
+        .font(.system(size: 12))
+        .tint(installerRed)
+
         VStack(spacing: 10) {
             option("Remember for automatic renewal", caption: "Renews every 7 days while Parrot is open",
                    isOn: Binding(get: { installer.remember }, set: installer.setRemember))
-                .help("For automatic renewal, keep Parrot running and connect your iPhone by USB.")
+                .help("For automatic renewal, keep Parrot running and keep your iPhone reachable by USB, Wi-Fi or its saved address.")
             if !installer.renewing {
                 option("Set up the iPhone connection automatically",
-                       caption: "Recommended. Lets Parrot talk to your iPhone", isOn: $installer.stagePairing,
+                       caption: "Transfers the pairing file over USB", isOn: $installer.stagePairing,
                        accessibilityTitle: "Set up the iPhone connection automatically (recommended)")
                     .help("Sends Parrot its pairing file and turns on Wi-Fi debugging so Parrot can connect.")
             }
@@ -345,7 +372,7 @@ struct InstallerSheet: View {
                 .foregroundStyle(dark ? Color(red: 1, green: 0.43, blue: 0.34) : installerRed)
                 .popover(isPresented: $showingHelp, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Connect by USB, unlock your iPhone, and tap Trust if asked.")
+                        Text("Connect your iPhone by USB, or make sure it’s unlocked and on the same Wi-Fi as this Mac.")
                         Text("Use your usual Apple ID password.")
                         Text("Check a trusted Apple device or text messages for the verification code.")
                         Text("After installation, enable Developer Mode in Settings if asked.")

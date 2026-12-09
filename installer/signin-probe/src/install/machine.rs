@@ -27,6 +27,7 @@ enum Answer {
         #[serde(default)]
         stage_pairing: bool,
         target: Option<Target>,
+        address: Option<String>,
         #[serde(default)]
         automatic: bool,
         previous_expiry: Option<u64>,
@@ -149,11 +150,85 @@ fn device_key(udid: &str) -> String {
     )
 }
 
-async fn discover_targets() -> JobResult<Vec<Phone>> {
-    discover_phones().await.map_err(|error| match error {
-        Failure::DevicePreflight => "device_locked",
-        _ => "no_device",
-    })
+fn known_udid(directory: &Path, device: &str) -> Option<String> {
+    for entry in std::fs::read_dir(directory).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("mobileprovision") {
+            continue;
+        }
+        let Ok(bytes) = load_profile(&path) else {
+            continue;
+        };
+        let Ok(profile) = ProvisioningProfile::parse(&bytes) else {
+            continue;
+        };
+        if let Some(udid) = profile
+            .plist()
+            .get("ProvisionedDevices")
+            .and_then(plist::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(plist::Value::as_string)
+            .find(|id| crate::provision::valid_udid(id) && device_key(id) == device)
+        {
+            return Some(udid.to_owned());
+        }
+    }
+    None
+}
+
+enum Transport {
+    Mux(UsbmuxdProvider),
+    Direct(remote::DirectConnection),
+}
+
+impl Transport {
+    fn provider(&self) -> &dyn IdeviceProvider {
+        match self {
+            Self::Mux(provider) => provider,
+            Self::Direct(connection) => &connection.provider,
+        }
+    }
+}
+
+async fn discover_targets(
+    target: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    address: Option<&str>,
+    known_udid: Option<&str>,
+) -> JobResult<Vec<(Phone, Transport)>> {
+    let discover = async {
+        // An address entered for a new installation is an explicit device choice.
+        // Renewal already identifies the phone, so its saved address is a fallback.
+        if target.is_none()
+            && let Some(address) = address
+        {
+            let (phone, connection) = remote::discover(address, None).await?;
+            return Ok(vec![(phone, Transport::Direct(connection))]);
+        }
+        let failure = match discover_providers(target).await {
+            Ok(phones) => {
+                return Ok(phones
+                    .into_iter()
+                    .map(|(phone, provider)| (phone, Transport::Mux(provider)))
+                    .collect());
+            }
+            Err(Failure::DevicePreflight) => "device_locked",
+            Err(_) => "no_device",
+        };
+        let Some(address) = address else {
+            return Err(failure);
+        };
+        let (phone, connection) = remote::discover(address, known_udid).await?;
+        if target.is_some_and(|matches| !matches(&phone.udid)) {
+            return Err(failure);
+        }
+        Ok(vec![(phone, Transport::Direct(connection))])
+    };
+    tokio::select! {
+        biased;
+        () = wait_for_cancellation() => Err("cancelled"),
+        result = discover => result,
+    }
 }
 
 fn provisioning_error(error: Failure) -> &'static str {
@@ -247,17 +322,14 @@ impl PendingInstall {
         Ok(())
     }
 
-    async fn reconcile(&self, phone: &Phone) -> JobResult<()> {
+    async fn reconcile(&self, phone: &Phone, provider: &dyn IdeviceProvider) -> JobResult<()> {
         if self.device != device_key(&phone.udid) {
             return Err("reconciliation_required");
         }
-        let provider = provider_for(phone)
-            .await
-            .map_err(|_| "reconciliation_required")?;
         let result = tokio::time::timeout(Duration::from_secs(15), async {
-            let mut proxy = InstallationProxyClient::connect(&provider).await?;
+            let mut proxy = InstallationProxyClient::connect(provider).await?;
             lookup(&mut proxy, &self.bundle).await?;
-            let mut afc = AfcClient::connect(&provider).await?;
+            let mut afc = AfcClient::connect(provider).await?;
             match afc.remove_all(self.staging.clone()).await {
                 Ok(()) | Err(IdeviceError::Afc(idevice::afc::errors::AfcError::ObjectNotFound)) => {
                     Ok(())
@@ -283,6 +355,7 @@ async fn run() -> JobResult<()> {
         password,
         stage_pairing,
         target,
+        address,
         automatic,
         previous_expiry,
         account_key,
@@ -322,36 +395,48 @@ async fn run() -> JobResult<()> {
         .transpose()
         .map_err(|_| "signing_keychain")?;
     progress("device", 10)?;
-    let phones = discover_targets().await?;
-    let index = if let Some(pending) = &pending {
-        phones
-            .iter()
-            .position(|phone| {
-                device_key(&phone.udid) == pending.device
-                    && target
-                        .as_ref()
-                        .is_none_or(|target| target.device == pending.device)
-            })
-            .ok_or("reconciliation_required")?
-    } else if let Some(target) = &target {
-        phones
-            .iter()
-            .position(|phone| device_key(&phone.udid) == target.device)
-            .ok_or("no_device")?
-    } else if phones.len() == 1 {
+    if let (Some(pending), Some(target)) = (&pending, &target) {
+        if pending.device != target.device {
+            return Err("reconciliation_required");
+        }
+    }
+    let expected = pending
+        .as_ref()
+        .map(|install| install.device.as_str())
+        .or_else(|| target.as_ref().map(|target| target.device.as_str()));
+    let matches = |udid: &str| expected.is_some_and(|device| device_key(udid) == device);
+    let known = address
+        .as_ref()
+        .and_then(|_| expected.and_then(|device| known_udid(&directory, device)));
+    let mut phones = discover_targets(
+        expected.map(|_| &matches as &(dyn Fn(&str) -> bool + Sync)),
+        address.as_deref(),
+        known.as_deref(),
+    )
+    .await
+    .map_err(|error| {
+        if pending.is_some() && matches!(error, "no_device" | "device_locked") {
+            "reconciliation_required"
+        } else {
+            error
+        }
+    })?;
+    let index = if phones.len() == 1 {
         0
     } else {
         choice(
             "need_device_choice",
             phones
                 .iter()
-                .map(|phone| format!("iPhone {}", mask(&phone.udid, 4)))
+                .map(|(phone, _)| format!("iPhone {}", mask(&phone.udid, 4)))
                 .collect(),
         )?
     };
-    let phone = &phones[index];
+    let (phone, initial_transport) = phones.swap_remove(index);
     if let Some(pending) = pending {
-        pending.reconcile(phone).await?;
+        pending
+            .reconcile(&phone, initial_transport.provider())
+            .await?;
         std::fs::remove_file(&pending_path).map_err(|_| "local_storage")?;
         progress("reconciled", 20)?;
     }
@@ -455,12 +540,17 @@ async fn run() -> JobResult<()> {
     )
     .map_err(|_| "signing_failed")?;
 
+    let matches = |candidate: &str| same_udid(candidate, udid);
+    let (current, transport) = discover_targets(Some(&matches), address.as_deref(), Some(udid))
+        .await?
+        .pop()
+        .ok_or("no_device")?;
+    drop(initial_transport);
     progress("install", 80)?;
     if !matches!(read_answer()?, Answer::InstallAck) {
         return Err("invalid_response");
     }
     check_cancellation()?;
-    let provider = provider_for(phone).await.map_err(|_| "no_device")?;
     let staging = new_staging_path();
     PendingInstall {
         device: device.clone(),
@@ -469,7 +559,7 @@ async fn run() -> JobResult<()> {
     }
     .save(&pending_path)?;
     install_ipa(
-        &provider,
+        transport.provider(),
         signed.path(),
         &bundle,
         expiry,
@@ -480,15 +570,16 @@ async fn run() -> JobResult<()> {
     )
     .await
     .map_err(|_| "install_failed")?;
-    let pairing = if !CANCELLED.load(Ordering::Relaxed)
-        && stage_pairing
-        && target.is_none()
-        && phone.connection == Connection::Usb
-    {
-        let _ = progress("pair", 95);
-        match pairing::paired_usb(&provider).await {
-            Ok(usb) if pairing::transfer(&usb, &bundle, false).await.is_ok() => "ready",
-            _ => "failed",
+    let pairing = if !CANCELLED.load(Ordering::Relaxed) && stage_pairing && target.is_none() {
+        match &transport {
+            Transport::Mux(usb) if current.connection == Connection::Usb => {
+                let _ = progress("pair", 95);
+                match pairing::paired_usb(usb).await {
+                    Ok(usb) if pairing::transfer(&usb, &bundle, false).await.is_ok() => "ready",
+                    _ => "failed",
+                }
+            }
+            _ => "usb_required",
         }
     } else {
         "skipped"
@@ -508,6 +599,28 @@ use x509_cert::der::Decode;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_frame_selects_address_mode_only_when_provided() {
+        let start = |frame| serde_json::from_value::<Answer>(frame).unwrap();
+        let mut frame = json!({"type":"start", "email":"fixture", "password":"fixture"});
+        assert!(matches!(
+            start(frame.clone()),
+            Answer::Start { address: None, .. }
+        ));
+        frame["address"] = json!("phone.example");
+        assert!(
+            matches!(start(frame), Answer::Start { address: Some(address), .. } if address == "phone.example")
+        );
+    }
+
+    #[tokio::test]
+    async fn address_mode_rejects_invalid_input_before_discovery() {
+        assert!(matches!(
+            remote::discover("https://phone.example", None).await,
+            Err("invalid_address")
+        ));
+    }
 
     #[test]
     fn ipa_pin_failure_is_a_local_preflight_error() {

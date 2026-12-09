@@ -1,6 +1,7 @@
 mod ipa;
 mod machine;
 mod pairing;
+mod remote;
 mod wwdr;
 
 use std::{
@@ -30,8 +31,8 @@ use crate::{
     auth,
     provision::{
         BUNDLE_PREFIX, Failure, NOT_FOUND, Phone, certificate_public_key, consent, discover_phones,
-        mask, matching_certificate, personal_team, private_directory, profile_path, same_udid,
-        select, tagged_public_keys, verify_identity, verify_profile,
+        discover_providers, mask, matching_certificate, personal_team, private_directory,
+        profile_path, same_udid, select, tagged_public_keys, verify_identity, verify_profile,
     },
 };
 
@@ -84,16 +85,13 @@ fn usb_address() -> UsbmuxdAddr {
     UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into())
 }
 
-async fn provider_for(phone: &Phone) -> Result<UsbmuxdProvider> {
-    let no_device = || Failure::NoDevice.message().into_owned();
-    let address = usb_address();
-    let mut mux = address.connect(1).await.map_err(|_| no_device())?;
-    let devices = mux.get_devices().await.map_err(|_| no_device())?;
-    let device = devices
-        .into_iter()
-        .find(|d| d.connection_type == phone.connection && same_udid(&d.udid, &phone.udid))
-        .ok_or_else(no_device)?;
-    Ok(device.to_provider(address, "Parrot Installer"))
+async fn provider_for(phone: &Phone) -> Result<(Phone, UsbmuxdProvider)> {
+    let matches = |udid: &str| same_udid(udid, &phone.udid);
+    discover_providers(Some(&matches))
+        .await
+        .map_err(|failure| failure.message().into_owned())?
+        .pop()
+        .ok_or_else(|| Failure::NoDevice.message().into_owned())
 }
 
 async fn lookup(
@@ -142,7 +140,7 @@ fn new_staging_path() -> String {
 }
 
 async fn install_ipa(
-    provider: &impl IdeviceProvider,
+    provider: &dyn IdeviceProvider,
     file: &Path,
     bundle: &str,
     expiry: plist::Date,
@@ -387,12 +385,12 @@ async fn run() -> Result<()> {
         0
     } else {
         for (index, phone) in phones.iter().enumerate() {
-            eprintln!("{}. USB iPhone {}", index + 1, mask(&phone.udid, 4));
+            eprintln!("{}. iPhone {}", index + 1, mask(&phone.udid, 4));
         }
         select(phones.len()).map_err(report)?
     };
     let udid = &phones[index].udid;
-    eprintln!("USB iPhone {}", mask(udid, 4));
+    eprintln!("iPhone {}", mask(udid, 4));
     let (directory, _lock) = private_directory(&home).map_err(report)?;
     let (mut session, email) = auth::sign_in().await.map_err(|error| {
         error.print(false);
@@ -504,7 +502,7 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
-    let provider = provider_for(&phones[index]).await?;
+    let (current, provider) = provider_for(&phones[index]).await?;
     let version = install_ipa(
         &provider,
         signed.path(),
@@ -520,14 +518,16 @@ async fn run() -> Result<()> {
         "Installed {masked_bundle}\nVersion {version}\nProfile expiry {}",
         expiry.to_xml_format()
     );
-    if let Err(error) = pairing::after_install(&provider, &bundle).await {
+    if current.connection != Connection::Usb {
+        eprintln!("Connect by USB to transfer a pairing file with --stage-pairing-only.");
+    } else if let Err(error) = pairing::after_install(&provider, &bundle).await {
         eprintln!("Installed. Pairing handoff did not finish. {error}");
         eprintln!(
             "To retry the USB handoff, run ./installer/build/parrot-install-probe --stage-pairing-only."
         );
     }
     println!(
-        "Open Parrot on your iPhone. If iOS says Untrusted Developer: Settings → General → VPN & Device Management → trust your Apple ID."
+        "Open Parrot on your iPhone. If iOS says Untrusted Developer: trust your Apple ID in Settings under General."
     );
     println!("Free-account apps also require Developer Mode.");
     Ok(())
