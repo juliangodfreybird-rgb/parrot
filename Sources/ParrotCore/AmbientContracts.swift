@@ -26,11 +26,11 @@ public struct FavoriteSpot: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// Wander: walk or bike around a circular area (a park up to a whole town),
-/// always along real paths/roads, lingering at favourite spots.
+/// Wander: walk or bike along streets in a circle or along drawn park paths.
 public struct WanderArea: Codable, Sendable, Equatable {
+    /// Town's circle center. Park uses its paths to determine where to start.
     public var center: Coordinate
-    /// 50 m ... 10 km.
+    /// Town's radius, 50 m ... 10 km.
     public var radiusMeters: Double
     public var favorites: [FavoriteSpot]
     /// `.walk` or `.bike` only (Wander never drives).
@@ -47,6 +47,13 @@ public struct WanderArea: Codable, Sendable, Equatable {
         self.favorites = favorites
         self.mode = mode
         self.style = style
+    }
+
+    public init?(parkPaths: [[Coordinate]], favorites: [FavoriteSpot] = [], mode: TravelMode = .walk) {
+        guard let start = ParkStreetGraph.startPoint(in: parkPaths) else { return nil }
+        // Populate the existing saved-area fields for compatibility with older versions.
+        self.init(center: start, radiusMeters: Self.radiusRange.lowerBound,
+                  favorites: favorites, mode: mode, style: .park(paths: parkPaths))
     }
 
     private enum CodingKeys: String, CodingKey { case center, radiusMeters, favorites, mode, style }

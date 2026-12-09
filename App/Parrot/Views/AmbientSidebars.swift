@@ -53,7 +53,7 @@ struct WanderSidebar: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if ambient.wanderTool == .setCenter {
+            if ambient.wanderStyle == .town, ambient.wanderTool == .setCenter {
                 Text(ambient.wanderCenter == nil ? "Click the map to set the middle of the area"
                      : "Click the map to move the middle of the area")
                     .font(.headline)
@@ -78,11 +78,14 @@ struct WanderSidebar: View {
                 if case let .wander(area) = item.content { ambient.load(area) }
             }
 
-            radiusSection
-            if ambient.wanderStyle == .park { parkPathsSection }
+            if ambient.wanderStyle == .park {
+                parkPathsSection
+            } else {
+                radiusSection
+            }
             favoritesSection
 
-            if ambient.wanderCenter != nil {
+            if ambient.canClearWander {
                 Button("Clear area", role: .destructive) { ambient.clearWander() }
                     .buttonStyle(.borderless)
                     .font(.callout)
@@ -120,11 +123,7 @@ struct WanderSidebar: View {
             HStack {
                 Text("Park paths").font(.subheadline.weight(.semibold))
                 Spacer()
-                if ambient.wanderTool == .drawPath {
-                    Button(ambient.wanderCenter == nil ? "Set centre" : "Move centre") {
-                        ambient.wanderTool = .setCenter
-                    }
-                } else {
+                if ambient.wanderTool != .drawPath {
                     Button("Draw path") { ambient.resetWanderTool() }
                 }
             }
@@ -178,7 +177,7 @@ struct WanderSidebar: View {
                     Label("Add favourite", systemImage: "star")
                 }
                 .controlSize(.regular)
-                .disabled(ambient.wanderCenter == nil)
+                .disabled(!ambient.canAddWanderFavorite)
             }
             if ambient.wanderTool == .addFavorite, let message = ambient.wanderEditMessage {
                 Text(message)

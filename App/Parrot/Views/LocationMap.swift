@@ -10,7 +10,7 @@ struct AmbientMapContent {
             let radius: Double
         }
 
-        let circle: Circle
+        let circle: Circle?
         let mode: TravelMode
         let favorites: [FavoriteSpot]
     }
@@ -37,10 +37,10 @@ struct LocationMap: View {
     let travelMode: TravelMode
     var ambient: AmbientMapContent? = nil
     let destination: MapDestination?
-    let onDropPin: (MapPin) -> Void
+    let onMapClick: (Coordinate) -> Void
 
     @State private var camera: MapCameraPosition = .automatic
-    @State private var appearance: Appearance = .standard
+    @State private var appearance: MapAppearance = .standard
     @State private var projection = MapProjection()
     @State private var routeGeometry: RouteMapGeometry?
     @State private var parkGeometry: [ParkMapPath] = []
@@ -83,7 +83,7 @@ struct LocationMap: View {
                 guard let location = proxy.convert(click.location, from: .local) else { return }
                 let coordinate = Coordinate(latitude: location.latitude, longitude: location.longitude)
                 guard coordinate.isValid else { return }
-                onDropPin(MapPin(coordinate: coordinate, name: "Dropped pin"))
+                onMapClick(coordinate)
             })
             .onMapCameraChange(frequency: .continuous) {
                 projection.revision &+= 1
@@ -94,8 +94,8 @@ struct LocationMap: View {
             .coordinateSpace(.named(MapSpace.coordinates))
             .overlay(alignment: .topLeading) {
                 Picker("Map style", selection: $appearance) {
-                    ForEach(Appearance.allCases, id: \.self) { style in
-                        Text(style.rawValue).tag(style)
+                    ForEach(MapAppearance.allCases, id: \.self) { style in
+                        Label(style.rawValue, systemImage: style.symbol).tag(style)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -106,7 +106,7 @@ struct LocationMap: View {
                 .padding(12)
             }
             .overlay(alignment: .bottomLeading) {
-                if route?.source == .roads || (ambient?.wander != nil && ambient?.parkPaths.isEmpty != false) {
+                if route?.source == .roads || ambient?.wander?.circle != nil {
                     Text("© OpenStreetMap contributors")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -190,8 +190,10 @@ struct LocationMap: View {
                     }
                 }
             }
-            Annotation("Middle of the area", coordinate: area.circle.center.mapCoordinate, anchor: .center) {
-                centerHandle(color: color, ambient: ambient, proxy: proxy)
+            if let circle = area.circle {
+                Annotation("Middle of the area", coordinate: circle.center.mapCoordinate, anchor: .center) {
+                    centerHandle(color: color, ambient: ambient, proxy: proxy)
+                }
             }
             ForEach(area.favorites) { spot in
                 Annotation(spot.name ?? "Favourite spot", coordinate: spot.coordinate.mapCoordinate, anchor: .center) {
@@ -316,20 +318,6 @@ struct LocationMap: View {
             camera = .region(MKCoordinateRegion(center: pin.coordinate.mapCoordinate,
                                                  latitudinalMeters: meters,
                                                  longitudinalMeters: meters))
-        }
-    }
-
-    private enum Appearance: String, CaseIterable {
-        case standard = "Standard"
-        case satellite = "Satellite"
-        case hybrid = "Hybrid"
-
-        var style: MapStyle {
-            switch self {
-            case .standard: .standard
-            case .satellite: .imagery
-            case .hybrid: .hybrid
-            }
         }
     }
 }

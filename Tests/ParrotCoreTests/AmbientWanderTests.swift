@@ -42,6 +42,21 @@ struct AmbientWanderTests {
         }
     }
 
+    @Test func parkStartsOnTheDrawingWithoutACircle() throws {
+        let start = wanderPoint(100, 0)
+        let paths = [[wanderPoint(0, 100)], [start, wanderPoint(200, 0)]]
+        let area = try #require(WanderArea(parkPaths: paths))
+        var legacy = area
+        legacy.center = Coordinate(latitude: 100, longitude: 0)
+        legacy.radiusMeters = 1
+
+        for park in [area, legacy] {
+            let source = try WanderSource(area: park, settings: .init(), seed: 18, start: wanderStart)
+            #expect(source.request == nil)
+            #expect(MovementGeodesy.distance(from: start, to: source.advance(by: 0).onPath) < 0.01)
+        }
+    }
+
     @Test func townCoversTheGridBeforeRepeatingMuchAndStartsAnotherPass() throws {
         var builder = StreetGraph.Builder()
         for row in 0..<4 {

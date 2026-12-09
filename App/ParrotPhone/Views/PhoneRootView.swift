@@ -36,6 +36,7 @@ struct PhoneRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var backgroundedAt: ContinuousClock.Instant?
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage("phoneMapAppearance") private var mapAppearance = MapAppearance.standard
     @AppStorage("joystickVisible") private var joystickVisible = false
     @AppStorage("joystickExpanded") private var joystickExpanded = false
     @AppStorage("joystickTurbo") private var joystickTurbo = false
@@ -211,6 +212,14 @@ struct PhoneRootView: View {
         if case let .wander(area)? = session.playingAmbient { return area }
         return tab == .wander ? draftWander : nil
     }
+    private var wanderParkPaths: [[Coordinate]] {
+        if case let .wander(area)? = session.playingAmbient {
+            if case let .park(paths) = area.style { return paths }
+            return []
+        }
+        return tab == .wander && ambient.wanderStyle == .park ? ambient.parkPaths : []
+    }
+
     private var house: HouseArea? {
         if case let .house(area)? = session.playingAmbient { return area }
         return tab == .house ? draftHouse : nil
@@ -307,12 +316,41 @@ struct PhoneRootView: View {
                                                 medium: mediumCoverage), livePanelCoverage)
     }
 
-    // Includes the top padding for the controls: each 46 pt button gets 8 pt of spacing.
-    private var verticalControlsHeight: CGFloat { pin == nil ? 324 : 378 }
+    private var canClearParkPathsFromMap: Bool {
+        tab == .wander && ambient.wanderStyle == .park && ambient.wanderTool == .drawPath &&
+            !ambient.parkPaths.isEmpty && !AmbientGlue.isBusy(session)
+    }
 
-    private var usesHorizontalMapControls: Bool {
-        panelPosition == .expanded || (pin != nil &&
-            mapHeight - rootInsets.top - max(joystickCoveredBottom, settledCoveredBottom) < verticalControlsHeight + 6)
+    private var showsMapClearButton: Bool { pin != nil || canClearParkPathsFromMap }
+
+    private static let mapControlSize: CGFloat = 46
+    private static let mapControlSpacing: CGFloat = 8
+    private static let mapControlsTopPadding: CGFloat = 8
+    // Two buttons plus top padding leave 2 pt above the expanded panel.
+    private static let mapControlsPanelGap: CGFloat = 2
+
+    private var mapControlCount: Int { showsMapClearButton ? 8 : 7 }
+
+    private var mapControlColumnCount: Int {
+        let height = mapHeight - rootInsets.top - max(rootInsets.bottom, panelTarget)
+            - Self.mapControlsTopPadding - Self.mapControlsPanelGap
+        let stride = Self.mapControlSize + Self.mapControlSpacing
+        let fits = Int(((height + Self.mapControlSpacing) / stride).rounded(.down))
+        return min(mapControlCount, max(1, fits))
+    }
+
+    private var verticalControlsHeight: CGFloat {
+        Self.mapControlsTopPadding + CGFloat(mapControlColumnCount) * Self.mapControlSize
+            + CGFloat(mapControlColumnCount - 1) * Self.mapControlSpacing
+    }
+
+    private var usesHorizontalMapControls: Bool { mapControlColumnCount < mapControlCount }
+
+    private var mapControlsTrailingPadding: CGFloat {
+        let overflow = mapControlCount - mapControlColumnCount
+        let rowWidth = Self.mapControlSize + CGFloat(overflow) * (Self.mapControlSize + Self.mapControlSpacing)
+        let safeWidth = mapWidth - rootInsets.leading - rootInsets.trailing
+        return min(16, max(0, safeWidth - rowWidth))
     }
 
     private var joystickExposedHeight: CGFloat {
@@ -335,8 +373,8 @@ struct PhoneRootView: View {
         // Leave room beside the map controls when the pad reaches their vertical span.
         let desiredDiameter = joystickExpanded ? FloatingJoystick.expandedDiameter : FloatingJoystick.regularDiameter
         let desiredHeight = desiredDiameter + 16
-        let trailingMargin: CGFloat = !usesHorizontalMapControls
-            && availableHeight - desiredHeight < verticalControlsHeight ? 70 : 16
+        let topClearance: CGFloat = usesHorizontalMapControls ? 58 : 0
+        let trailingMargin: CGFloat = availableHeight - desiredHeight + topClearance < verticalControlsHeight ? 70 : 16
         let availableWidth = mapWidth - rootInsets.leading - rootInsets.trailing - 16 - trailingMargin
 
         let advanced = session.settings.advancedControls
@@ -357,11 +395,17 @@ struct PhoneRootView: View {
         }
     }
 
+    private var isPlacingWanderCenter: Bool {
+        tab == .wander && ambient.isPlacingWanderCenter && !AmbientGlue.isBusy(session)
+    }
+
     private var map: some View {
         ZStack {
-            PhoneMap(camera: $camera, pin: pin, route: route, wander: wander, house: house,
+            PhoneMap(camera: $camera, appearance: mapAppearance, pin: pin, route: route, wander: wander,
+                     parkCoordinates: wanderParkPaths, house: house,
                      favorites: places.favorites, current: isAwaitingRestoreLocation ? nil : session.current,
                      confirmed: session.isConnected && !session.isLocationUncertain, session: session,
+                     isPlacingWanderCenter: isPlacingWanderCenter,
                      onDrop: dropPin, onFavorite: chooseFavorite, onLaunchLocation: receivedLaunchLocation,
                      onRealLocation: receivedRealLocation,
                      isAwaitingRestoreLocation: isAwaitingRestoreLocation, restoreFallback: restoreFallback,
@@ -465,7 +509,9 @@ struct PhoneRootView: View {
             }
             .overlay(alignment: .bottomLeading) { joystickOverlay }
             .overlay(alignment: .topTrailing) {
-                mapControls.padding(.top, 8).padding(.trailing, usesHorizontalMapControls ? 8 : 16)
+                mapControls
+                    .padding(.top, Self.mapControlsTopPadding)
+                    .padding(.trailing, mapControlsTrailingPadding)
             }
             .sensoryFeedback(.impact, trigger: pinHaptic)
             .onChange(of: joystickTurbo, initial: true) { _, enabled in
@@ -529,15 +575,18 @@ struct PhoneRootView: View {
             let detailProgress = min(1, mix / 0.35)
             let detailOpacity = detailProgress * detailProgress * (3 - 2 * detailProgress)
             let compact = 1 - mix
-            let inset = Self.collapsedBottomInset * compact
-            let height = max(32, collapsedPanelHeight * compact, coverage - inset - keyboardClearance)
-            let tabBottom = Self.collapsedTabBottomInset * compact
-                + max(PhoneTabBar.edgeGap, rootInsets.bottom - keyboardClearance) * mix
-            let tabSideInset = Self.collapsedTabSideInset * compact + PhoneTabBar.edgeGap * mix
+            let isOpen = coverage > collapsedCoverage
+            let sideInset = isOpen ? 8 : Self.collapsedSideInset
+            let bottomInset = isOpen ? 10 : Self.collapsedBottomInset
+            let heightAtCollapsedInset = max(32, collapsedPanelHeight * compact,
+                                             coverage - Self.collapsedBottomInset - keyboardClearance)
+            let height = heightAtCollapsedInset + Self.collapsedBottomInset - bottomInset
+            let tabBottom = Self.collapsedBottomInset + Self.collapsedTabBottomInset - bottomInset
+            let tabSideInset = Self.collapsedSideInset + Self.collapsedTabSideInset - sideInset
             let detailBottom = (collapsedPanelHeight - Self.collapsedGrabberHeight) * compact
             let collapsedRadius = collapsedPanelHeight / 2
-            let shape = RoundedRectangle(cornerRadius: collapsedRadius * compact + 28 * mix, style: .continuous)
-            let grabberHeight = Self.collapsedGrabberHeight * compact + 22 * mix
+            let shape = RoundedRectangle(cornerRadius: collapsedRadius, style: .continuous) // Same pill corners at every height.
+            let grabberHeight = Self.collapsedGrabberHeight
 
             let panelBody = VStack(spacing: 0) {
                 Color.clear.frame(height: grabberHeight)
@@ -558,7 +607,8 @@ struct PhoneRootView: View {
                     if !searchShowingResults { tabContent }
                 }
                 .frame(maxHeight: .infinity, alignment: .top)
-                .environment(\.phoneTabBarClearance, max(0, PhoneTabBar.height(at: mix) + tabBottom - detailBottom))
+                .padding(.top, 8 * mix)
+                .environment(\.phoneTabBarClearance, max(0, PhoneTabBar.collapsedHeight + tabBottom - detailBottom))
                 .opacity(detailOpacity)
                 .allowsHitTesting(detailOpacity > 0.01)
                 .accessibilityHidden(detailOpacity <= 0.01)
@@ -576,6 +626,8 @@ struct PhoneRootView: View {
             .clipShape(shape)
             .background {
                 if #available(iOS 26, *) {
+                    // The open panel is 17% more solid than the bare glass; the pill is unchanged.
+                    shape.fill(Color(.systemBackground).opacity(0.17 * mix))
                     Color.clear.glassEffect(.regular, in: shape)
                         .opacity(1 - 0.17 * mix)
                         .overlay { shape.fill(Color.white.opacity(0.12 * compact)) }
@@ -587,13 +639,12 @@ struct PhoneRootView: View {
                 shape.strokeBorder(Color.primary.opacity(0.10 * (1 - mix)), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
-            .shadow(color: .black.opacity(0.23 * compact + 0.12 * mix),
-                    radius: 24 * compact + 8 * mix, y: 3)
+            .shadow(color: .black.opacity(0.23), radius: 24, y: 3)
             .contentShape(shape)
             .modifier(PanelPanGesture(isExpanded: panelPosition == .expanded, grabberHeight: grabberHeight,
                                       move: changePanelDrag, end: endPanelDrag))
             .overlay(alignment: .top) { grabber(height: grabberHeight, mix: mix) }
-            .padding(.horizontal, Self.collapsedSideInset * compact)
+            .padding(.horizontal, sideInset)
             #if DEBUG
             .overlay(alignment: .top) {
                 if attributionProbe.enabled {
@@ -603,7 +654,8 @@ struct PhoneRootView: View {
                 }
             }
             #endif
-            .padding(.bottom, inset)
+            .padding(.bottom, bottomInset)
+            .animation(nil, value: isOpen)
             .onGeometryChange(for: CGFloat.self) { (($0.size.height + keyboardClearance) * 4).rounded() / 4 } action: {
                 measuredPanelCoverage = $0
             }
@@ -632,8 +684,8 @@ struct PhoneRootView: View {
             Capsule()
                 .fill(.white.opacity(0.45 * (1 - mix)))
                 .overlay { Capsule().fill(.secondary.opacity(0.55 * mix)) }
-                .frame(width: 52 - 16 * mix, height: 3.5 + 1.5 * mix)
-                .padding(.top, 5 * (1 - mix) + 8.5 * mix)
+                .frame(width: 52, height: 3.5)
+                .padding(.top, 5)
                 .frame(maxWidth: .infinity)
                 .frame(height: height, alignment: .top)
                 .contentShape(Rectangle())
@@ -840,10 +892,8 @@ struct PhoneRootView: View {
     }
 
     private var mapControls: some View {
-        let layout = usesHorizontalMapControls
-            ? AnyLayout(HStackLayout(spacing: pin == nil ? 6 : 4))
-            : AnyLayout(VStackLayout(spacing: 8))
-        return layout {
+        MapControlsLayout(columnCount: mapControlColumnCount, size: Self.mapControlSize,
+                          spacing: Self.mapControlSpacing) {
             roundButton("Settings", icon: "gearshape") { modal = .settings }
             roundButton("Go home", icon: "house", iconTint: ParrotPalette.parrotOrange) { session.requestGoHome() }
                 .disabled(!session.canGoHome)
@@ -860,15 +910,63 @@ struct PhoneRootView: View {
                 joystickVisible.toggle()
             }
             .accessibilityValue(joystickVisible ? "On" : "Off")
+            mapAppearanceMenu
             connectionStatus
-            if pin != nil {
-                roundButton("Remove dropped pin", icon: "xmark", iconTint: ParrotPalette.parrotOrange) {
-                    clearPin()
+            if showsMapClearButton {
+                roundButton(canClearParkPathsFromMap ? "Clear park paths" : "Remove dropped pin",
+                            icon: "xmark", iconTint: ParrotPalette.parrotOrange) {
+                    if canClearParkPathsFromMap {
+                        ambient.clearParkPaths()
+                    } else {
+                        clearPin()
+                    }
                 }
                 .transition(.scale(scale: 0.75).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: pin != nil)
+        .animation(.easeInOut(duration: 0.18), value: showsMapClearButton)
+    }
+
+    private struct MapControlsLayout: Layout {
+        let columnCount: Int
+        let size: CGFloat
+        let spacing: CGFloat
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let rows = min(columnCount, subviews.count)
+            let columns = subviews.count - rows + 1
+            return CGSize(width: size + CGFloat(columns - 1) * (size + spacing),
+                          height: size + CGFloat(rows - 1) * (size + spacing))
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            let stride = size + spacing
+            let buttonProposal = ProposedViewSize(width: size, height: size)
+            for (index, subview) in subviews.enumerated() {
+                let row = index < columnCount ? index : 0
+                let column = max(0, index - columnCount + 1)
+                subview.place(at: CGPoint(x: bounds.maxX - CGFloat(column) * stride,
+                                          y: bounds.minY + CGFloat(row) * stride),
+                              anchor: .topTrailing, proposal: buttonProposal)
+            }
+        }
+    }
+
+    private var mapAppearanceMenu: some View {
+        Menu {
+            Picker("Map style", selection: $mapAppearance) {
+                ForEach(MapAppearance.allCases, id: \.self) { appearance in
+                    Label(appearance.rawValue, systemImage: appearance.symbol).tag(appearance)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: "map")
+                .modifier(PhoneMapControlAppearance())
+        }
+        .buttonStyle(MapButtonStyle())
+        .accessibilityLabel("Map style")
+        .accessibilityValue(mapAppearance.rawValue)
     }
 
     private func clearPin() {
@@ -971,6 +1069,10 @@ struct PhoneRootView: View {
             searchShowingResults = false
             searchReset += 1
         }
+        defer { pinHaptic += 1 }
+        if tab == .wander, !AmbientGlue.isBusy(session), ambient.wanderMapTap(at: coordinate) == nil {
+            return
+        }
         pin = PlaceResult(name: "Dropped pin", subtitle: "", coordinate: coordinate)
         switch tab {
         case .teleport: expandDetails()
@@ -978,10 +1080,9 @@ struct PhoneRootView: View {
             if routeDraft.add(coordinate), routeDraft.waypoints.count >= 2, session.settings.realRoadsChoice == nil {
                 expandDetails()
             }
-        case .wander: AmbientGlue.route(pin: coordinate, kind: .wander, ambient: ambient, locked: AmbientGlue.isBusy(session))
+        case .wander: break
         case .house: AmbientGlue.route(pin: coordinate, kind: .house, ambient: ambient, locked: AmbientGlue.isBusy(session))
         }
-        pinHaptic += 1
     }
 
     private func expandDetails() {
@@ -1102,8 +1203,6 @@ struct PhoneRootView: View {
         ambient.clearWander()
         ambient.wanderStyle = .park
         ambient.wanderMode = .walk
-        ambient.wanderCenter = origin
-        ambient.setRadius(250)
         ambient.resetWanderTool()
         pin = nil
         center(on: origin, distance: 620)
@@ -1164,9 +1263,9 @@ private struct PhoneTabBar: View {
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                    .scaleEffect(0.865 + 0.135 * mix)
+                    .scaleEffect(0.865)
                     .frame(maxWidth: .infinity)
-                    .frame(height: Self.height(at: mix) - 2 * Self.padding)
+                    .frame(height: Self.collapsedHeight - 2 * Self.padding)
                     .foregroundStyle(tab == item ? ParrotPalette.accent : Color.primary)
                     .matchedGeometryEffect(id: item, in: selection)
                     .contentShape(Capsule())

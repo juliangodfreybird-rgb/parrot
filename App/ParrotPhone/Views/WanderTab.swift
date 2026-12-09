@@ -58,8 +58,11 @@ struct WanderTab: View {
                         }
                     }
                     .listRowBackground(Color.phoneSheetCard)
-                    radiusSection
-                    if ambient.wanderStyle == .park { parkPathsSection }
+                    if ambient.wanderStyle == .park {
+                        parkPathsSection
+                    } else {
+                        radiusSection
+                    }
                     favoritesSection
                     AmbientSavedSection(library: library, kind: .wander, items: library.wanders,
                                         current: ambient.wanderArea.map(SavedItem.Content.wander),
@@ -67,7 +70,7 @@ struct WanderTab: View {
                                         locked: locked) { item in
                         if case let .wander(loaded) = item.content { ambient.load(loaded) }
                     }
-                    if ambient.wanderCenter != nil {
+                    if ambient.canClearWander {
                         Section {
                             Button("Clear area", role: .destructive) { ambient.clearWander() }
                                 .buttonStyle(.borderless)
@@ -94,9 +97,9 @@ struct WanderTab: View {
     /// Set centre / Add favourite / Draw path, like the Mac's tools.
     private var toolSection: some View {
         @Bindable var ambient = ambient
-        var tools: [(WanderTool, String)] = [(.setCenter, "Set centre")]
-        if ambient.wanderCenter != nil { tools.append((.addFavorite, "Add favourite")) }
-        if ambient.wanderStyle == .park { tools.insert((.drawPath, "Draw path"), at: 0) }
+        var tools: [(WanderTool, String)] = ambient.wanderStyle == .park
+            ? [(.drawPath, "Draw path")] : [(.setCenter, "Set centre")]
+        if ambient.canAddWanderFavorite { tools.append((.addFavorite, "Add favourite")) }
         return VStack(alignment: .leading, spacing: 8) {
             Picker("Tool", selection: $ambient.wanderTool) {
                 ForEach(tools, id: \.0) { Text($0.1).tag($0.0) }
@@ -110,8 +113,8 @@ struct WanderTab: View {
     private var toolPrompt: String {
         switch ambient.wanderTool {
         case .setCenter:
-            ambient.wanderCenter == nil ? "Touch and hold the map to set the middle of the area"
-                : "Touch and hold the map to move the middle of the area"
+            ambient.wanderCenter == nil ? "Tap the map to set the middle of the area"
+                : "Tap the map to move the middle of the area"
         case .addFavorite: "Touch and hold the map to drop a favourite spot"
         case .drawPath: "Touch and hold the map to add a point to the path"
         }
@@ -175,7 +178,7 @@ struct WanderTab: View {
                     Label("Add favourite", systemImage: "star")
                 }
                 .buttonStyle(.borderless)
-                .disabled(ambient.wanderCenter == nil)
+                .disabled(!ambient.canAddWanderFavorite)
             }
         } header: {
             Label("Favourite spots", systemImage: "star")

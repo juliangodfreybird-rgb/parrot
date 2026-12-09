@@ -18,6 +18,27 @@ struct WanderPlane {
 enum ParkStreetGraph {
     private typealias Point = SIMD2<Double>
     private static let joinDistance = 10.0
+    private static let minimumDrawnSegment = 0.05
+
+    static func startPoint(in paths: [[Coordinate]]) -> Coordinate? {
+        for path in paths {
+            var previous: Coordinate?
+            for point in path {
+                guard point.isValid else {
+                    previous = nil
+                    continue
+                }
+                if let previous {
+                    if MovementGeodesy.distance(from: previous, to: point) >= minimumDrawnSegment {
+                        return previous
+                    }
+                } else {
+                    previous = point
+                }
+            }
+        }
+        return nil
+    }
     private static let intersectionTolerance = 1e-5
     private static let maxSegments = 20_000
     private static let maxCandidatePairs = 250_000
@@ -107,7 +128,7 @@ enum ParkStreetGraph {
                     previous = point
                     continue
                 }
-                guard length(point - from) >= 0.05 else { continue }
+                guard length(point - from) >= minimumDrawnSegment else { continue }
                 previous = point
                 let span = Span(from, point)
                 if let id = segmentIndices[span] {

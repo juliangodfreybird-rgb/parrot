@@ -152,13 +152,15 @@ struct MainWindow: View {
         let ambient = model.ambient
         let ambientContent: AmbientMapContent? = switch mode {
         case .wander:
-            AmbientMapContent(wander: ambient.wanderCenter.map {
-                                  .init(circle: .init(center: $0, radius: ambient.wanderRadius),
-                                        mode: ambient.wanderMode, favorites: ambient.favorites)
-                              },
+            AmbientMapContent(wander: ambient.wanderStyle == .park
+                                  ? .init(circle: nil, mode: ambient.wanderMode, favorites: ambient.favorites)
+                                  : ambient.wanderCenter.map {
+                                      .init(circle: .init(center: $0, radius: ambient.wanderRadius),
+                                            mode: ambient.wanderMode, favorites: ambient.favorites)
+                                  },
                               parkPaths: ambient.wanderStyle == .park ? ambient.parkPaths : [],
                               selectedFavoriteID: ambient.selectedFavoriteID,
-                              onSelectFavorite: route.canEdit ? { id in
+                              onSelectFavorite: route.canEdit && !ambient.isPlacingWanderCenter ? { id in
                                   if route.canEdit { ambient.selectFavorite(id) }
                               } : nil,
                               canDragCenter: route.canEdit,
@@ -177,16 +179,20 @@ struct MainWindow: View {
                            usesCellTowerData: route.usesCellTowerData,
                            travelMode: route.mode,
                            ambient: ambientContent,
-                           destination: mapDestination, onDropPin: dropPin)
+                           destination: mapDestination, onMapClick: handleMapClick)
         .overlay(alignment: .bottomLeading) {
             MapRouteHUD(model: model)
         }
     }
 
-    private func dropPin(_ pin: MapPin) {
+    private func handleMapClick(_ coordinate: Coordinate) {
+        if mode == .wander {
+            if model.route.canEdit { model.ambient.wanderMapTap(at: coordinate) }
+            return
+        }
+        let pin = MapPin(coordinate: coordinate, name: "Dropped pin")
         switch mode {
         case .route: model.route.add(pin)
-        case .wander: if model.route.canEdit { model.ambient.wanderClick(pin) }
         case .house: if model.route.canEdit { model.ambient.houseClick(pin) }
         default: model.selectedPin = pin
         }

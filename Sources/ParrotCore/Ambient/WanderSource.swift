@@ -53,14 +53,8 @@ final class WanderSource: AmbientSource {
             throw ParrotError(code: "wander_no_driving", message:
                 "Wander is for walking or biking. Choose Walk or Bike to wander around an area.")
         }
-        guard area.center.isValid else {
-            throw ParrotError(code: "wander_bad_area", message: "Pick a valid spot on the map to wander around.")
-        }
         var area = area
         let origin: Coordinate
-        let radii = WanderArea.radiusRange
-        area.radiusMeters = area.radiusMeters.isFinite
-            ? min(radii.upperBound, max(radii.lowerBound, area.radiusMeters)) : radii.lowerBound
         area.favorites = area.favorites.filter { $0.coordinate.isValid }
         self.start = start
         var pace = SplitMix64(state: seed ^ 0x5354_524F_4C4C_0001)
@@ -68,6 +62,12 @@ final class WanderSource: AmbientSource {
 
         switch area.style {
         case .town:
+            guard area.center.isValid else {
+                throw ParrotError(code: "wander_bad_area", message: "Pick a valid spot on the map to wander around.")
+            }
+            let radii = WanderArea.radiusRange
+            area.radiusMeters = area.radiusMeters.isFinite
+                ? min(radii.upperBound, max(radii.lowerBound, area.radiusMeters)) : radii.lowerBound
             isPark = false
             let request = StreetRequest(center: area.center, radius: area.radiusMeters, mode: area.mode)
             area.favorites = area.favorites.filter { request.contains($0.coordinate) }
@@ -80,12 +80,14 @@ final class WanderSource: AmbientSource {
             isPark = true
             // Use the drawing's metre frame so a saved endpoint snap stays on its segment
             // even when the selected start is far from the junction.
-            let drawingOrigin = paths.lazy.joined().first(where: \.isValid) ?? area.center
+            guard let drawingOrigin = ParkStreetGraph.startPoint(in: paths) else {
+                throw ParrotError(code: "wander_no_park_paths", message: "Draw at least one path for Park mode.")
+            }
             let drawn = try ParkStreetGraph.build(paths: paths, near: drawingOrigin)
             guard !drawn.edges.isEmpty else {
                 throw ParrotError(code: "wander_no_park_paths", message: "Draw at least one path for Park mode.")
             }
-            let snapped = ParkStreetGraph.snapping([area.center] + area.favorites.map(\.coordinate), onto: drawn)
+            let snapped = ParkStreetGraph.snapping([drawingOrigin] + area.favorites.map(\.coordinate), onto: drawn)
             graph = snapped.graph
             node = snapped.nodes[0]
             origin = snapped.graph.nodes[node]

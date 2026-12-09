@@ -679,6 +679,30 @@ import Testing
         try #require(await service.routeWrites.count == count)
     }
 
+    @Test(arguments: [TravelMode.walk, .bike])
+    func wanderCenterTapsMoveTheCenterWithoutDroppingAPin(mode: TravelMode) {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderMode = mode
+
+        for latitude in [1.0, 1.001, 1.002] {
+            let coordinate = Coordinate(latitude: latitude, longitude: 2)
+            #expect(ambient.wanderMapTap(at: coordinate) == nil)
+            #expect(ambient.wanderCenter == coordinate)
+            #expect(ambient.isPlacingWanderCenter)
+            #expect(ambient.favorites.isEmpty)
+            #expect(ambient.selectedFavoriteID == nil)
+        }
+    }
+
+    @Test func parkMapTapsStillDropPinsAndAddPathPoints() {
+        let ambient = AmbientModel(defaults: MemoryDefaults())
+        ambient.wanderStyle = .park
+
+        #expect(ambient.wanderMapTap(at: pin.coordinate)?.coordinate == pin.coordinate)
+        #expect(ambient.parkPaths == [[pin.coordinate]])
+        #expect(ambient.wanderCenter == nil)
+    }
+
     @Test func ambientSetupsPersistAndValidate() throws {
         let defaults = MemoryDefaults()
         let ambient = AmbientModel(defaults: defaults)
@@ -805,7 +829,7 @@ import Testing
         #expect(cleared.parkPaths.isEmpty)
     }
 
-    @Test func parkStartAndPreviewRequireADrawnPath() async throws {
+    @Test func parkPhonePlaybackRequiresAPathAndStartsWithoutACenter() async throws {
         let (model, service, _) = try await makeModel()
         let ambient = model.ambient
         try #require(model.route.canBeginAmbient && model.phoneRouteUnavailable == nil)
@@ -813,7 +837,7 @@ import Testing
         ambient.wanderStyle = .park
         #expect(ambient.wanderStartHint == "Draw at least one path")
         #expect(ambient.wanderClick(pin))
-        #expect(ambient.wanderCenter == pin.coordinate)
+        #expect(ambient.wanderCenter == nil)
         #expect(ambient.wanderStartHint == "Draw at least one path")
         #expect(ambient.plan(for: .wander) == nil)
         await model.previewAmbient(.wander)
@@ -828,6 +852,15 @@ import Testing
         let area = try #require(ambient.wanderArea)
         #expect(area.style == .park(paths: [[pin.coordinate, second.coordinate]]))
         #expect(ambient.plan(for: .wander) == .wander(area))
+        #expect(ambient.wanderCenter == nil)
+        #expect(ambient.anchor(for: .wander)?.coordinate == pin.coordinate)
+        await model.startPhoneAmbient(.wander)
+        try await waitForRouteWrites(1, service: service)
+        let stopping = Task { await model.stopRoute() }
+        try await waitForFence(service)
+        await service.acknowledgeRouteWrite()
+        await stopping.value
+
         ambient.undoParkPoint()
         #expect(ambient.wanderStartHint == "Draw at least one path")
         #expect(ambient.canFinishParkPath)
@@ -1061,19 +1094,27 @@ import Testing
         #expect(ambient.wanderEditMessage == "You can draw up to 20 paths.")
     }
 
-    @Test func wanderFavouriteClickValidatesCircleAndSelectsTheSpot() throws {
+    @Test(arguments: [WanderStyleChoice.town, .park])
+    func wanderFavouriteClickValidatesTheAreaAndSelectsTheSpot(style: WanderStyleChoice) throws {
         let ambient = AmbientModel(defaults: MemoryDefaults())
-        ambient.wanderClick(pin)
+        ambient.wanderStyle = style
+        #expect(ambient.wanderClick(pin))
         ambient.setRadius(250)
-        ambient.wanderStyle = .park
+        if style == .park {
+            let endpoint = MapPin(coordinate: Coordinate(latitude: 1.002, longitude: 2), name: "Dropped pin")
+            #expect(ambient.wanderClick(endpoint))
+        }
+        #expect(ambient.canAddWanderFavorite)
         ambient.wanderTool = .addFavorite
 
         let outside = MapPin(coordinate: Coordinate(latitude: 1.01, longitude: 2), name: "Dropped pin")
         #expect(!ambient.wanderClick(outside))
         #expect(ambient.favorites.isEmpty)
-        #expect(ambient.wanderEditMessage == "Favourites must be inside the circle.")
+        let expectedMessage = style == .park ? "Place favourites near a drawn path."
+            : "Favourites must be inside the circle."
+        #expect(ambient.wanderEditMessage == expectedMessage)
         #expect(ambient.wanderTool == .addFavorite)
-        #expect(ambient.wanderCenter == pin.coordinate)
+        #expect(ambient.wanderCenter == (style == .park ? nil : pin.coordinate))
 
         let inside = MapPin(coordinate: Coordinate(latitude: 1.001, longitude: 2), name: "Dropped pin")
         #expect(ambient.wanderClick(inside))
@@ -1082,7 +1123,7 @@ import Testing
         #expect(ambient.wanderArea?.favorites == [spot])
         #expect(ambient.selectedFavoriteID == spot.id)
         #expect(ambient.wanderEditMessage == nil)
-        #expect(ambient.wanderTool == .drawPath)
+        #expect(ambient.wanderTool == (style == .park ? .drawPath : .setCenter))
         let request = ambient.favoriteSelectionRequest
         ambient.selectFavorite(spot.id)
         #expect(ambient.favoriteSelectionRequest == request + 1)

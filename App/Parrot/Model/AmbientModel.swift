@@ -134,14 +134,31 @@ final class AmbientModel {
 
     func setRadius(_ meters: Double) { wanderRadius = Self.clampedRadius(meters) }
 
+    var isPlacingWanderCenter: Bool {
+        wanderStyle != .park && wanderTool == .setCenter
+    }
+
+    /// Edits Wander and returns the regular dropped pin, if the map should show one.
+    @discardableResult
+    func wanderMapTap(at coordinate: Coordinate) -> MapPin? {
+        guard coordinate.isValid else { return nil }
+        if isPlacingWanderCenter {
+            wanderCenter = coordinate
+            return nil
+        }
+        let pin = MapPin(coordinate: coordinate, name: "Dropped pin")
+        wanderClick(pin)
+        return pin
+    }
+
     /// Handles a map click or search result while editing Wander.
     @discardableResult
     func wanderClick(_ pin: MapPin) -> Bool {
         guard pin.coordinate.isValid else { return false }
         switch wanderTool {
         case .setCenter:
+            guard isPlacingWanderCenter else { return false }
             wanderCenter = pin.coordinate
-            resetWanderTool()
         case .addFavorite:
             guard addFavorite(at: pin.coordinate, name: pin.name == "Dropped pin" ? nil : pin.name) else {
                 return false
@@ -159,13 +176,21 @@ final class AmbientModel {
 
     private func addFavorite(at coordinate: Coordinate, name: String? = nil) -> Bool {
         guard coordinate.isValid else { return false }
-        guard let wanderCenter else {
-            wanderEditMessage = "Set the middle of the area first."
-            return false
-        }
-        guard AmbientGeometry.meters(from: wanderCenter, to: coordinate) <= wanderRadius else {
-            wanderEditMessage = "Favourites must be inside the circle."
-            return false
+        if wanderStyle == .park {
+            let geometry = ParkPathGeometry(paths: playableParkPaths)
+            guard geometry.snapped(coordinate, to: geometry.paths[...]) != nil else {
+                wanderEditMessage = "Place favourites near a drawn path."
+                return false
+            }
+        } else {
+            guard let wanderCenter else {
+                wanderEditMessage = "Set the middle of the area first."
+                return false
+            }
+            guard AmbientGeometry.meters(from: wanderCenter, to: coordinate) <= wanderRadius else {
+                wanderEditMessage = "Favourites must be inside the circle."
+                return false
+            }
         }
         guard favorites.count < Self.maxFavorites else {
             wanderEditMessage = "You can add up to \(Self.maxFavorites) favourites."
@@ -200,8 +225,12 @@ final class AmbientModel {
         favorites[index].weight = min(5, max(1, weight))
     }
 
+    var canClearWander: Bool {
+        wanderStyle == .park ? !parkPaths.isEmpty || !favorites.isEmpty : wanderCenter != nil
+    }
+
     func clearWander() {
-        wanderCenter = nil
+        if wanderStyle == .town { wanderCenter = nil }
         favorites = []
         selectedFavoriteID = nil
         clearParkPaths()
@@ -360,11 +389,7 @@ final class AmbientModel {
             parkPathIsOpen = true
         }
         wanderEditMessage = nil
-        if wanderCenter == nil {
-            wanderCenter = savedPoint
-        } else {
-            saveWander()
-        }
+        saveWander()
         return true
     }
 
@@ -387,26 +412,36 @@ final class AmbientModel {
     var wanderStartHint: String? {
         if wanderStyle == .park {
             if let parkPathWarning { return parkPathWarning }
-            if playableParkPaths.isEmpty { return "Draw at least one path" }
+            return wanderArea == nil ? "Draw at least one path" : nil
         }
         if wanderCenter == nil { return "Click the map to set the middle of the area first." }
         return nil
     }
 
+    var canAddWanderFavorite: Bool {
+        wanderStyle == .park ? wanderStartHint == nil : wanderCenter != nil
+    }
+
     func isOutsideWander(_ spot: FavoriteSpot) -> Bool {
+        if wanderStyle == .park {
+            let geometry = ParkPathGeometry(paths: playableParkPaths)
+            return geometry.snapped(spot.coordinate, to: geometry.paths[...]) == nil
+        }
         guard let wanderCenter else { return false }
         return AmbientGeometry.meters(from: wanderCenter, to: spot.coordinate) > wanderRadius
     }
 
     var wanderArea: WanderArea? {
+        let namedFavorites = favorites.map { spot in
+            var spot = spot
+            if spot.name?.trimmingCharacters(in: .whitespaces).isEmpty == true { spot.name = nil }
+            return spot
+        }
+        if wanderStyle == .park {
+            return WanderArea(parkPaths: playableParkPaths, favorites: namedFavorites, mode: wanderMode)
+        }
         guard let wanderCenter else { return nil }
-        let style: WanderStyle = wanderStyle == .park ? .park(paths: playableParkPaths) : .town
-        return WanderArea(center: wanderCenter, radiusMeters: wanderRadius,
-                          favorites: favorites.map { spot in
-                              var spot = spot
-                              if spot.name?.trimmingCharacters(in: .whitespaces).isEmpty == true { spot.name = nil }
-                              return spot
-                          }, mode: wanderMode, style: style)
+        return WanderArea(center: wanderCenter, radiusMeters: wanderRadius, favorites: namedFavorites, mode: wanderMode)
     }
 
     /// Set by `AppModel`: false while loading a saved item would be unsafe.
@@ -419,23 +454,25 @@ final class AmbientModel {
     func load(_ area: WanderArea) {
         guard loadAllowed() else { onLoadMessage(SavedLoad.blockedMessage); return }
         onLoadMessage(nil)
-        wanderCenter = area.center.isValid ? area.center : nil
-        wanderRadius = Self.clampedRadius(area.radiusMeters)
         wanderMode = area.mode == .bike ? .bike : .walk
-        let center = wanderCenter
-        let radius = wanderRadius
-        favorites = Array(area.favorites.filter { spot in
-            guard spot.coordinate.isValid, let center else { return false }
-            return AmbientGeometry.meters(from: center, to: spot.coordinate) <= radius
-        }.prefix(Self.maxFavorites)).map(Self.sanitized)
         selectedFavoriteID = nil
         switch area.style {
         case .town:
+            let center = area.center.isValid ? area.center : nil
+            let radius = Self.clampedRadius(area.radiusMeters)
+            wanderCenter = center
+            wanderRadius = radius
+            favorites = Array(area.favorites.filter { spot in
+                guard spot.coordinate.isValid, let center else { return false }
+                return AmbientGeometry.meters(from: center, to: spot.coordinate) <= radius
+            }.prefix(Self.maxFavorites)).map(Self.sanitized)
             wanderStyle = .town
             parkPaths = []
         case let .park(paths):
             wanderStyle = .park
             parkPaths = Self.sanitizedParkPaths(paths)
+            favorites = Array(area.favorites.filter { $0.coordinate.isValid }.prefix(Self.maxFavorites))
+                .map(Self.sanitized)
         }
         parkPathIsOpen = false
         parkPathsNeedRedrawing = !ParkPathGeometry(paths: parkPaths).isValid
@@ -532,7 +569,8 @@ final class AmbientModel {
     func anchor(for kind: AmbientKind) -> MapPin? {
         switch kind {
         case .wander:
-            return wanderCenter.map { MapPin(coordinate: $0, name: "Wander area") }
+            let start = wanderStyle == .park ? wanderArea?.center : wanderCenter
+            return start.map { MapPin(coordinate: $0, name: "Wander area") }
         case .house:
             guard !houseOutline.isEmpty else { return nil }
             let lat = houseOutline.map(\.latitude).reduce(0, +) / Double(houseOutline.count)

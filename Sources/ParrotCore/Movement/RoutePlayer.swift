@@ -813,7 +813,10 @@ public actor RoutePlayer: RoutePlaying {
         case let .wander(area):
             // An old request may still be awaiting this estimator.
             guard !isStreetLookupInFlight else { return nil }
-            spot = area.center
+            switch area.style {
+            case .town: spot = area.center
+            case let .park(paths): spot = ParkStreetGraph.startPoint(in: paths)
+            }
             mode = area.mode == .drive ? .walk : area.mode
         case let .house(area):
             spot = area.outline.first { $0.isValid }

@@ -13,6 +13,41 @@ final class PanelInteractionTests: XCTestCase {
         try await openLegalNotices(in: app, detent: "Medium")
     }
 
+    func testMapControlsWrapLeftOfSettingsAtLarge() throws {
+        let app = launchApp()
+        let settings = app.buttons["Settings"].firstMatch
+        let home = app.buttons["Go home"].firstMatch
+        let restore = app.buttons["Restore real location"].firstMatch
+        let center = app.buttons["Center on current spot"].firstMatch
+        let controls = [settings, home, restore, center]
+        for control in controls {
+            XCTAssertTrue(control.waitForExistence(timeout: 5))
+        }
+        for (index, control) in controls.enumerated() {
+            XCTAssertEqual(control.frame.midX, settings.frame.midX, accuracy: 1)
+            XCTAssertEqual(control.frame.midY, settings.frame.midY + CGFloat(index) * 54, accuracy: 1)
+        }
+        let corner = settings.frame
+        try dragToMedium(in: app)
+        let medium = try panelGeometry(in: app)
+        XCTAssertEqual(center.frame.midX, settings.frame.midX, accuracy: 1)
+        XCTAssertEqual(center.frame.midY - settings.frame.midY, 162, accuracy: 1)
+        let grabber = try requireGrabber(in: app)
+        grabber.tap()
+        waitForValue("Large", on: grabber)
+        let large = try panelGeometry(in: app, movedFrom: medium.top)
+
+        XCTAssertEqual(settings.frame.midX, corner.midX, accuracy: 1)
+        XCTAssertEqual(settings.frame.midY, corner.midY, accuracy: 1)
+        XCTAssertEqual(home.frame.midX, settings.frame.midX, accuracy: 1)
+        XCTAssertEqual(home.frame.midY - settings.frame.midY, 54, accuracy: 1)
+        XCTAssertLessThan(home.frame.maxY, large.top + app.windows.firstMatch.frame.minY)
+        for (index, control) in [restore, center].enumerated() {
+            XCTAssertEqual(control.frame.midY, settings.frame.midY, accuracy: 1)
+            XCTAssertEqual(settings.frame.midX - control.frame.midX, CGFloat(index + 1) * 54, accuracy: 1)
+        }
+    }
+
     func testSearchFocusRaisesPanel() throws {
         let app = launchApp()
         let grabber = try requireGrabber(in: app)

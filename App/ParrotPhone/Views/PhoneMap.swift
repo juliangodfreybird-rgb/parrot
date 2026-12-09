@@ -5,14 +5,17 @@ import SwiftUI
 
 struct PhoneMap: View {
     @Binding var camera: MapCameraPosition
+    let appearance: MapAppearance
     let pin: PlaceResult?
     let route: PlannedRoute?
     let wander: WanderArea?
+    let parkCoordinates: [[Coordinate]]
     let house: HouseArea?
     let favorites: [Place]
     let current: Coordinate?
     let confirmed: Bool
     let session: PhoneSession
+    let isPlacingWanderCenter: Bool
     let onDrop: (Coordinate) -> Void
     let onFavorite: (Place) -> Void
     let onLaunchLocation: (CLLocation) -> Void
@@ -31,10 +34,6 @@ struct PhoneMap: View {
 
     private var routeStroke: StrokeStyle { StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round) }
     private var pathStroke: StrokeStyle { StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round) }
-    private var parkCoordinates: [[Coordinate]] {
-        if case let .park(paths)? = wander?.style { return paths }
-        return []
-    }
 
     private struct RealLocationTracking: Equatable {
         let restoredAt: Date?
@@ -96,14 +95,21 @@ struct PhoneMap: View {
                                     style: routeStroke)
                     }
                 }
+                parkContent
                 if let wander { wanderContent(wander) }
                 if let house { houseContent(house) }
                 ForEach(favorites) { place in
                     Annotation(place.name, coordinate: place.coordinate.mapCoordinate, anchor: .center) {
-                        Button { onFavorite(place) } label: {
-                            symbolMarker("star.fill", color: ParrotPalette.favorite, size: 26)
+                        Group {
+                            if isPlacingWanderCenter {
+                                symbolMarker("star.fill", color: ParrotPalette.favorite, size: 26)
+                            } else {
+                                Button { onFavorite(place) } label: {
+                                    symbolMarker("star.fill", color: ParrotPalette.favorite, size: 26)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .buttonStyle(.plain)
                         .accessibilityLabel(place.name)
                     }
                     .annotationTitles(.hidden)
@@ -138,10 +144,14 @@ struct PhoneMap: View {
                     .annotationTitles(.hidden)
                 }
             }
-            .mapStyle(.standard(elevation: .flat))
+            .mapStyle(appearance.style)
             .mapControls {}
             .safeAreaPadding(.bottom, coveredBottom)
             .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                if isPlacingWanderCenter {
+                    drop(at: tap.location, proxy: proxy)
+                    return
+                }
                 for place in favorites {
                     guard let point = proxy.convert(place.coordinate.mapCoordinate, to: .local),
                           hypot(point.x - tap.location.x, point.y - tap.location.y) <= 16 else { continue }
@@ -262,11 +272,7 @@ struct PhoneMap: View {
     }
 
     @MapContentBuilder
-    private func wanderContent(_ area: WanderArea) -> some MapContent {
-        let color = area.mode.color
-        MapCircle(center: area.center.mapCoordinate, radius: area.radiusMeters)
-            .foregroundStyle(color.opacity(0.16))
-            .stroke(color, lineWidth: 2.5)
+    private var parkContent: some MapContent {
         ForEach(parkPaths) { path in
             if let line = path.polyline {
                 MapPolyline(line).stroke(ParrotPalette.parkPath, style: pathStroke)
@@ -279,10 +285,20 @@ struct PhoneMap: View {
                 .annotationTitles(.hidden)
             }
         }
-        Annotation("Middle of the area", coordinate: area.center.mapCoordinate, anchor: .center) {
-            symbolMarker("scope", color: color, size: 26)
+    }
+
+    @MapContentBuilder
+    private func wanderContent(_ area: WanderArea) -> some MapContent {
+        if case .town = area.style {
+            let color = area.mode.color
+            MapCircle(center: area.center.mapCoordinate, radius: area.radiusMeters)
+                .foregroundStyle(color.opacity(0.16))
+                .stroke(color, lineWidth: 2.5)
+            Annotation("Middle of the area", coordinate: area.center.mapCoordinate, anchor: .center) {
+                symbolMarker("scope", color: color, size: 26)
+            }
+            .annotationTitles(.hidden)
         }
-        .annotationTitles(.hidden)
         ForEach(area.favorites) { spot in
             Annotation(spot.name ?? "Favourite spot", coordinate: spot.coordinate.mapCoordinate, anchor: .center) {
                 symbolMarker("star.fill", color: ParrotPalette.favorite, size: 26)
