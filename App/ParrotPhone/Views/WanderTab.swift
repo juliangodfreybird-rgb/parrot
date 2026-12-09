@@ -53,6 +53,9 @@ struct WanderTab: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         toolSection
+                        if ambient.wanderStyle == .town {
+                            startPointRow
+                        }
                         if ambient.wanderStyle == .town, ambient.wanderCenter != nil {
                             Text("© OpenStreetMap contributors").font(.caption2).foregroundStyle(.secondary)
                         }
@@ -99,6 +102,7 @@ struct WanderTab: View {
         @Bindable var ambient = ambient
         var tools: [(WanderTool, String)] = ambient.wanderStyle == .park
             ? [(.drawPath, "Draw path")] : [(.setCenter, "Set centre")]
+        if ambient.isPlacingWanderStartPoint { tools.append((.setStartPoint, "Start point")) }
         if ambient.canAddWanderFavorite { tools.append((.addFavorite, "Add favourite")) }
         return VStack(alignment: .leading, spacing: 8) {
             Picker("Tool", selection: $ambient.wanderTool) {
@@ -115,9 +119,34 @@ struct WanderTab: View {
         case .setCenter:
             ambient.wanderCenter == nil ? "Tap the map to set the middle of the area"
                 : "Tap the map to move the middle of the area"
+        case .setStartPoint:
+            ambient.wanderStartPoint == nil ? "Tap the map to set the start point"
+                : "Tap the map to move the start point"
         case .addFavorite: "Touch and hold the map to drop a favourite spot"
         case .drawPath: "Touch and hold the map to add a point to the path"
         }
+    }
+
+    private var startPointRow: some View {
+        HStack {
+            if ambient.wanderStartPoint != nil {
+                Text("Start point set")
+                Text("·").accessibilityHidden(true)
+                Button("Clear") { ambient.clearWanderStartPoint() }
+                    .accessibilityIdentifier("wander.startPoint.clear")
+            } else if !ambient.isPlacingWanderStartPoint {
+                Button("Set start point") { ambient.wanderTool = .setStartPoint }
+                    .accessibilityIdentifier("wander.startPoint.set")
+                    .disabled(ambient.wanderCenter == nil)
+            }
+            if ambient.isPlacingWanderStartPoint {
+                Spacer()
+                Button(ambient.wanderStartPoint == nil ? "Cancel" : "Done") {
+                    ambient.resetWanderTool()
+                }
+            }
+        }
+        .buttonStyle(.borderless)
     }
 
     private var radiusSection: some View {

@@ -15,7 +15,8 @@ struct PhoneMap: View {
     let current: Coordinate?
     let confirmed: Bool
     let session: PhoneSession
-    let isPlacingWanderCenter: Bool
+    let isPlacingWanderPoint: Bool
+    let showsWanderStartZone: Bool
     let onDrop: (Coordinate) -> Void
     let onFavorite: (Place) -> Void
     let onLaunchLocation: (CLLocation) -> Void
@@ -101,7 +102,7 @@ struct PhoneMap: View {
                 ForEach(favorites) { place in
                     Annotation(place.name, coordinate: place.coordinate.mapCoordinate, anchor: .center) {
                         Group {
-                            if isPlacingWanderCenter {
+                            if isPlacingWanderPoint {
                                 symbolMarker("star.fill", color: ParrotPalette.favorite, size: 26)
                             } else {
                                 Button { onFavorite(place) } label: {
@@ -148,7 +149,7 @@ struct PhoneMap: View {
             .mapControls {}
             .safeAreaPadding(.bottom, coveredBottom)
             .simultaneousGesture(SpatialTapGesture().onEnded { tap in
-                if isPlacingWanderCenter {
+                if isPlacingWanderPoint {
                     drop(at: tap.location, proxy: proxy)
                     return
                 }
@@ -294,10 +295,22 @@ struct PhoneMap: View {
             MapCircle(center: area.center.mapCoordinate, radius: area.radiusMeters)
                 .foregroundStyle(color.opacity(0.16))
                 .stroke(color, lineWidth: 2.5)
+            if showsWanderStartZone {
+                MapCircle(center: area.center.mapCoordinate,
+                          radius: area.radiusMeters + AmbientModel.wanderStartAllowanceMeters)
+                    .stroke(ParrotPalette.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+            }
             Annotation("Middle of the area", coordinate: area.center.mapCoordinate, anchor: .center) {
                 symbolMarker("scope", color: color, size: 26)
             }
             .annotationTitles(.hidden)
+            if let startPoint = area.startPoint {
+                Annotation("Start point", coordinate: startPoint.mapCoordinate, anchor: .center) {
+                    symbolMarker("figure.walk", color: ParrotPalette.accent, size: 22)
+                        .allowsHitTesting(false)
+                }
+                .annotationTitles(.hidden)
+            }
         }
         ForEach(area.favorites) { spot in
             Annotation(spot.name ?? "Favourite spot", coordinate: spot.coordinate.mapCoordinate, anchor: .center) {

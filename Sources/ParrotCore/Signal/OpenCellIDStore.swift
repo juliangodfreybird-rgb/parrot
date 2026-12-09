@@ -59,7 +59,7 @@ public actor OpenCellIDStore: CellTowerData {
     }
 
     public func hasToken() async -> Bool {
-        (try? tokenStorage.readToken())?.isEmpty == false
+        (ParrotLog.optional(.network, "OpenCellIDStore.hasToken", operation: { try tokenStorage.readToken() }))?.isEmpty == false
     }
 
     public func setToken(_ token: String?) async throws(ParrotError) {
@@ -67,6 +67,7 @@ public actor OpenCellIDStore: CellTowerData {
         do {
             try tokenStorage.writeToken(trimmed?.isEmpty == false ? trimmed : nil)
         } catch {
+            ParrotLog.failure(.network, "OpenCellIDStore.setToken", error)
             throw KeychainOpenCellIDTokenStorage.unavailable
         }
     }
@@ -88,18 +89,19 @@ public actor OpenCellIDStore: CellTowerData {
             let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
             (data, response) = try await session.data(for: request, delegate: RejectRedirects())
         } catch {
+            ParrotLog.failure(.network, "OpenCellIDStore.testToken", error)
             let friendly = Self.friendlyError(for: error)
             if friendly.code == "tower_offline" { throw friendly }
             throw Self.tokenCheckFailed
         }
         guard let http = response as? HTTPURLResponse else { throw Self.tokenCheckFailed }
-        let lookup = try? JSONDecoder().decode(CellLookup.self, from: data)
+        let lookup = ParrotLog.optional(.network, "OpenCellIDStore.testToken", operation: { try JSONDecoder().decode(CellLookup.self, from: data) })
         if http.statusCode == 401 || lookup?.code == 2 { throw Self.badToken }
         if http.statusCode == 429 || lookup?.code == 7 {
-            throw ParrotError(code: "tower_api_limit", message: "OpenCelliD’s daily API lookup limit was reached. Try testing the token tomorrow.")
+            throw ParrotLog.recorded(.network, code: "tower_api_limit", message: "OpenCelliD’s daily API lookup limit was reached. Try testing the token tomorrow.")
         }
         if http.statusCode == 403 || lookup?.code == 4 {
-            throw ParrotError(code: "tower_api_access", message: "OpenCelliD refused API access for this token.")
+            throw ParrotLog.recorded(.network, code: "tower_api_access", message: "OpenCelliD refused API access for this token.")
         }
         guard http.statusCode == 200, let lookup,
               (lookup.code == nil && lookup.lat != nil && lookup.lon != nil) ||
@@ -117,14 +119,17 @@ public actor OpenCellIDStore: CellTowerData {
     public func download(countryCode: String, progress: @escaping @Sendable (Double?) -> Void) async throws(ParrotError) {
         let code = countryCode.uppercased()
         guard let country = availableCountries.first(where: { $0.isoCode == code }) else {
-            throw ParrotError(code: "tower_country", message: "Parrot doesn’t have a tower download for that country.")
+            throw ParrotLog.recorded(.network, code: "tower_country", message: "Parrot doesn’t have a tower download for that country.")
         }
         guard transfers[code] == nil else {
-            throw ParrotError(code: "tower_download_active", message: "This country’s tower data is already downloading.")
+            throw ParrotLog.recorded(.network, code: "tower_download_active", message: "This country’s tower data is already downloading.")
         }
         let token: String?
         do { token = try tokenStorage.readToken() }
-        catch { throw KeychainOpenCellIDTokenStorage.unavailable }
+        catch {
+            ParrotLog.failure(.network, "OpenCellIDStore.download", error)
+            throw KeychainOpenCellIDTokenStorage.unavailable
+        }
         guard let token, !token.isEmpty else { throw Self.badToken }
 
         let id = UUID()
@@ -140,7 +145,7 @@ public actor OpenCellIDStore: CellTowerData {
         transfers[code] = Transfer(id: id, task: worker)
         defer {
             if transfers[code]?.id == id { transfers[code] = nil }
-            try? FileManager.default.removeItem(at: staging)
+            ParrotLog.optional(.network, "OpenCellIDStore.download", operation: { try FileManager.default.removeItem(at: staging) })
         }
 
         do {
@@ -158,7 +163,7 @@ public actor OpenCellIDStore: CellTowerData {
                 let newlyMissing = missing.filter { !(current.missingMobileCountryCodes ?? []).contains($0) }
                 if !newlyMissing.isEmpty {
                     let codes = newlyMissing.map(String.init).joined(separator: ", ")
-                    throw ParrotError(code: "tower_no_data",
+                    throw ParrotLog.recorded(.network, code: "tower_no_data",
                         message: "OpenCelliD has no data for \(codes). Parrot kept the installed tower data.")
                 }
             }
@@ -166,6 +171,7 @@ public actor OpenCellIDStore: CellTowerData {
             indexes?[code] = index
             progress(1)
         } catch {
+            ParrotLog.failure(.network, "OpenCellIDStore.download", error)
             throw Self.friendlyError(for: error)
         }
     }
@@ -179,6 +185,7 @@ public actor OpenCellIDStore: CellTowerData {
             try FileManager.default.removeItem(at: file)
             indexes?[code] = nil
         } catch {
+            ParrotLog.failure(.network, "OpenCellIDStore.remove", error)
             if !FileManager.default.fileExists(atPath: file.path) { indexes?[code] = nil }
         }
     }
@@ -193,7 +200,7 @@ public actor OpenCellIDStore: CellTowerData {
         var loaded: [String: CellTowerIndex] = [:]
         for country in availableCountries {
             if Task.isCancelled { return loaded }
-            loaded[country.isoCode] = try? CellTowerIndex(contentsOf: indexFile(for: country.isoCode))
+            loaded[country.isoCode] = ParrotLog.optional(.network, "OpenCellIDStore.loadIndexes", operation: { try CellTowerIndex(contentsOf: indexFile(for: country.isoCode)) })
         }
         if !Task.isCancelled { indexes = loaded }
         return loaded
@@ -230,6 +237,7 @@ public actor OpenCellIDStore: CellTowerData {
             do {
                 try await download.run(request, configuration: configuration)
             } catch let error as ParrotError where error == missingArchive {
+                ParrotLog.failure(.network, "OpenCellIDStore.prepare", error)
                 missingMobileCountryCodes.append(mcc)
             }
             progress(base + step)

@@ -115,12 +115,16 @@ final class PhoneRouteDraft {
         isPlanning = true
         let debounce = debounce
         planTask = Task { [weak self, planner] in
-            do { try await Task.sleep(for: debounce) } catch { return }
+            do { try await Task.sleep(for: debounce) } catch {
+                ParrotLog.failure(.ui, "PhoneRouteDraft.replan", error)
+                return
+            }
             do throws(ParrotError) {
                 let result = try await planner(mode, points)
                 guard !Task.isCancelled, let self else { return }
                 plannedRoute = result
             } catch {
+                ParrotLog.failure(.ui, "PhoneRouteDraft.replan", error)
                 guard !Task.isCancelled, let self else { return }
                 plannedRoute = nil
                 planningError = error

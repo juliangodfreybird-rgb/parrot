@@ -12,7 +12,10 @@ final class AppSettings {
     var advancedControls: Bool {
         didSet {
             defaults.set(advancedControls, forKey: "advanced")
-            if oldValue != advancedControls { onMovementPreferencesChanged?(nil) }
+            if oldValue != advancedControls {
+                ParrotLog.write(.settings, "advancedControls=\(advancedControls)")
+                onMovementPreferencesChanged?(nil)
+            }
         }
     }
     @ObservationIgnored private var homeAddressLookup: Task<Void, Never>?
@@ -20,6 +23,7 @@ final class AppSettings {
     /// The saved Home, if the user set one.
     var home: SavedHome? {
         didSet {
+            ParrotLog.write(.settings, "Saved Home present=\(home != nil)")
             homeAddressLookup?.cancel()
             homeAddressLookup = nil
             if let home {
@@ -56,12 +60,23 @@ final class AppSettings {
     static func reverseGeocodeHome(_ coordinate: Coordinate) async -> String? {
         let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
         let geocoder = CLGeocoder()
-        guard let placemark = try? await geocoder.reverseGeocodeLocation(location).first else { return nil }
+        let started = ContinuousClock.now
+        ParrotLog.write(.network, "Apple reverse geocoding started")
+        let placemark = await ParrotLog.optionalAsync(.network, "Apple reverse geocoding") {
+            try await geocoder.reverseGeocodeLocation(location).first
+        }
+        ParrotLog.write(.network, "Apple reverse geocoding result=\(placemark != nil) duration=\(started.duration(to: .now))")
+        guard let placemark else { return nil }
         return SavedHome.streetAddress(number: placemark.subThoroughfare, street: placemark.thoroughfare,
                                        town: placemark.locality)
     }
 
-    var unit: SpeedUnit { didSet { defaults.set(unit.rawValue, forKey: "unit") } }
+    var unit: SpeedUnit {
+        didSet {
+            defaults.set(unit.rawValue, forKey: "unit")
+            if unit != oldValue { ParrotLog.write(.settings, "unit=\(unit.rawValue)") }
+        }
+    }
     private(set) var realRoadsChoice: Bool? {
         didSet {
             defaults.set(realRoadsChoice, forKey: "followRealRoads")
@@ -76,6 +91,7 @@ final class AppSettings {
     var manualBars: Int {
         didSet {
             defaults.set(manualBars, forKey: "manualBars")
+            if manualBars != oldValue { ParrotLog.write(.settings, "manualBars=\(manualBars)") }
             onMovementPreferencesChanged?(preferredSignal)
         }
     }

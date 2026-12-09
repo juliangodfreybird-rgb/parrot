@@ -20,7 +20,8 @@ struct DiagnosticsExport: Transferable {
     static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(exportedContentType: .plainText) { diagnostics in
             do {
-                return try ParrotLog.file.snapshot(header: diagnostics.header)
+                guard let file = ParrotLog.file else { throw CocoaError(.fileNoSuchFile) }
+                return try file.snapshot(header: diagnostics.header)
             } catch {
                 ParrotLog.write(.ui, "Diagnostics export failed (\(ParrotLog.errorCode(error)))", level: .error)
                 throw error

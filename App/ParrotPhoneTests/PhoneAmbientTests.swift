@@ -27,6 +27,34 @@ import Testing
         #expect(model.wanderCenter == a)
     }
 
+    @Test func townStartPointReachesTheWanderArea() {
+        let defaults = makeDefaults()
+        let model = AmbientModel(defaults: defaults)
+        model.wanderMapTap(at: a)
+        model.wanderTool = .setStartPoint
+        #expect(model.wanderMapTap(at: b) == nil)
+        #expect(model.wanderArea?.startPoint == b)
+
+        model.wanderMapTap(at: c)
+        #expect(model.wanderArea?.startPoint == c)
+        #expect(AmbientModel(defaults: defaults).wanderArea?.startPoint == c)
+
+        let farAway = Coordinate(latitude: 38, longitude: -122)
+        model.wanderMapTap(at: farAway)
+        #expect(model.wanderEditMessage == "Start point must be within half a mile of the wander area")
+        #expect(model.wanderArea?.startPoint == c)
+
+        let outsideArea = Coordinate(latitude: 37.01, longitude: -122)
+        model.wanderMapTap(at: outsideArea)
+        #expect(model.wanderArea?.startPoint == outsideArea)
+        model.setRadius(100)
+        #expect(model.wanderArea?.startPoint == nil)
+
+        model.wanderMapTap(at: c)
+        model.wanderCenter = farAway
+        #expect(model.wanderArea?.startPoint == nil)
+    }
+
     @Test func housePinsFollowTheSelectedTool() {
         let model = ambient()
         for p in [a, b, c] { AmbientGlue.route(pin: p, kind: .house, ambient: model, locked: false) }

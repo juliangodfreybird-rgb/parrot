@@ -10,6 +10,9 @@ struct ParrotApp: App {
     private let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
 
     init() {
+        ParrotLog.configure(fileURL: URL.applicationSupportDirectory
+            .appending(path: "Parrot/Diagnostics/parrot.log"))
+        ParrotLog.write(.lifecycle, "macOS app launched")
         let services = ServiceFactory.make()
         cellTowers = services.cellTowers
         testTowerToken = services.testTowerToken
@@ -47,6 +50,26 @@ final class ParrotAppDelegate: NSObject, NSApplicationDelegate {
         guard polling == nil else { return }
         self.model = model
         polling = Task { await model.pollWhileRunning() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        ParrotLog.write(.lifecycle, "macOS app active")
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        ParrotLog.write(.lifecycle, "macOS app inactive")
+    }
+
+    func applicationDidHide(_ notification: Notification) {
+        ParrotLog.write(.lifecycle, "macOS app hidden")
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        ParrotLog.write(.lifecycle, "macOS app shown")
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ParrotLog.write(.lifecycle, "macOS app terminating")
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

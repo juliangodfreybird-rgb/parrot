@@ -29,10 +29,13 @@ public final class RoutePlanningConsent: Sendable {
     public init() {}
 
     public func setAllowed(_ allowed: Bool) {
-        state.withLock { state in
+        let changed = state.withLock { state in
+            let changed = state.allowed != allowed
             if state.allowed && !allowed { state.generation += 1 }
             state.allowed = allowed
+            return changed
         }
+        if changed { ParrotLog.write(.settings, "Real roads permitted=\(allowed)") }
     }
 
     func capture() -> Ticket? {

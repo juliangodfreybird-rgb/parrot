@@ -267,7 +267,7 @@ struct CellTowerIndex: Sendable {
 
             try Data().write(to: url)
             let file = try FileHandle(forWritingTo: url)
-            defer { try? file.close() }
+            defer { ParrotLog.optional(.network, "CellTowerIndex.write", operation: { try file.close() }) }
             var buffer = Data()
             buffer.appendLE(CellTowerIndex.magic)
             buffer.appendLE(CellTowerIndex.version)

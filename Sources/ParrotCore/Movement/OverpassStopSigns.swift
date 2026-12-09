@@ -1,8 +1,6 @@
 import Foundation
-import OSLog
 
 struct OverpassStopSigns: Sendable {
-    private static let logger = Logger(subsystem: "app.parrot.Parrot", category: "RoutePlanning")
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
@@ -90,17 +88,21 @@ struct OverpassStopSigns: Sendable {
 
     func fetch(around shape: [Coordinate], ticket: RoutePlanningConsent.Ticket) async -> [Node] {
         guard !Task.isCancelled else { return [] }
+        guard ticket.check() else {
+            ParrotLog.write(.network, "Overpass stop signs consent revoked", level: .warning)
+            return []
+        }
         var length = 0.0
         for (start, end) in zip(shape, shape.dropFirst()) {
             guard !Task.isCancelled else { return [] }
             length += MovementGeodesy.distance(from: start, to: end)
             if length > Self.maximumDistance {
-                Self.logger.info("Skipped Overpass stop signs because the routed path exceeds 50 km.")
+                ParrotLog.write(.planner, "Skipped Overpass stop signs because the routed path exceeds 50 km.")
                 return []
             }
         }
         guard let box = Self.boundingBox(around: shape) else {
-            Self.logger.info("Skipped Overpass stop signs because the route bounding box exceeds 50 km.")
+            ParrotLog.write(.planner, "Skipped Overpass stop signs because the route bounding box exceeds 50 km.")
             return []
         }
 
@@ -118,13 +120,18 @@ struct OverpassStopSigns: Sendable {
         request.setValue("Parrot/0.3 (open-source location simulator)", forHTTPHeaderField: "User-Agent")
         request.httpBody = Data("data=\(encoded)".utf8)
 
+        let diagnostic = NetworkDiagnostics(request, purpose: "Overpass stop signs")
         do {
             let (data, response) = try await session.roadData(for: request, ticket: ticket)
+            diagnostic.received(data, response: response)
             guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
             let result = try JSONDecoder().decode(Response.self, from: data)
             guard result.remark == nil else { return [] }
-            return result.stops()
+            let stops = result.stops()
+            ParrotLog.write(.planner, "Overpass stop signs count=\(stops.count)")
+            return stops
         } catch {
+            diagnostic.failed(error)
             return []
         }
     }

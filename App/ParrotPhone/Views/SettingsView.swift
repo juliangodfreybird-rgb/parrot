@@ -80,7 +80,7 @@ struct SettingsView: View {
                     }
                     Button("Clear log", role: .destructive) {
                         do {
-                            try ParrotLog.file.clear()
+                            try ParrotLog.file?.clear()
                             diagnosticsError = nil
                         } catch {
                             diagnosticsError = "Couldn’t clear the diagnostics log."
@@ -108,7 +108,10 @@ struct SettingsView: View {
                 while !Task.isCancelled {
                     refreshLogSize()
                     do { try await Task.sleep(for: .seconds(2)) }
-                    catch { return }
+                    catch {
+                        ParrotLog.failure(.ui, "SettingsView", error)
+                        return
+                    }
                 }
             }
             .sheet(isPresented: $showsHomeSetup) {
@@ -173,14 +176,16 @@ struct SettingsView: View {
                     imageMessage = "Downloaded image deleted."
                 }
             } catch is CancellationError {
+                ParrotLog.failure(.ui, "SettingsView.updateImage", CancellationError())
                 imageMessage = "Developer disk image download canceled."
             } catch {
+                ParrotLog.failure(.ui, "SettingsView.updateImage", error)
                 imageMessage = error.localizedDescription
             }
         }
     }
 
     private func refreshLogSize() {
-        logSize = try? ParrotLog.file.size()
+        logSize = ParrotLog.optional(.ui, "SettingsView.refreshLogSize", operation: { try ParrotLog.file?.size() })
     }
 }

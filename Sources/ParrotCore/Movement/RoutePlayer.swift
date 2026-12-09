@@ -80,7 +80,7 @@ public actor RoutePlayer: RoutePlaying {
         message: "Town needs \"Use real roads\" — turn it on in the Route tab or Settings, or use Park.")
     static let noStreetsNearby = ParrotError(
         code: "wander_no_streets_nearby",
-        message: "No streets near the middle of the area — move the centre onto a street.")
+        message: "No walkable streets near the starting point or inside the Wander area.")
     /// Ambient sessions only write when the reported point changes (plus a slow keep-alive).
     static let ambientKeepAlive = Duration.seconds(60)
     private var lastWrittenReport: (coordinate: Coordinate, at: Duration)?
@@ -177,10 +177,18 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     public func start(route: PlannedRoute, settings: MovementSettings, target: PlaybackTarget) async {
+        ParrotLog.write(.route, "Route start requested mode=\(route.mode) points=\(route.path.count) source=\(route.source) target=\(target.diagnosticLabel)")
         await begin(.route(route), settings: settings, target: target)
     }
 
     public func startAmbient(_ plan: AmbientPlan, settings: MovementSettings, target: PlaybackTarget) async {
+        switch plan {
+        case let .wander(area):
+            let style = if case .town = area.style { "town" } else { "park" }
+            ParrotLog.write(.wander, "Wander start requested style=\(style) mode=\(area.mode) radiusMeters=\(area.radiusMeters) favorites=\(area.favorites.count) target=\(target.diagnosticLabel)")
+        case let .house(area):
+            ParrotLog.write(.ambient, "House start requested activityLevel=\(area.activityLevel) target=\(target.diagnosticLabel)")
+        }
         await begin(.ambient(plan), settings: settings, target: target)
     }
 
@@ -224,6 +232,7 @@ public actor RoutePlayer: RoutePlaying {
                     plan: plan, settings: settings, seed: seed, start: ambientStart ?? Date(), signal: signal
                 )
             } catch {
+                ParrotLog.failure(.planner, "RoutePlayer.begin", error)
                 publishActivity(nil)
                 updateState(.failed(error))
                 return
@@ -328,6 +337,7 @@ public actor RoutePlayer: RoutePlaying {
                                     ))
                                 }
                             } catch {
+                                ParrotLog.failure(.planner, "RoutePlayer.begin", error)
                                 result = .failure(error)
                             }
                             await self?.completeDelivery(
@@ -358,6 +368,7 @@ public actor RoutePlayer: RoutePlaying {
                     result = .success(try await locationService.bindRouteLocation(udid: udid))
                 }
             } catch {
+                ParrotLog.failure(.planner, "RoutePlayer.requestBinding", error)
                 token.revoke()
                 result = .failure(error)
             }
@@ -395,26 +406,31 @@ public actor RoutePlayer: RoutePlaying {
 
     public func pause() {
         guard generation != nil, case let .playing(target) = state else { return }
+        ParrotLog.write(.playback, "Pause requested")
         updateState(.paused(target))
     }
 
     public func resume() {
         guard generation != nil, case let .paused(target) = state else { return }
+        ParrotLog.write(.playback, "Resume requested")
         updateState(.playing(target))
     }
 
     public func update(settings: MovementSettings) {
+        ParrotLog.write(.settings, "Playback settings repeat=\(settings.repeatMode) wobble=\(settings.gpsWobble) speedPercent=\(settings.speedPercent) signal=\(settings.signal)")
         simulator?.update(settings: settings)
         ambient?.update(settings: settings)
     }
 
     public func invalidateForShutdown() {
+        ParrotLog.write(.playback, "Playback invalidated for shutdown")
         shuttingDown = true
         transition = UUID()
         cancelPlayback()
     }
 
     public func stop() async {
+        if state != .idle { ParrotLog.write(.playback, "Stop requested") }
         let operation = UUID()
         transition = operation
         let settlingPhone = phoneToFence?.udid ?? pendingBinding?.udid ?? failedPhoneRoute?.udid
@@ -668,11 +684,17 @@ public actor RoutePlayer: RoutePlaying {
 
     private func publishActivity(_ activity: AmbientActivity?) {
         guard activity != lastActivity else { return }
+        if activity?.kind != lastActivity?.kind, let activity {
+            ParrotLog.write(.ambient, "Activity kind=\(activity.kind.rawValue)", level: .debug)
+        }
         lastActivity = activity
         activityContinuation.yield(activity)
     }
 
     public func cancelRoadPlanning() {
+        if streetLookup != nil || plannerWork != nil {
+            ParrotLog.write(.network, "Cancelling pending Town street planning", level: .debug)
+        }
         streetLookup = nil
         streetToken = nil
         planDeadlineTask?.cancel()
@@ -687,6 +709,7 @@ public actor RoutePlayer: RoutePlaying {
 
     /// A fetch failed or timed out: retry once after the gap, then stop cleanly.
     private func streetFetchFailed() {
+        ParrotLog.write(.wander, "Town street lookup returned no usable streets", level: .warning)
         if streetAttempts >= 2 {
             failPlayback(Self.streetsUnavailable)
         } else {
@@ -702,7 +725,7 @@ public actor RoutePlayer: RoutePlaying {
         let estimator = signalEstimator
         return StreetLookup(isAllowed: { true }, fetch: { request in
             let end = MovementGeodesy.destination(from: request.center, bearing: 90, distance: request.radius * 0.65)
-            guard var route = try? await planner.plan(mode: request.mode, waypoints: [request.center, end]),
+            guard var route = await ParrotLog.optionalAsync(.planner, "RoutePlayer.makeStreetLookup", operation: { try await planner.plan(mode: request.mode, waypoints: [request.center, end]) }),
                   !Task.isCancelled else { return nil }
             if let estimator { route = await estimator.annotate(route) }
             guard !Task.isCancelled, route.source == .roads else { return nil }
@@ -737,6 +760,7 @@ public actor RoutePlayer: RoutePlaying {
             do {
                 try await ContinuousClock().sleep(until: deadline)
             } catch {
+                ParrotLog.failure(.planner, "RoutePlayer.afterAmbientAdvance", error)
                 return
             }
             await self?.streetLookupTimedOut(id: id, token: token)
@@ -756,6 +780,7 @@ public actor RoutePlayer: RoutePlaying {
             do {
                 try await ContinuousClock().sleep(until: deadline)
             } catch {
+                ParrotLog.failure(.planner, "RoutePlayer.waitForPlannerSlot", error)
                 return
             }
             await self?.plannerSlotTimedOut(id: id)
@@ -773,6 +798,7 @@ public actor RoutePlayer: RoutePlaying {
 
     private func streetLookupTimedOut(id: UUID, token: UUID) {
         guard generation == id, streetToken == token else { return }
+        ParrotLog.write(.network, "Town streets lookup timed out", level: .warning)
         streetToken = nil
         planDeadlineTask = nil
         plannerWork?.task.cancel()
@@ -814,7 +840,7 @@ public actor RoutePlayer: RoutePlaying {
             // An old request may still be awaiting this estimator.
             guard !isStreetLookupInFlight else { return nil }
             switch area.style {
-            case .town: spot = area.center
+            case .town: spot = area.startPoint ?? area.center
             case let .park(paths): spot = ParkStreetGraph.startPoint(in: paths)
             }
             mode = area.mode == .drive ? .walk : area.mode
@@ -829,6 +855,13 @@ public actor RoutePlayer: RoutePlaying {
 
     private func updateState(_ newState: PlaybackState) {
         guard state != newState else { return }
+        switch newState {
+        case .idle: ParrotLog.write(.playback, "Playback idle")
+        case let .playing(target): ParrotLog.write(.playback, "Playback playing target=\(target.diagnosticLabel)")
+        case let .paused(target): ParrotLog.write(.playback, "Playback paused target=\(target.diagnosticLabel)")
+        case let .finished(target): ParrotLog.write(.playback, "Playback finished target=\(target.diagnosticLabel)")
+        case let .failed(error): ParrotLog.failure(.playback, "Playback failed", error)
+        }
         state = newState
         stateContinuation.yield(newState)
     }
@@ -840,12 +873,22 @@ public actor RoutePlayer: RoutePlaying {
             do {
                 try await clock.sleep(until: deadline)
             } catch {
+                ParrotLog.failure(.planner, "RoutePlayer.runClock", error)
                 return
             }
             guard !Task.isCancelled, await tick() else { return }
             deadline += interval
             let now = clock.now
             if deadline <= now { deadline = now + interval }
+        }
+    }
+}
+
+private extension PlaybackTarget {
+    var diagnosticLabel: String {
+        switch self {
+        case .phone: "phone"
+        case let .preview(scale): "preview scale=\(scale)"
         }
     }
 }

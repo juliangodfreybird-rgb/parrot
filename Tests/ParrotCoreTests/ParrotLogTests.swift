@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import ParrotPhone
+@testable import ParrotCore
 
 final class ParrotLogTests: XCTestCase {
     func testRolloverPreservesNewestCompleteEntries() throws {
@@ -85,5 +85,69 @@ final class ParrotLogTests: XCTestCase {
     private func makeLog(capacity: Int = 512 * 1024) -> (LogFile, URL) {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         return (LogFile(url: directory.appending(path: "parrot.log"), capacity: capacity), directory)
+    }
+}
+
+private final class LogCapture: @unchecked Sendable {
+    struct Entry {
+        let category: ParrotLog.Category
+        let level: ParrotLog.Level
+        let message: String
+    }
+
+    private let lock = NSLock()
+    private var storage: [Entry] = []
+    var entries: [Entry] { lock.withLock { storage } }
+
+    func append(_ category: ParrotLog.Category, _ level: ParrotLog.Level, _ message: String) {
+        lock.withLock { storage.append(Entry(category: category, level: level, message: message)) }
+    }
+}
+
+extension ParrotLogTests {
+    @MainActor func testOverpassReportsBanWithHTTPErrorOrJSONRemark() async throws {
+        for status in [403, 200] {
+            let capture = LogCapture()
+            let source = RoutePlanningConsent.streetTestConsent().source { request in
+                let url = try XCTUnwrap(request.url)
+                let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status,
+                                                            httpVersion: nil, headerFields: nil))
+                let text = status == 403 ? "<html><p>Your client is permanently banned.</p></html>"
+                    : #"{"remark":"Your client is permanently banned.","elements":[]}"#
+                return (Data(text.utf8), response)
+            }
+            let lookup = try XCTUnwrap(source.lookup())
+            let result = await ParrotLog.$sink.withValue(capture.append) {
+                await lookup.fetch(StreetRequest(center: wanderCenter, radius: 150, mode: .walk))
+            }
+            XCTAssertNil(result)
+            XCTAssertTrue(capture.entries.contains {
+                $0.category == .network && $0.level == .error
+                    && $0.message.contains("overpass-api.de") && $0.message.contains("status=\(status)")
+                    && $0.message.contains("permanently banned")
+            })
+        }
+    }
+
+    func testTownStartTooFarIsLogged() throws {
+        let capture = LogCapture()
+        let area = WanderArea(center: wanderCenter, radiusMeters: 150, startPoint: wanderPoint(2_000, 0))
+        try ParrotLog.$sink.withValue(capture.append) {
+            XCTAssertThrowsError(try TownWander(area: area, settings: MovementSettings(), seed: 1,
+                                                start: .now, signal: nil))
+        }
+        XCTAssertTrue(capture.entries.contains {
+            $0.category == .wander && $0.level == .error && $0.message.contains("wander_start_too_far")
+        })
+    }
+
+    func testCredentialsAndEmailAreRedacted() throws {
+        let safe = try XCTUnwrap(ParrotLog.safeMessage(
+            "user@example.com password=hunter2 token: short-token serial=AB12345 test 37.123456"
+        ))
+        for secret in ["user@example.com", "hunter2", "short-token", "AB12345", "37.123456"] {
+            XCTAssertFalse(safe.contains(secret))
+        }
+        XCTAssertTrue(safe.contains("37.123"))
     }
 }

@@ -1,12 +1,15 @@
 import ParrotCore
 import SwiftUI
+import UIKit
 
 @main
 struct ParrotPhoneApp: App {
     @State private var session: PhoneSession
 
     init() {
-        ParrotLog.write(.ui, "Launch: \(DiagnosticsExport.deviceHeader)")
+        ParrotLog.configure(fileURL: URL.applicationSupportDirectory
+            .appending(path: "Diagnostics/parrot.log"))
+        ParrotLog.write(.lifecycle, "Launch: \(DiagnosticsExport.deviceHeader)")
         let environment = ProcessInfo.processInfo.environment
         #if DEBUG
         let demo = environment["PARROT_DEMO"] == "1"
@@ -66,6 +69,9 @@ struct ParrotPhoneApp: App {
     var body: some Scene {
         WindowGroup {
             PhoneRootView(session: session, search: MapKitPlaceSearch())
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+                    ParrotLog.write(.lifecycle, "iOS app terminating")
+                }
                 .task(id: PairingStore.shared.revision) {
                     if let control = session.control as? IDevicePhoneLocationControl {
                         await session.reloadPairing(using: control)

@@ -100,6 +100,7 @@ struct MainWindow: View {
             } else {
                 LocationNotice {
                     acceptedLocationNotice = true
+                    ParrotLog.write(.settings, "acceptedLocationNotice=true")
                 }
                 .interactiveDismissDisabled()
                 .allowsQuitWhilePresented()
@@ -159,8 +160,11 @@ struct MainWindow: View {
                                             mode: ambient.wanderMode, favorites: ambient.favorites)
                                   },
                               parkPaths: ambient.wanderStyle == .park ? ambient.parkPaths : [],
+                              wanderStartPoint: ambient.wanderStyle == .town ? ambient.wanderStartPoint : nil,
+                              showsWanderStartZone: route.canEdit && ambient.isPlacingWanderStartPoint,
                               selectedFavoriteID: ambient.selectedFavoriteID,
-                              onSelectFavorite: route.canEdit && !ambient.isPlacingWanderCenter ? { id in
+                              onSelectFavorite: route.canEdit && !ambient.isPlacingWanderCenter &&
+                                  !ambient.isPlacingWanderStartPoint ? { id in
                                   if route.canEdit { ambient.selectFavorite(id) }
                               } : nil,
                               canDragCenter: route.canEdit,

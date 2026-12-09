@@ -130,6 +130,7 @@ final class PhoneLocationService: LocationService {
             if self.binding == binding { lastRouteSession = session }
             return session
         } catch {
+            ParrotLog.failure(.playback, "PhoneSession.setRouteLocation", error)
             uncertainBindings.insert(binding.session)
             if Self.isConnectionLoss(error) {
                 eventContinuation.yield(.sessionLost(udid: udid, session: session, reason: error.message))
@@ -162,6 +163,7 @@ final class PhoneLocationService: LocationService {
         do {
             try await control.clear()
         } catch {
+            ParrotLog.failure(.playback, "PhoneSession.clearLocation", error)
             throw Self.presentable(error)
         }
         resetConnection()
@@ -181,6 +183,7 @@ final class PhoneLocationService: LocationService {
                 try await control.resendTick(at: lastCoordinate)
             }
         } catch {
+            ParrotLog.failure(.playback, "PhoneSession.resend", error)
             if Self.isConnectionLoss(error) {
                 allowsResend = false
                 didFailWrite?()
@@ -208,11 +211,12 @@ final class PhoneLocationService: LocationService {
                 try await clearLocation(udid: udid)
                 continuation.yield(true)
             } catch {
+                ParrotLog.failure(.playback, "PhoneSession.shutdown", error)
                 continuation.yield(false)
             }
         }
         let timeout = Task {
-            try? await ContinuousClock().sleep(until: deadline)
+            await ParrotLog.optionalAsync(.playback, "PhoneSession.shutdown", operation: { try await ContinuousClock().sleep(until: deadline) })
             if !Task.isCancelled { continuation.yield(false) }
         }
         defer {
@@ -267,14 +271,14 @@ final class PhoneLocationService: LocationService {
 
     private func checkPhone(_ udid: String) throws(ParrotError) {
         guard udid == Self.udid else {
-            throw ParrotError(code: "no_device", message: "Parrot can change the location of this iPhone only.")
+            throw ParrotLog.recorded(.playback, code: "no_device", message: "Parrot can change the location of this iPhone only.")
         }
     }
 
     private func checkWrite(_ coordinate: Coordinate) throws(ParrotError) {
         guard !Task.isCancelled else { throw Self.cancelled }
         guard coordinate.isValid else {
-            throw ParrotError(code: "invalid_coordinate", message: "Choose a valid latitude and longitude.")
+            throw ParrotLog.recorded(.playback, code: "invalid_coordinate", message: "Choose a valid latitude and longitude.")
         }
         guard control.status == .ready else { throw Self.setupError }
     }
@@ -868,6 +872,7 @@ final class PhoneSession {
             }
             goHomePhase = .confirming
         } catch {
+            ParrotLog.failure(.playback, "PhoneSession.planGoHome", error)
             guard !Task.isCancelled else { return }
             resetGoHome()
             message = "Couldn't plan the drive. Use Restore to go back."
@@ -990,7 +995,10 @@ final class PhoneSession {
         guard moveTask == nil else { return }
         moveTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                do { try await Task.sleep(for: .seconds(1)) } catch {
+                    ParrotLog.failure(.playback, "PhoneSession.startMoveLoop", error)
+                    return
+                }
                 guard let self else { return }
                 await tick()
             }

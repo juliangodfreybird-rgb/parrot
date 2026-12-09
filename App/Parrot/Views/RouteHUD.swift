@@ -217,12 +217,12 @@ private struct PercentButton: NSViewRepresentable {
             repeated = false
             let start = ContinuousClock.now
             repeatTask = Task { [weak self] in
-                try? await Task.sleep(for: PercentRepeat.initialDelay)
+                await ParrotLog.optionalAsync(.ui, "RouteHUD.mouseDown", operation: { try await Task.sleep(for: PercentRepeat.initialDelay) })
                 while let self, !Task.isCancelled {
                     repeated = true
                     let repeatStep = PercentRepeat.step(after: start.duration(to: .now))
                     step?(repeatStep.amount)
-                    try? await Task.sleep(for: repeatStep.delay)
+                    await ParrotLog.optionalAsync(.ui, "RouteHUD.mouseDown", operation: { try await Task.sleep(for: repeatStep.delay) })
                 }
             }
         }

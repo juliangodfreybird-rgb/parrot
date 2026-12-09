@@ -43,6 +43,7 @@ struct AmbientMotion {
     private var rng: SplitMix64
     private var held: Coordinate?
     private var nextRefix = 0.0
+    private var refixOnFirstHold = false
     var refixInterval: ClosedRange<Double> = 60...300
     var refixMeters: ClosedRange<Double> = 1...5
     /// Weak signal makes re-fixes a little bigger and more frequent (off at night).
@@ -59,13 +60,21 @@ struct AmbientMotion {
             mode: mode, at: position, settings: settings, factor: 1, seed: seed, signal: signal)
     }
 
+    mutating func useCalmRefixes() {
+        refixInterval = 120...300
+        refixMeters = 1...4
+        weakSignalSensitive = false
+    }
+
     /// Stay where we are (finished simulator: holds with wobble and signal lag).
-    mutating func hold(seed: UInt64) {
+    mutating func hold(seed: UInt64, refixImmediately: Bool = false) {
+        if refixImmediately { held = nil }
+        refixOnFirstHold = refixImmediately
         begin(AmbientMotion.holdSimulator(mode: mode, at: position, settings: userSettings, factor: 1, seed: seed, signal: baseSignal),
               factor: 1, holding: true)
     }
 
-    mutating func move(route: PlannedRoute, speedFactor: Double, seed: UInt64) {
+    mutating func move(route: PlannedRoute, speedFactor: Double, seed: UInt64, useWalkingSpeedLimits: Bool = false) {
         let settings = AmbientMotion.effective(userSettings, factor: speedFactor)
         var route = route
         if let known = route.segments.last(where: { $0.signalEstimate != nil })?.signalEstimate { baseSignal = known }
@@ -74,7 +83,8 @@ struct AmbientMotion {
                 route.segments[index].signalEstimate = baseSignal
             }
         }
-        begin(MovementSimulator(route: route, settings: settings, seed: seed), factor: speedFactor, holding: false)
+        begin(MovementSimulator(route: route, settings: settings, seed: seed,
+                                useWalkingSpeedLimits: useWalkingSpeedLimits), factor: speedFactor, holding: false)
     }
 
     mutating func update(settings: MovementSettings) {
@@ -103,14 +113,15 @@ struct AmbientMotion {
         func interval(_ rng: inout SplitMix64, _ range: ClosedRange<Double>) -> Double {
             rng.uniform(in: range) * (weak ? 0.6 : 1)
         }
-        if held == nil {
-            held = sample.reported
-            nextRefix = clock + interval(&rng, refixInterval)
-        } else if userSettings.gpsWobble, clock >= nextRefix {
+        if userSettings.gpsWobble, refixOnFirstHold || (held != nil && clock >= nextRefix) {
             let meters = min(refixMeters.upperBound * (weak ? 1.3 : 1), rng.uniform(in: refixMeters) * (weak ? 1.3 : 1))
             held = MovementGeodesy.destination(from: sample.onPath, bearing: rng.uniform(in: 0...360), distance: meters)
             nextRefix = clock + interval(&rng, refixInterval)
+        } else if held == nil {
+            held = sample.reported
+            nextRefix = clock + interval(&rng, refixInterval)
         }
+        refixOnFirstHold = false
         if let held { sample.reported = held }
     }
 

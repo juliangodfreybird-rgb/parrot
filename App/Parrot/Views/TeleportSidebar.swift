@@ -65,7 +65,10 @@ struct TeleportSidebar: View {
                             }
                             Button("Delete", role: .destructive) {
                                 do throws(ParrotError) { try model.places.deleteFavorite(place.id) }
-                                catch { model.lastError = error }
+                                catch {
+                                    ParrotLog.failure(.ui, "TeleportSidebar.placesSection", error)
+                                    model.lastError = error
+                                }
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -144,6 +147,7 @@ struct TeleportSidebar: View {
             }
             return true
         } catch {
+            ParrotLog.failure(.ui, "TeleportSidebar.saveFavorite", error)
             model.lastError = error
             return false
         }

@@ -24,7 +24,7 @@ final class StartSpotStore {
         self.locator = locator
         self.defaults = defaults
         if let data = defaults.data(forKey: Self.key) {
-            startSpot = try? JSONDecoder().decode(Coordinate.self, from: data)
+            startSpot = ParrotLog.optional(.settings, "StartSpotStore.init", operation: { try JSONDecoder().decode(Coordinate.self, from: data) })
         }
     }
 
@@ -66,7 +66,7 @@ final class StartSpotStore {
     func remember(_ coordinate: Coordinate?) {
         guard startSpot == nil, let coordinate else { return }
         startSpot = coordinate
-        defaults.set(try? JSONEncoder().encode(coordinate), forKey: Self.key)
+        defaults.set(ParrotLog.optional(.settings, "StartSpotStore.remember", operation: { try JSONEncoder().encode(coordinate) }), forKey: Self.key)
     }
 
     func clear() {

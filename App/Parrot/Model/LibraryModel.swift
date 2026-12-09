@@ -111,6 +111,7 @@ final class LibraryModel {
             items = updated
             lastError = nil
         } catch {
+            ParrotLog.failure(.settings, "LibraryModel.commit", error)
             lastError = "Parrot couldn’t save your library. Please try again."
         }
     }
@@ -126,12 +127,12 @@ final class LibraryModel {
         struct Lossy: Decodable {
             let item: SavedItem?
             init(from decoder: any Decoder) throws {
-                item = try? SavedItem(from: decoder)
+                item = ParrotLog.optional(.settings, "LibraryModel.init", operation: { try SavedItem(from: decoder) })
             }
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let data = try? Data(contentsOf: file), let entries = try? decoder.decode([Lossy].self, from: data) {
+        if let data = ParrotLog.optional(.settings, "LibraryModel.load", operation: { try Data(contentsOf: file) }), let entries = ParrotLog.optional(.settings, "LibraryModel.load", operation: { try decoder.decode([Lossy].self, from: data) }) {
             return (normalized(entries.compactMap(\.item)), nil)
         }
         moveAside(file)
@@ -150,6 +151,6 @@ final class LibraryModel {
             target = directory.appending(path: "\(base)-\(n)")
             n += 1
         }
-        try? FileManager.default.moveItem(at: file, to: target)
+        ParrotLog.optional(.settings, "LibraryModel.moveAside", operation: { try FileManager.default.moveItem(at: file, to: target) })
     }
 }

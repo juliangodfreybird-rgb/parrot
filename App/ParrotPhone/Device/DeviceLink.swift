@@ -143,6 +143,7 @@ actor DeviceLink {
             try ffi.connect(pairing: pairing)
             tunnelOpen = true
         } catch {
+            ParrotLog.failure(.connection, "DeviceLink.connect", error)
             failConnection(error)
             throw error
         }
@@ -176,6 +177,7 @@ actor DeviceLink {
                     try ffi.mountDeveloperImage()
                     guard try ffi.developerImageMounted() else { throw DeviceLinkError.imageUnavailable }
                 } catch {
+                    ParrotLog.failure(.connection, "DeviceLink.prepareLocationSimulation", error)
                     if let revision { await imageDownloader?.invalidateCache(afterMountUsing: revision) }
                     throw error
                 }
@@ -184,6 +186,7 @@ actor DeviceLink {
             lastLocationActivity = .now
             publish(.ready)
         } catch {
+            ParrotLog.failure(.connection, "DeviceLink.prepareLocationSimulation", error)
             if tunnelOpen {
                 if error is CancellationError {
                     disconnect()

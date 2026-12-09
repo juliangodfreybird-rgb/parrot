@@ -161,6 +161,7 @@ struct TeleportTab: View {
 
     private func save(_ update: () throws -> Void) {
         do { try update() } catch {
+            ParrotLog.failure(.ui, "TeleportTab.save", error)
             placeError = (error as? ParrotError) ?? ParrotError(code: "places_write", message: error.localizedDescription)
         }
     }

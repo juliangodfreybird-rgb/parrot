@@ -100,7 +100,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
         }
         if let file {
             // DeviceLink publishes connection failures for Setup.
-            try? await open(file)
+            await ParrotLog.optionalAsync(.connection, "IDevicePhoneLocationControl.refreshPairing", operation: { try await open(file) })
         } else {
             resetSimulation()
             await link.pairingUnavailable()
@@ -119,8 +119,10 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
             resetSimulation()
             pairing = file
         } catch is CancellationError {
+            ParrotLog.failure(.connection, "IDevicePhoneLocationControl.open", CancellationError())
             throw CancellationError()
         } catch {
+            ParrotLog.failure(.connection, "IDevicePhoneLocationControl.open", error)
             resetSimulation()
             throw error
         }
@@ -147,6 +149,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
                 current = coordinate
                 startResending()
             } catch {
+                ParrotLog.failure(.connection, "IDevicePhoneLocationControl.setRouteLocation", error)
                 current = nil
                 stopResending()
                 throw error
@@ -179,10 +182,13 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
             try await link.setLocation(coordinate, reconnectWith: pairing)
             current = coordinate
         } catch is CancellationError {
+            ParrotLog.failure(.connection, "IDevicePhoneLocationControl.sendLocation", CancellationError())
             throw CancellationError()
         } catch DeviceLinkError.invalidCoordinate {
+            ParrotLog.failure(.connection, "IDevicePhoneLocationControl.sendLocation", DeviceLinkError.invalidCoordinate)
             throw DeviceLinkError.invalidCoordinate
         } catch {
+            ParrotLog.failure(.connection, "IDevicePhoneLocationControl.sendLocation", error)
             current = nil
             stopResending()
             throw error
@@ -217,7 +223,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
         await withOperation {
             guard !Task.isCancelled, let pairing else { return }
             // DeviceLink publishes a failure if the idle connection cannot be recovered.
-            try? await link.refreshLocationConnectionIfIdle(pairing: pairing, holding: current)
+            await ParrotLog.optionalAsync(.connection, "IDevicePhoneLocationControl.refreshLocationConnectionAfterBackground", operation: { try await link.refreshLocationConnectionIfIdle(pairing: pairing, holding: current) })
         }
     }
 

@@ -18,7 +18,17 @@ struct MapKitPlaceSearch: PlaceSearching {
     func search(_ query: String) async throws -> [PlaceResult] {
         let req = MKLocalSearch.Request()
         req.naturalLanguageQuery = query
-        let resp = try await MKLocalSearch(request: req).start()
+        let operation = "MapKit place search queryLength=\(query.count)"
+        let clock = ContinuousClock.now
+        ParrotLog.write(.network, "\(operation) started")
+        let resp: MKLocalSearch.Response
+        do {
+            resp = try await MKLocalSearch(request: req).start()
+        } catch {
+            ParrotLog.failure(.network, "\(operation) duration=\(clock.duration(to: .now))", error)
+            throw error
+        }
+        ParrotLog.write(.network, "\(operation) results=\(resp.mapItems.count) duration=\(clock.duration(to: .now))")
         return resp.mapItems.prefix(6).map {
             let c = $0.placemark.coordinate
             return PlaceResult(name: $0.name ?? "Place",

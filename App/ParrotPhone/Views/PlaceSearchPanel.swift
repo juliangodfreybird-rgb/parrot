@@ -251,6 +251,7 @@ struct PlaceSearchPanel: View {
                 results = matches
                 message = matches.isEmpty ? "No places found." : nil
             } catch {
+                ParrotLog.failure(.network, "PlaceSearchPanel.performSearch", error)
                 if !Task.isCancelled { message = "Couldn’t search for places. Try again." }
             }
         }

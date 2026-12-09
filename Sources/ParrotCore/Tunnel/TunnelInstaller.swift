@@ -90,10 +90,15 @@ enum TunnelInstaller {
             do {
                 try process.run()
             } catch {
+                ParrotLog.failure(.tunnel, "TunnelInstaller.run", error)
                 continuation.resume(returning: self.error(exitStatus: 1, output: ""))
             }
         }
-        if let result { throw result }
+        if let result {
+            ParrotLog.failure(.tunnel, "Installer action \(action) failed", result)
+            throw result
+        }
+        ParrotLog.write(.tunnel, "Installer action \(action) completed")
     }
 }
 #endif

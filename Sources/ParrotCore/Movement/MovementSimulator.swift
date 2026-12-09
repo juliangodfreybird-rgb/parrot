@@ -59,6 +59,10 @@ public struct MovementSimulator: Sendable {
     private var completedSteps = 0
 
     public init(route: PlannedRoute, settings: MovementSettings, seed: UInt64) {
+        self.init(route: route, settings: settings, seed: seed, useWalkingSpeedLimits: false)
+    }
+
+    init(route: PlannedRoute, settings: MovementSettings, seed: UInt64, useWalkingSpeedLimits: Bool) {
         self.settings = settings
         speedMultiplier = Self.multiplier(for: settings.speedPercent)
         mode = route.mode
@@ -104,6 +108,8 @@ public struct MovementSimulator: Sendable {
                 } else {
                     speed = route.mode.defaultSpeedMps
                 }
+            } else if useWalkingSpeedLimits, let typical = segment?.typicalSpeedMps {
+                speed = min(cruiseLimit, typical)
             }
             legs.append(MovementTrack.Leg(start: a, end: b, length: length, cruiseSpeed: speed, segment: segment))
             passLength += length
@@ -211,6 +217,8 @@ public struct MovementSimulator: Sendable {
             elapsed = updatedElapsed
         }
 
+        let previousPass = motion.pass
+        let wasFinished = motion.finished
         var remainder = elapsed - Double(completedSteps) * Self.step
         while remainder + 1e-10 >= Self.step {
             let next = nextNoise(using: &random)
@@ -225,6 +233,12 @@ public struct MovementSimulator: Sendable {
             remainder = elapsed - Double(completedSteps) * Self.step
         }
 
+        if motion.pass != previousPass {
+            ParrotLog.write(.route, "Simulator completed route pass=\(motion.pass) repeat=\(settings.repeatMode)", level: .debug)
+        }
+        if motion.finished && !wasFinished {
+            ParrotLog.write(.route, "Simulator reached route end", level: .debug)
+        }
         guard remainder > 1e-10 else { return sample(motion: motion, noise: noise, phoneTick: phoneTick) }
         // Sample a partial step without committing it or consuming its random draws.
         var nextRandom = random

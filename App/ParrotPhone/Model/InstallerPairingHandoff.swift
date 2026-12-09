@@ -1,3 +1,4 @@
+import ParrotCore
 import Darwin
 import Foundation
 
@@ -39,7 +40,7 @@ enum InstallerPairingHandoff {
             }
         }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { try? handle.close() }
+        defer { ParrotLog.optional(.pairing, "InstallerPairingHandoff.read", operation: { try handle.close() }) }
 
         var metadata = stat()
         guard fstat(descriptor, &metadata) == 0 else { throw filesystemError() }

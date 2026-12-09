@@ -33,6 +33,9 @@ struct SetupView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     Toggle("I turned it on", isOn: $vpnConfirmed)
+                        .onChange(of: vpnConfirmed) { _, value in
+                            ParrotLog.write(.settings, "vpnConfirmed=\(value)")
+                        }
                 }
             }
             section(2, title: "Import a pairing file", complete: store.identity != nil) {
@@ -51,6 +54,9 @@ struct SetupView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     Toggle("I turned it on", isOn: $developerModeConfirmed)
+                        .onChange(of: developerModeConfirmed) { _, value in
+                            ParrotLog.write(.settings, "developerModeConfirmed=\(value)")
+                        }
                 }
             }
             section(4, title: "Test the connection", complete: testResult == .ready && model.isConnected) {

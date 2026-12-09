@@ -58,7 +58,7 @@ struct AmbientPlayerTests {
         let tick = try #require(await driver.next())
         try await waitUntil {
             _ = await tick()
-            return await log.values.contains { $0?.description == "Exploring Elm St" }
+            return await log.values.contains { $0?.description == "Strolling down Elm St" }
         }
         now.advance(.seconds(90))
         try await drive(tick, ticks: 150)
@@ -123,7 +123,7 @@ struct AmbientPlayerTests {
                                  streetSource: RoutePlanningConsent.streetTestConsent().source(transport.load),
                                  realNow: now.now, phoneClock: clock) { _ in }
         let center = wanderPoint(30, -45)
-        let plan = AmbientPlan.wander(WanderArea(center: center, radiusMeters: 150))
+        let plan = AmbientPlan.wander(WanderArea(center: center, radiusMeters: 150, startPoint: center))
         await player.startAmbient(plan, settings: .init(gpsWobble: true, signal: .manual(.one)),
                                   target: .phone(udid: "phone"))
         var driver = ticks.makeAsyncIterator()

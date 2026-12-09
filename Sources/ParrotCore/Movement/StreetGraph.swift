@@ -9,6 +9,9 @@ struct StreetGraph: Sendable {
         let kind: RoadKind
         let length: Double
         let drawn: Bool
+        let walkingCost: Double
+        let busyRoad: Bool
+        let parkTrail: Bool
 
         func other(than node: Int) -> Int { node == a ? b : a }
     }
@@ -16,6 +19,7 @@ struct StreetGraph: Sendable {
     let nodes: [Coordinate]
     let edges: [Edge]
     let adjacent: [[Int]]
+    let places: [TownPlace]
 
     struct Builder {
         var nodes: [Coordinate] = []
@@ -29,17 +33,20 @@ struct StreetGraph: Sendable {
         }
 
         mutating func connect(_ a: Int, _ b: Int, name: String? = nil, kind: RoadKind = .footpath,
-                              drawn: Bool = true) {
+                              drawn: Bool = true, walkingCost: Double = 1, busyRoad: Bool = false,
+                              parkTrail: Bool = false) {
             guard a != b else { return }
             let length = MovementGeodesy.distance(from: nodes[a], to: nodes[b])
             guard length >= minimumEdgeLength, pairs.insert([min(a, b), max(a, b)]).inserted else { return }
-            edges.append(Edge(a: a, b: b, name: name, kind: kind, length: length, drawn: drawn))
+            edges.append(Edge(a: a, b: b, name: name, kind: kind, length: length, drawn: drawn,
+                              walkingCost: walkingCost, busyRoad: busyRoad, parkTrail: parkTrail))
         }
 
-        func build() -> StreetGraph { StreetGraph(nodes: nodes, edges: edges) }
+        func build(places: [TownPlace] = []) -> StreetGraph { StreetGraph(nodes: nodes, edges: edges, places: places) }
     }
 
-    private init(nodes: [Coordinate], edges: [Edge]) {
+    private init(nodes: [Coordinate], edges: [Edge], places: [TownPlace] = []) {
+        self.places = places
         self.nodes = nodes
         self.edges = edges
         var adjacent = Array(repeating: [Int](), count: nodes.count)
@@ -89,7 +96,7 @@ struct StreetGraph: Sendable {
                 bestDistance = nearest
             }
         }
-        return StreetGraph(nodes: nodes, edges: edges.enumerated().compactMap { best.contains($0.offset) ? $0.element : nil })
+        return StreetGraph(nodes: nodes, edges: edges.enumerated().compactMap { best.contains($0.offset) ? $0.element : nil }, places: places)
     }
 
     /// Shortest walk (both directions, U-turns allowed) to the nearest node touching an
@@ -142,7 +149,7 @@ struct StreetGraph: Sendable {
         let kx = 111_320 * cos(coordinate.latitude * .pi / 180)
         let ky = 110_540.0
         func plane(_ c: Coordinate) -> (Double, Double) {
-            ((c.longitude - coordinate.longitude) * kx, (c.latitude - coordinate.latitude) * ky)
+            ((c.longitude - coordinate.longitude).remainder(dividingBy: 360) * kx, (c.latitude - coordinate.latitude) * ky)
         }
         var best: Snap?
         for (id, edge) in edges.enumerated() {
@@ -155,31 +162,53 @@ struct StreetGraph: Sendable {
             guard distance < (best?.distance ?? .infinity) else { continue }
             let point = t <= 0 ? self.nodes[edge.a] : t >= 1 ? self.nodes[edge.b]
                 : Coordinate(latitude: self.nodes[edge.a].latitude + t * (self.nodes[edge.b].latitude - self.nodes[edge.a].latitude),
-                             longitude: self.nodes[edge.a].longitude + t * (self.nodes[edge.b].longitude - self.nodes[edge.a].longitude))
+                             longitude: (self.nodes[edge.a].longitude + t * (self.nodes[edge.b].longitude
+                                - self.nodes[edge.a].longitude).remainder(dividingBy: 360)).remainder(dividingBy: 360))
             best = Snap(point: point, edge: id, distance: distance, node: t < 0.5 ? edge.a : edge.b)
         }
         return best
     }
 
-    func shortestPath(from start: Int, to destination: Int) -> [Int]? {
+    func shortestPath(from start: Int, to destination: Int, avoiding excludedEdge: Int? = nil,
+                      maximumCost: Double = .infinity) -> [Int]? {
+        paths(from: start, stoppingAt: destination, avoiding: excludedEdge, maximumCost: maximumCost)
+            .route(to: destination, in: self)
+    }
+
+    struct Paths {
+        let start: Int
+        let parent: [Int: Int]
+        let costs: [Int: Double]
+        let lengths: [Int: Double]
+
+        func route(to destination: Int, in graph: StreetGraph) -> [Int]? {
+            guard costs[destination] != nil else { return nil }
+            return graph.path(to: destination, from: start, parent: parent)
+        }
+    }
+
+    func paths(from start: Int, stoppingAt destination: Int? = nil, avoiding excludedEdge: Int? = nil,
+               maximumCost: Double = .infinity) -> Paths {
         var parent: [Int: Int] = [:]
-        var distance = [start: 0.0]
+        var costs = [start: 0.0]
+        var lengths = [start: 0.0]
         var queue = DistanceQueue()
         queue.push((node: start, distance: 0))
         while let entry = queue.pop() {
-            if entry.node == destination { return path(to: destination, from: start, parent: parent) }
-            guard entry.distance == distance[entry.node] else { continue }
-            for id in adjacent[entry.node] {
+            guard entry.distance == costs[entry.node] else { continue }
+            if entry.node == destination { break }
+            for id in adjacent[entry.node] where id != excludedEdge {
                 let edge = edges[id]
                 let next = edge.other(than: entry.node)
-                let candidate = entry.distance + edge.length
-                guard candidate < distance[next, default: .infinity] else { continue }
-                distance[next] = candidate
+                let candidate = entry.distance + edge.length * edge.walkingCost
+                guard candidate <= maximumCost, candidate < costs[next, default: .infinity] else { continue }
+                costs[next] = candidate
+                lengths[next] = lengths[entry.node, default: 0] + edge.length
                 parent[next] = id
                 queue.push((node: next, distance: candidate))
             }
         }
-        return nil
+        return Paths(start: start, parent: parent, costs: costs, lengths: lengths)
     }
 
     private func path(to end: Int, from start: Int, parent: [Int: Int]) -> [Int] {
@@ -267,6 +296,19 @@ struct StreetRequest: Sendable {
     let center: Coordinate
     let radius: Double
     let mode: TravelMode
+    var startPoint: Coordinate? = nil
+
+    var streetRadius: Double { radius + min(150, max(35, radius * 0.15)) }
+
+    var fetchRadius: Double {
+        guard let startPoint, startPoint.isValid else { return streetRadius }
+        let distance = MovementGeodesy.distance(from: center, to: startPoint)
+        return max(streetRadius, min(radius + 805, distance) + 150)
+    }
+
+    func containsStreet(_ coordinate: Coordinate) -> Bool {
+        coordinate.isValid && MovementGeodesy.distance(from: center, to: coordinate) <= fetchRadius
+    }
 
     func contains(_ coordinate: Coordinate) -> Bool {
         coordinate.isValid && MovementGeodesy.distance(from: center, to: coordinate) <= radius

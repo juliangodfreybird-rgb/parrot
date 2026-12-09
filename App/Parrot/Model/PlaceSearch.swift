@@ -77,7 +77,11 @@ final class PlaceSearch {
         // the pin synchronously, including when a result is added to a route.
         searchedText = text
         searchTask = Task { [weak self] in
-            try? await Task.sleep(for: delay)
+            do { try await Task.sleep(for: delay) }
+            catch {
+                ParrotLog.failure(.network, "MapKit search debounce", error)
+                return
+            }
             guard let self, !Task.isCancelled else { return }
             let request = MKLocalSearch.Request()
             request.naturalLanguageQuery = text
@@ -85,7 +89,13 @@ final class PlaceSearch {
             let search = MKLocalSearch(request: request)
             activeSearch = search
             isSearching = true
-            let response = try? await search.start()
+            let operation = "MapKit address/POI search queryLength=\(text.count)"
+            let clock = ContinuousClock.now
+            ParrotLog.write(.network, "\(operation) started")
+            let response: MKLocalSearch.Response? = await ParrotLog.optionalAsync(.network, operation) {
+                try await search.start()
+            }
+            ParrotLog.write(.network, "\(operation) results=\(response?.mapItems.count ?? 0) duration=\(clock.duration(to: .now))")
             guard !Task.isCancelled, activeSearch === search else { return }
             suggestions = Array((response?.mapItems ?? []).lazy.compactMap { item -> Suggestion? in
                 let coordinate: CLLocationCoordinate2D

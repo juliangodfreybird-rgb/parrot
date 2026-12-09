@@ -103,7 +103,10 @@ struct AmbientOverpassTests {
                 way(2, [3, 4, 5], "Sidewalk", ["highway": "footway", "footway": "sidewalk"]),
                 way(3, [5, 6], "Driveway", ["highway": "service", "service": "driveway"]),
                 way(4, [6, 7], "Aisle", ["highway": "service", "service": "parking_aisle"]),
-                way(5, [7, 8], "Plain service", ["highway": "service"]),
+                way(5, [5, 8], "Plain service", ["highway": "service"]),
+                way(10, [5, 13], "Alley", ["highway": "service", "service": "alley"]),
+                way(11, [5, 14], "Private despite foot tag", ["highway": "service", "access": "private", "foot": "yes"]),
+                way(12, [5, 15], "Closed Street", ["highway": "residential", "access": "no", "foot": "yes"]),
                 way(6, [8, 9], "Private foot", ["highway": "footway", "foot": "private"]),
                 way(7, [9, 10], "Customers", ["highway": "footway", "access": "customers"]),
                 way(8, [10, 11], "Plaza", ["highway": "pedestrian", "area": "yes"]),
@@ -114,7 +117,41 @@ struct AmbientOverpassTests {
         }
         let lookup = try #require(RoutePlanningConsent.streetTestConsent().source(transport).lookup())
         let graph = try #require(await lookup.fetch(StreetRequest(center: wanderCenter, radius: 300, mode: .walk)))
-        #expect(Set(graph.edges.compactMap(\.name)) == ["Maple Ct", "Sidewalk"])
+        #expect(Set(graph.edges.compactMap(\.name)) == ["Maple Ct", "Sidewalk", "Plain service"])
+    }
+
+    @Test func parsesNodeWayAndRelationPlacesWithHoursInTheStreetRequest() async throws {
+        let source = RoutePlanningConsent.streetTestConsent().source { request in
+            let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self).removingPercentEncoding ?? ""
+            #expect(body.contains("out center"))
+            #expect(body.contains("out bb"))
+            #expect(body.contains("nwr[\"shop\"]"))
+            let json = """
+            {"elements":[
+              {"type":"way","id":1,"nodes":[10,11,12],"tags":{"highway":"residential"}},
+              {"type":"node","id":10,"lat":40.002,"lon":-75.002},
+              {"type":"node","id":11,"lat":40.002,"lon":-75.001},
+              {"type":"node","id":12,"lat":40.002,"lon":-74.997},
+              {"type":"node","id":10,"lat":40.002,"lon":-75.002,"tags":{"amenity":"bench"}},
+              {"type":"way","id":2,"center":{"lat":40.002,"lon":-75.001},"tags":{"shop":"bakery","name":"Elm Bakery","opening_hours":"Mo-Su 07:00-21:00"}},
+              {"type":"relation","id":3,"center":{"lat":40.002,"lon":-75.002},"tags":{"leisure":"park","name":"Elm Park"}},
+              {"type":"relation","id":3,"bounds":{"minlat":40.001,"maxlat":40.003,"minlon":-75.003,"maxlon":-75.001},"tags":{"leisure":"park"}}
+            ]}
+            """
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(json.utf8), response)
+        }
+        let lookup = try #require(source.lookup())
+        let area = StreetRequest(center: wanderCenter, radius: 150, mode: .walk, startPoint: wanderPoint(430, 0))
+        let graph = try #require(await lookup.fetch(area))
+        #expect(graph.edges.count == 2)
+        #expect(Set(graph.places.map(\.kind)) == [.bench, .bakery, .park])
+        #expect(graph.places.count == 3)
+        let bakery = try #require(graph.places.first { $0.kind == .bakery })
+        #expect(bakery.name == "Elm Bakery")
+        #expect(bakery.coordinate.longitude == -75.001)
+        #expect(bakery.openingHours == "Mo-Su 07:00-21:00")
+        #expect(graph.places.first { $0.kind == .park }?.bounds?.contains(wanderCenter) == true)
     }
 
     @Test func offAndRevokedBeforeDispatchNeverReachTransport() async throws {

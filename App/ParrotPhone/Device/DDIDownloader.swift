@@ -1,3 +1,4 @@
+import ParrotCore
 import CryptoKit
 import Darwin
 import Foundation
@@ -59,7 +60,7 @@ actor DDIDownloader {
             }()
             for await fraction in updates { await progress(fraction) }
             let (temporary, response) = try await download
-            defer { try? FileManager.default.removeItem(at: temporary) }
+            defer { ParrotLog.optional(.ddi, "DDIDownloader.init", operation: { try FileManager.default.removeItem(at: temporary) }) }
             let http = response as? HTTPURLResponse
             let status = http?.statusCode
             guard status == 200 else {
@@ -104,7 +105,7 @@ actor DDIDownloader {
 
             let staging = stagingDirectory
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: staging) }
+            defer { ParrotLog.optional(.ddi, "DDIDownloader.download", operation: { try FileManager.default.removeItem(at: staging) }) }
             try excludeFromBackup(staging)
             ParrotLog.write(.ddi, "Downloading developer disk image from \(Self.source.host ?? "GitHub")")
             await progress(0)
@@ -137,8 +138,10 @@ actor DDIDownloader {
             ParrotLog.write(.ddi, "Installed developer disk image")
             await progress(1)
         } catch let failure as Failure {
+            ParrotLog.failure(.ddi, "DDIDownloader.download", failure)
             throw failure
         } catch is CancellationError {
+            ParrotLog.failure(.ddi, "DDIDownloader.download", CancellationError())
             throw CancellationError()
         } catch {
             ParrotLog.write(.ddi, "DDI storage update failed (\(ParrotLog.errorCode(error)))", level: .error)
@@ -181,6 +184,7 @@ actor DDIDownloader {
                 at: directory.deletingLastPathComponent(), includingPropertiesForKeys: nil
             )
         } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            ParrotLog.failure(.ddi, "DDIDownloader.cleanStaging", error)
             return
         }
         for sibling in siblings where sibling.lastPathComponent.hasPrefix(".ddi-") {
@@ -194,6 +198,7 @@ actor DDIDownloader {
         do {
             try FileManager.default.removeItem(at: url)
         } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            ParrotLog.failure(.ddi, "DDIDownloader.removeIfPresent", error)
             return
         }
     }
@@ -220,6 +225,7 @@ actor DDIDownloader {
                 return (trustCacheEntry as? [String: Any])?["Digest"] as? Data == trustCache
             }
         } catch {
+            ParrotLog.failure(.ddi, "DDIDownloader.isValid", error)
             try Task.checkCancellation()
             return false
         }
@@ -227,7 +233,7 @@ actor DDIDownloader {
 
     private static func digest(of url: URL) throws -> Data {
         let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
+        defer { ParrotLog.optional(.ddi, "DDIDownloader.digest", operation: { try file.close() }) }
         var hash = SHA384()
         while let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty {
             try Task.checkCancellation()

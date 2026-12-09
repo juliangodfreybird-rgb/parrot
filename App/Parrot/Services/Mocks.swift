@@ -13,7 +13,7 @@ actor MockTunnelProvider: TunnelProvider {
 
     func start() async throws(ParrotError) {
         publish(.starting)
-        try? await Task.sleep(for: .milliseconds(800))
+        await ParrotLog.optionalAsync(.ui, "Mocks.start", operation: { try await Task.sleep(for: .milliseconds(800)) })
         connectedAt = .now
         publish(.running)
     }
@@ -59,7 +59,7 @@ actor MockLocationService: LocationService {
         let paired = connectedAt.map { $0.duration(to: .now) >= .seconds(5) } ?? false
         let developerMode = developerModeAvailableAt.map { $0 <= .now } ?? false
         guard udid == phone.udid, try await !devices().isEmpty else {
-            throw ParrotError(code: "no_device", message: "Connect your iPhone with a cable and unlock it.")
+            throw ParrotLog.recorded(.ui, code: "no_device", message: "Connect your iPhone with a cable and unlock it.")
         }
         return DeviceReadiness(phone: phone, paired: paired,
                                developerModeEnabled: paired ? developerMode : nil,
@@ -69,9 +69,9 @@ actor MockLocationService: LocationService {
 
     func revealDeveloperModeOption(udid: String) async throws(ParrotError) {
         guard try await readiness(udid: udid).paired else {
-            throw ParrotError(code: "not_trusted", message: "Tap Trust on your iPhone to continue.")
+            throw ParrotLog.recorded(.ui, code: "not_trusted", message: "Tap Trust on your iPhone to continue.")
         }
-        try? await Task.sleep(for: .milliseconds(500))
+        await ParrotLog.optionalAsync(.ui, "Mocks.revealDeveloperModeOption", operation: { try await Task.sleep(for: .milliseconds(500)) })
         if developerModeAvailableAt == nil {
             developerModeAvailableAt = .now.advanced(by: .seconds(5))
         }
@@ -80,12 +80,12 @@ actor MockLocationService: LocationService {
     func prepareDeveloperTools(udid: String,
                                progress: @escaping @Sendable (Double?) -> Void) async throws(ParrotError) {
         guard try await readiness(udid: udid).developerModeEnabled == true else {
-            throw ParrotError(code: "developer_mode_off", message: "Turn on Developer Mode on your iPhone first.")
+            throw ParrotLog.recorded(.ui, code: "developer_mode_off", message: "Turn on Developer Mode on your iPhone first.")
         }
         progress(nil)
-        try? await Task.sleep(for: .milliseconds(450))
+        await ParrotLog.optionalAsync(.ui, "Mocks.prepareDeveloperTools", operation: { try await Task.sleep(for: .milliseconds(450)) })
         for step in 1...10 {
-            try? await Task.sleep(for: .milliseconds(230))
+            await ParrotLog.optionalAsync(.ui, "Mocks.prepareDeveloperTools", operation: { try await Task.sleep(for: .milliseconds(230)) })
             progress(Double(step) / 10)
         }
         toolsPrepared = true
@@ -93,11 +93,11 @@ actor MockLocationService: LocationService {
 
     func setLocation(_ coordinate: Coordinate, udid: String) async throws(ParrotError) -> LocationSessionID {
         guard try await readiness(udid: udid).isReady else {
-            throw ParrotError(code: "not_ready", message: "Finish setting up your iPhone first.")
+            throw ParrotLog.recorded(.ui, code: "not_ready", message: "Finish setting up your iPhone first.")
         }
-        try? await Task.sleep(for: .milliseconds(650))
-        guard !Task.isCancelled else { throw ParrotError(code: "cancelled", message: "The request was cancelled.") }
-        guard !closed else { throw ParrotError(code: "engine_crashed", message: "The demo helper stopped.") }
+        await ParrotLog.optionalAsync(.ui, "Mocks.setLocation", operation: { try await Task.sleep(for: .milliseconds(650)) })
+        guard !Task.isCancelled else { throw ParrotLog.recorded(.ui, code: "cancelled", message: "The request was cancelled.") }
+        guard !closed else { throw ParrotLog.recorded(.ui, code: "engine_crashed", message: "The demo helper stopped.") }
         heldCoordinate = coordinate
         requestID += 1
         return LocationSessionID(generation: generation, requestID: requestID)
@@ -123,7 +123,7 @@ actor MockLocationService: LocationService {
 
     func clearLocation(udid: String) async throws(ParrotError) {
         _ = try await readiness(udid: udid)
-        try? await Task.sleep(for: .milliseconds(450))
+        await ParrotLog.optionalAsync(.ui, "Mocks.clearLocation", operation: { try await Task.sleep(for: .milliseconds(450)) })
         heldCoordinate = nil
     }
 
@@ -138,9 +138,9 @@ actor MockLocationService: LocationService {
 struct MockRoutePlanner: RoutePlanner {
     func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
         guard waypoints.count >= 2, waypoints.allSatisfy(\.isValid) else {
-            throw ParrotError(code: "invalid_waypoints", message: "Add two valid points to plan a route.")
+            throw ParrotLog.recorded(.ui, code: "invalid_waypoints", message: "Add two valid points to plan a route.")
         }
-        try? await Task.sleep(for: .milliseconds(180))
+        await ParrotLog.optionalAsync(.ui, "Mocks.plan", operation: { try await Task.sleep(for: .milliseconds(180)) })
         let speed: Double = switch mode {
         case .walk: 4.8 / 3.6
         case .bike: 18 / 3.6
@@ -215,7 +215,7 @@ actor MockRoutePlayer: RoutePlaying {
                 }
                 nextTick += interval
                 if nextTick <= clock.now { nextTick = clock.now + interval }
-                try? await clock.sleep(until: nextTick)
+                await ParrotLog.optionalAsync(.ui, "Mocks.start", operation: { try await clock.sleep(until: nextTick) })
             }
         }
     }
@@ -238,7 +238,7 @@ actor MockRoutePlayer: RoutePlaying {
                 guard await self?.ambientTick(&wanderer, target: target) == true else { return }
                 nextTick += interval
                 if nextTick <= clock.now { nextTick = clock.now + interval }
-                try? await clock.sleep(until: nextTick)
+                await ParrotLog.optionalAsync(.ui, "Mocks.startAmbient", operation: { try await clock.sleep(until: nextTick) })
             }
         }
     }
@@ -261,6 +261,7 @@ actor MockRoutePlayer: RoutePlaying {
                 lastAcknowledgedFix = fix
                 fixFeed.yield(fix)
             } catch {
+                ParrotLog.failure(.ui, "Mocks.ambientTick", error)
                 if !Task.isCancelled { publish(.failed(error)) }
                 return false
             }
@@ -359,6 +360,7 @@ actor MockRoutePlayer: RoutePlaying {
                 lastAcknowledgedFix = fix
                 fixFeed.yield(fix)
             } catch {
+                ParrotLog.failure(.ui, "Mocks.tick", error)
                 if !Task.isCancelled { publish(.failed(error)) }
                 return false
             }
@@ -524,10 +526,10 @@ actor MockCellTowerData: CellTowerData {
 
     func download(countryCode: String, progress: @escaping @Sendable (Double?) -> Void) async throws(ParrotError) {
         guard tokenSaved else {
-            throw ParrotError(code: "missing_token", message: "Save your OpenCelliD token before downloading.")
+            throw ParrotLog.recorded(.ui, code: "missing_token", message: "Save your OpenCelliD token before downloading.")
         }
         guard var country = availableCountries.first(where: { $0.id == countryCode }) else {
-            throw ParrotError(code: "unknown_country", message: "Choose a country to download.")
+            throw ParrotLog.recorded(.ui, code: "unknown_country", message: "Choose a country to download.")
         }
 
         progress(nil)
@@ -536,7 +538,8 @@ actor MockCellTowerData: CellTowerData {
                 try await Task.sleep(for: .milliseconds(120))
                 try Task.checkCancellation()
             } catch {
-                throw ParrotError(code: "cancelled", message: "Download cancelled.")
+                ParrotLog.failure(.ui, "Mocks.download", error)
+                throw ParrotLog.recorded(.ui, code: "cancelled", message: "Download cancelled.")
             }
             progress(Double(step) / 20)
         }

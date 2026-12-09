@@ -57,12 +57,18 @@ final class RouteModel {
     }
 
     var units: RouteUnits {
-        didSet { defaults.set(units.rawValue, forKey: PreferenceKey.units) }
+        didSet {
+            defaults.set(units.rawValue, forKey: PreferenceKey.units)
+            if units != oldValue { ParrotLog.write(.settings, "routeUnits=\(units.rawValue)") }
+        }
     }
     var advancedControls: Bool {
         didSet {
             defaults.set(advancedControls, forKey: PreferenceKey.advanced)
-            if advancedControls != oldValue { updatePlaybackSettings() }
+            if advancedControls != oldValue {
+                ParrotLog.write(.settings, "advancedRouteControls=\(advancedControls)")
+                updatePlaybackSettings()
+            }
         }
     }
     private(set) var speedPercent: Int
@@ -142,6 +148,7 @@ final class RouteModel {
         guard speedPercent != percent else { return }
         speedPercent = percent
         defaults.set(percent, forKey: PreferenceKey.speedPercent)
+        ParrotLog.write(.settings, "routeSpeedPercent=\(percent)")
         updatePlaybackSettings()
     }
 
@@ -150,6 +157,7 @@ final class RouteModel {
         signalSetting = signal
         let value = if case let .manual(level) = signal { level.rawValue } else { 0 }
         defaults.set(value, forKey: PreferenceKey.signal)
+        ParrotLog.write(.settings, "routeManualSignal=\(value)")
         updatePlaybackSettings()
     }
 
@@ -282,7 +290,10 @@ final class RouteModel {
         planTask = Task { [weak self, mode, signalEstimator] in
             do {
                 try await Task.sleep(for: .milliseconds(500))
-            } catch { return }
+            } catch {
+                ParrotLog.failure(.route, "RouteModel.replan", error)
+                return
+            }
             do throws(ParrotError) {
                 let result = try await planner.plan(mode: mode, waypoints: points)
                 guard !Task.isCancelled else { return }
@@ -296,6 +307,7 @@ final class RouteModel {
                 self?.plannedRouteUsesTowers = annotation.usedTowerData
                 self?.plannedRoute = annotation.route
             } catch {
+                ParrotLog.failure(.route, "RouteModel.replan", error)
                 guard !Task.isCancelled else { return }
                 self?.planningError = error
             }
@@ -421,7 +433,10 @@ final class RouteModel {
             while !Task.isCancelled, await self?.publishPendingSample() == true {
                 do {
                     try await Task.sleep(for: .milliseconds(250))
-                } catch { return }
+                } catch {
+                    ParrotLog.failure(.route, "RouteModel.enqueueSample", error)
+                    return
+                }
             }
         }
     }

@@ -172,7 +172,10 @@ struct PhoneRootView: View {
                 .allowsHitTesting(false)
                 .task {
                     do { try await Task.sleep(for: .seconds(3)) }
-                    catch { return }
+                    catch {
+                        ParrotLog.failure(.ui, "PhoneRootView", error)
+                        return
+                    }
                     pairingStore.dismissInstallerImportConfirmation()
                 }
         }
@@ -388,8 +391,13 @@ struct PhoneRootView: View {
         }
     }
 
-    private var isPlacingWanderCenter: Bool {
-        tab == .wander && ambient.isPlacingWanderCenter && !AmbientGlue.isBusy(session)
+    private var isPlacingWanderPoint: Bool {
+        tab == .wander && !AmbientGlue.isBusy(session) &&
+            (ambient.isPlacingWanderCenter || ambient.isPlacingWanderStartPoint)
+    }
+
+    private var showsWanderStartZone: Bool {
+        isPlacingWanderPoint && ambient.isPlacingWanderStartPoint
     }
 
     private var map: some View {
@@ -398,7 +406,7 @@ struct PhoneRootView: View {
                      parkCoordinates: wanderParkPaths, house: house,
                      favorites: places.favorites, current: isAwaitingRestoreLocation ? nil : session.current,
                      confirmed: session.isConnected && !session.isLocationUncertain, session: session,
-                     isPlacingWanderCenter: isPlacingWanderCenter,
+                     isPlacingWanderPoint: isPlacingWanderPoint, showsWanderStartZone: showsWanderStartZone,
                      onDrop: dropPin, onFavorite: chooseFavorite, onLaunchLocation: receivedLaunchLocation,
                      onRealLocation: receivedRealLocation,
                      isAwaitingRestoreLocation: isAwaitingRestoreLocation, restoreFallback: restoreFallback,
@@ -445,7 +453,10 @@ struct PhoneRootView: View {
             .task(id: launchDeadline) { [deadline = launchDeadline] in
                 guard let deadline, !launchCenterFinished else { return }
                 do { try await ContinuousClock().sleep(until: deadline) }
-                catch { return }
+                catch {
+                    ParrotLog.failure(.ui, "PhoneRootView", error)
+                    return
+                }
                 launchCenterFinished = true
             }
     }
@@ -495,7 +506,10 @@ struct PhoneRootView: View {
             .task(id: restoreCenter) { [request = restoreCenter] in
                 guard let request else { return }
                 do { try await Task.sleep(for: .seconds(5)) }
-                catch { return }
+                catch {
+                    ParrotLog.failure(.ui, "PhoneRootView", error)
+                    return
+                }
                 guard restoreCenter == request else { return }
                 finishRestoreCenter(request, at: request.target(fix: lastRealFix, timedOut: true), timedOut: true)
             }
@@ -513,8 +527,12 @@ struct PhoneRootView: View {
                 session.setJoystickActive(active)
             }
             .onDisappear { session.setJoystickActive(false) }
+            .onChange(of: mapAppearance) { _, value in ParrotLog.write(.settings, "phoneMapAppearance=\(value)") }
+            .onChange(of: joystickVisible) { _, value in ParrotLog.write(.settings, "joystickVisible=\(value)") }
+            .onChange(of: joystickExpanded) { _, value in ParrotLog.write(.settings, "joystickExpanded=\(value)") }
+            .onChange(of: joystickTurbo) { _, value in ParrotLog.write(.settings, "joystickTurbo=\(value)") }
             .onChange(of: scenePhase, initial: true) { _, phase in
-                ParrotLog.write(.ui, "Scene phase: \(phase)")
+                ParrotLog.write(.lifecycle, "Scene phase: \(phase)")
                 session.setBackgrounded(phase == .background)
                 if phase == .active { pairingStore.checkInstallerPairing() }
                 if phase == .background {
@@ -755,6 +773,7 @@ struct PhoneRootView: View {
         case .wander:
             switch ambient.wanderTool {
             case .setCenter: "Search for the middle of the area"
+            case .setStartPoint: "Search for the start point"
             case .addFavorite: "Search to add a favourite spot"
             case .drawPath: "Search to add a path point"
             }
@@ -1071,6 +1090,7 @@ struct PhoneRootView: View {
         }
         defer { pinHaptic += 1 }
         if tab == .wander, !AmbientGlue.isBusy(session), ambient.wanderMapTap(at: coordinate) == nil {
+            if showsWanderStartZone, ambient.wanderEditMessage != nil { expandDetails() }
             return
         }
         pin = PlaceResult(name: "Dropped pin", subtitle: "", coordinate: coordinate)
@@ -1136,10 +1156,10 @@ struct PhoneRootView: View {
         }
         let crissy = place("Crissy Field", 37.8062, -122.4660)
         let fort = place("Fort Point", 37.8106, -122.4769)
-        try? places.addFavorite(name: palace.name, coordinate: palace.coordinate)
-        try? places.addFavorite(name: presidio.name, coordinate: presidio.coordinate)
-        try? places.recordTeleport(name: fort.name, coordinate: fort.coordinate)
-        try? places.recordTeleport(name: crissy.name, coordinate: crissy.coordinate)
+        ParrotLog.optional(.ui, "PhoneRootView.configureDemo", operation: { try places.addFavorite(name: palace.name, coordinate: palace.coordinate) })
+        ParrotLog.optional(.ui, "PhoneRootView.configureDemo", operation: { try places.addFavorite(name: presidio.name, coordinate: presidio.coordinate) })
+        ParrotLog.optional(.ui, "PhoneRootView.configureDemo", operation: { try places.recordTeleport(name: fort.name, coordinate: fort.coordinate) })
+        ParrotLog.optional(.ui, "PhoneRootView.configureDemo", operation: { try places.recordTeleport(name: crissy.name, coordinate: crissy.coordinate) })
         await session.teleport(to: crissy.coordinate, name: crissy.name)
         pin = palace
         center(on: Coordinate(latitude: 37.7992, longitude: -122.4568), distance: 6_900)
@@ -1149,7 +1169,7 @@ struct PhoneRootView: View {
         case "settings":
             panelPosition = .medium
             Task { @MainActor in
-                try? await Task.sleep(for: .seconds(1))
+                await ParrotLog.optionalAsync(.ui, "PhoneRootView.configureDemo", operation: { try await Task.sleep(for: .seconds(1)) })
                 modal = .settings
             }
         default: break
@@ -1165,13 +1185,13 @@ struct PhoneRootView: View {
             routeDraft.add(palace.coordinate, name: palace.name)
             // Use a deterministic route for playback even if the draft replans after
             // the road preference changes or the simulator has no network.
-            if let route = try? await session.planRoute(
-                mode: .drive, waypoints: [crissy.coordinate, palace.coordinate]
-            ) {
+            if let route = await ParrotLog.optionalAsync(.ui, "PhoneRootView.configureDemo", operation: {
+                try await session.planRoute(mode: .drive, waypoints: [crissy.coordinate, palace.coordinate])
+            }) {
                 await session.start(route: route, settings: routeDraft.movement)
             }
         case "search":
-            try? await Task.sleep(for: .seconds(1))
+            await ParrotLog.optionalAsync(.ui, "PhoneRootView.configureDemo", operation: { try await Task.sleep(for: .seconds(1)) })
             center(on: palace.coordinate)
         case "route":
             tab = .route

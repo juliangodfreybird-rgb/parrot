@@ -82,6 +82,7 @@ struct WanderSidebar: View {
                 parkPathsSection
             } else {
                 radiusSection
+                startPointControls
             }
             favoritesSection
 
@@ -90,6 +91,40 @@ struct WanderSidebar: View {
                     .buttonStyle(.borderless)
                     .font(.callout)
             }
+        }
+    }
+
+    private var startPointControls: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if ambient.isPlacingWanderStartPoint {
+                Text(ambient.wanderStartPoint == nil ? "Click the map to set the start point"
+                     : "Click the map to move the start point")
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let message = ambient.wanderEditMessage {
+                    Text(message).font(.caption).foregroundStyle(ParrotPalette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack {
+                if ambient.wanderStartPoint != nil {
+                    Text("Start point set")
+                    Text("·").accessibilityHidden(true)
+                    Button("Clear") { ambient.clearWanderStartPoint() }
+                        .accessibilityIdentifier("wander.startPoint.clear")
+                } else if !ambient.isPlacingWanderStartPoint {
+                    Button("Set start point") { ambient.wanderTool = .setStartPoint }
+                        .accessibilityIdentifier("wander.startPoint.set")
+                        .disabled(ambient.wanderCenter == nil)
+                }
+                if ambient.isPlacingWanderStartPoint {
+                    Spacer()
+                    Button(ambient.wanderStartPoint == nil ? "Cancel" : "Done") {
+                        ambient.resetWanderTool()
+                    }
+                }
+            }
+            .buttonStyle(.borderless)
         }
     }
 

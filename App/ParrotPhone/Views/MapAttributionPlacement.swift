@@ -1,3 +1,4 @@
+import ParrotCore
 import MapKit
 import QuartzCore
 import SafariServices
@@ -98,7 +99,10 @@ struct MapAttributionPlacement: UIViewRepresentable {
                 while !Task.isCancelled, self?.window != nil {
                     let attached = self?.discoverLabels() ?? false
                     do { try await Task.sleep(for: attached ? .seconds(1) : .milliseconds(100)) }
-                    catch { return }
+                    catch {
+                        ParrotLog.failure(.ui, "MapAttributionPlacement.didMoveToWindow", error)
+                        return
+                    }
                 }
             }
         }
@@ -633,8 +637,8 @@ private enum PanelAttachmentLog {
         if !FileManager.default.fileExists(atPath: url.path) {
             FileManager.default.createFile(atPath: url.path, contents: nil)
         }
-        let file = try? FileHandle(forWritingTo: url)
-        _ = try? file?.seekToEnd()
+        let file = ParrotLog.optional(.ui, "MapAttributionPlacement", operation: { try FileHandle(forWritingTo: url) })
+        _ = ParrotLog.optional(.ui, "MapAttributionPlacement", operation: { try file?.seekToEnd() })
         return file
     }()
 
@@ -648,7 +652,7 @@ private enum PanelAttachmentLog {
     }
 
     static func write(_ event: String) {
-        try? file?.write(contentsOf: Data("\(Date().timeIntervalSince1970) \(event)\n".utf8))
+        ParrotLog.optional(.ui, "MapAttributionPlacement.write", operation: { try file?.write(contentsOf: Data("\(Date().timeIntervalSince1970) \(event)\n".utf8)) })
     }
 }
 
@@ -739,7 +743,10 @@ final class PanelAttributionProbe {
             if !dragging {
                 settle = Task { @MainActor [weak self, weak edge] in
                     do { try await Task.sleep(for: .milliseconds(250)) }
-                    catch { return }
+                    catch {
+                        ParrotLog.failure(.ui, "MapAttributionPlacement.sample", error)
+                        return
+                    }
                     guard let self else { return }
                     self.settle = nil
                     edge?.accessibilityValue = self.latestValue + ",idle"

@@ -29,8 +29,10 @@ final class PlacesStore {
         do {
             saved = try JSONDecoder().decode(SavedPlaces.self, from: Data(contentsOf: file))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            ParrotLog.failure(.settings, "PlacesStore.init", error)
             // Parrot has not saved any places yet.
         } catch {
+            ParrotLog.failure(.settings, "PlacesStore.init", error)
             loadError = ParrotError(code: "places_read", message: "Parrot couldn’t open your saved places.")
         }
     }
@@ -69,7 +71,8 @@ final class PlacesStore {
             try JSONEncoder().encode(updated).write(to: file, options: .atomic)
             saved = updated
         } catch {
-            throw ParrotError(code: "places_write", message: "Parrot couldn’t save that change. Please try again.")
+            ParrotLog.failure(.settings, "PlacesStore.save", error)
+            throw ParrotLog.recorded(.settings, code: "places_write", message: "Parrot couldn’t save that change. Please try again.")
         }
     }
 }

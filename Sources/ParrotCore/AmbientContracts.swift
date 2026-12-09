@@ -32,6 +32,8 @@ public struct WanderArea: Codable, Sendable, Equatable {
     public var center: Coordinate
     /// Town's radius, 50 m ... 10 km.
     public var radiusMeters: Double
+    /// Optional Town departure point. Park starts on its drawing.
+    public var startPoint: Coordinate?
     public var favorites: [FavoriteSpot]
     /// `.walk` or `.bike` only (Wander never drives).
     public var mode: TravelMode
@@ -41,12 +43,13 @@ public struct WanderArea: Codable, Sendable, Equatable {
     public static let radiusRange: ClosedRange<Double> = 50...10_000
 
     public init(center: Coordinate, radiusMeters: Double, favorites: [FavoriteSpot] = [],
-                mode: TravelMode = .walk, style: WanderStyle = .town) {
+                mode: TravelMode = .walk, style: WanderStyle = .town, startPoint: Coordinate? = nil) {
         self.center = center
         self.radiusMeters = radiusMeters
         self.favorites = favorites
         self.mode = mode
         self.style = style
+        self.startPoint = startPoint
     }
 
     public init?(parkPaths: [[Coordinate]], favorites: [FavoriteSpot] = [], mode: TravelMode = .walk) {
@@ -56,7 +59,7 @@ public struct WanderArea: Codable, Sendable, Equatable {
                   favorites: favorites, mode: mode, style: .park(paths: parkPaths))
     }
 
-    private enum CodingKeys: String, CodingKey { case center, radiusMeters, favorites, mode, style }
+    private enum CodingKeys: String, CodingKey { case center, radiusMeters, favorites, mode, style, startPoint }
 
     // Tolerant decoding so Wander setups saved before `style` existed still load.
     public init(from decoder: any Decoder) throws {
@@ -66,12 +69,12 @@ public struct WanderArea: Codable, Sendable, Equatable {
         favorites = try c.decodeIfPresent([FavoriteSpot].self, forKey: .favorites) ?? []
         mode = try c.decodeIfPresent(TravelMode.self, forKey: .mode) ?? .walk
         style = try c.decodeIfPresent(WanderStyle.self, forKey: .style) ?? .town
+        startPoint = try c.decodeIfPresent(Coordinate.self, forKey: .startPoint)
     }
 }
 
 public enum WanderStyle: Codable, Sendable, Equatable {
-    /// Like a couple strolling through town: purposefully explores the streets
-    /// inside the circle, preferring roads it hasn't walked yet, never aimless.
+    /// Walks town streets between errands and places to rest.
     case town
     /// The user drew one or more paths (e.g. park trails). The person walks only
     /// along them, choosing directions at junctions/ends, and returns to favourite

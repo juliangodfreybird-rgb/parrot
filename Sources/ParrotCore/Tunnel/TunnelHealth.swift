@@ -13,7 +13,7 @@ enum TunnelInstallation {
     static func updateAvailable(at directory: URL = runtime) -> Bool {
         TunnelPayloadHashes.files.contains { name, embeddedHash in
             guard name != "install-connection.sh",
-                  let contents = try? Data(contentsOf: directory.appendingPathComponent(name)) else {
+                  let contents = ParrotLog.optional(.tunnel, "TunnelHealth.updateAvailable", operation: { try Data(contentsOf: directory.appendingPathComponent(name)) }) else {
                 return false
             }
             let installedHash = SHA256.hash(data: contents).map { String(format: "%02x", $0) }.joined()
@@ -57,7 +57,7 @@ enum TunnelHealth {
 
     static func accepts(statusCode: Int, body: Data) -> Bool {
         guard statusCode == 200,
-              let devices = try? JSONDecoder().decode([String: [Entry]].self, from: body) else {
+              let devices = ParrotLog.optional(.tunnel, "TunnelHealth.accepts", operation: { try JSONDecoder().decode([String: [Entry]].self, from: body) }) else {
             return false
         }
         return devices.values.flatMap { $0 }.allSatisfy {
@@ -66,7 +66,7 @@ enum TunnelHealth {
     }
 
     static func managedListingIsValid(_ body: Data) -> Bool {
-        guard let devices = try? JSONDecoder().decode([String: Entry].self, from: body) else { return false }
+        guard let devices = ParrotLog.optional(.tunnel, "TunnelHealth.managedListingIsValid", operation: { try JSONDecoder().decode([String: Entry].self, from: body) }) else { return false }
         return devices.allSatisfy { key, entry in
             var address = in6_addr()
             let host = entry.address.split(separator: "%", maxSplits: 1).first.map(String.init) ?? ""
@@ -101,7 +101,7 @@ enum TunnelHealth {
                                  cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: 0.75)
         request.setValue("0", forHTTPHeaderField: "X-Tunneld-Hops-Remaining")
-        guard let (body, response) = try? await session.data(for: request),
+        guard let (body, response) = await ParrotLog.optionalAsync(.tunnel, "TunnelHealth.stockIsReachable", operation: { try await session.data(for: request) }),
               let http = response as? HTTPURLResponse else { return false }
         return accepts(statusCode: http.statusCode, body: body)
     }

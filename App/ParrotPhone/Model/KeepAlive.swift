@@ -1,3 +1,4 @@
+import ParrotCore
 import AVFoundation
 import CoreLocation
 import Foundation
@@ -60,7 +61,10 @@ final class KeepAlive {
         timer = Task { [weak self, interval] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: interval, tolerance: .milliseconds(150)) }
-                catch { return }
+                catch {
+                    ParrotLog.failure(.keepalive, "KeepAlive.start", error)
+                    return
+                }
                 self?.wake(session: id)
             }
         }

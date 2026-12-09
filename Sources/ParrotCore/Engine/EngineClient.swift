@@ -135,6 +135,9 @@ public actor EngineClient {
         deliveryToken: RouteDeliveryToken? = nil,
         onSubmit: (@Sendable (LocationSessionID) -> Void)? = nil
     ) async throws -> (Payload, LocationSessionID) {
+        if command != .setRouteLocation && command != .status && command != .devices {
+            ParrotLog.write(.engine, "Engine command=\(command.rawValue)", level: .debug)
+        }
         if deliveryToken?.isRevoked == true { throw RouteWriteNotSent() }
         let (seconds, attoseconds) = ContinuousClock.now.duration(to: deadline).components
         let epochMilliseconds = Date().timeIntervalSince1970 * 1_000
@@ -177,7 +180,7 @@ public actor EngineClient {
         var line = try JSONEncoder().encode(request)
         line.append(0x0A)
         guard line.count <= 16 * 1024 else {
-            throw ParrotError(code: "invalid_request", message: "The request is too large. Check the iPhone identifier.")
+            throw ParrotLog.recorded(.engine, code: "invalid_request", message: "The request is too large. Check the iPhone identifier.")
         }
         let frame = line
         let session = LocationSessionID(generation: helper.id, requestID: id)
@@ -199,7 +202,10 @@ public actor EngineClient {
                             try await Task.sleep(until: deadline, clock: .continuous)
                         }
                     }
-                    catch { return }
+                    catch {
+                        ParrotLog.failure(.engine, "EngineClient.requestWithSession", error)
+                        return
+                    }
                     await self?.fail(id, helperID: helper.id, error: EngineClientError.timeout(command))
                 }
                 pending[id] = Pending(
@@ -274,6 +280,7 @@ public actor EngineClient {
             guard ContinuousClock.now < deadline else { throw EngineClientError.timeout(.fenceLocationWrites) }
             guard helper?.id == helperID else { throw EngineClientError.stopped }
         } catch {
+            ParrotLog.failure(.engine, "EngineClient.reconcileLocationWrites", error)
             connectionFailed(helperID: helperID, error: .stopped)
             if let retiring = retirement, retiring.helperID == helperID {
                 retirement?.deadline = min(retiring.deadline, .now + .milliseconds(500))
@@ -357,6 +364,7 @@ public actor EngineClient {
                 } catch EngineClientError.stopped where attempt == 0 && udid != nil {
                     continue
                 } catch {
+                    ParrotLog.failure(.engine, "EngineClient.finishShutdown", error)
                     diagnose(error.localizedDescription)
                     break
                 }
@@ -367,7 +375,7 @@ public actor EngineClient {
         eventContinuation.finish()
         // A retirement already in progress has its own deadline. It must not extend quit.
         while retirement != nil && ContinuousClock.now < deadline {
-            try? await Task.sleep(until: min(deadline, .now + .milliseconds(10)), clock: .continuous)
+            await ParrotLog.optionalAsync(.engine, "EngineClient.finishShutdown", operation: { try await Task.sleep(until: min(deadline, .now + .milliseconds(10)), clock: .continuous) })
         }
         return restored
     }
@@ -389,6 +397,7 @@ public actor EngineClient {
     }
 
     private func start() throws -> Helper {
+        ParrotLog.write(.engine, "Starting engine helper")
         let stdin = Pipe()
         let stdout = Pipe()
         let stderr = Pipe()
@@ -405,6 +414,7 @@ public actor EngineClient {
             child = try EngineChild(python: python, script: script, isolated: useInstalledPython,
                                     input: stdin, output: stdout, diagnostics: stderr)
         } catch {
+            ParrotLog.failure(.engine, "EngineClient.start", error)
             diagnose(error.localizedDescription)
             throw EngineClientError.couldNotStart(engineDirectory.path)
         }
@@ -413,7 +423,7 @@ public actor EngineClient {
         // notification also covers a descendant keeping stdout open after the child exits.
         child.watchExit { [weak self] in
             Task {
-                try? await Task.sleep(for: .milliseconds(100))
+                await ParrotLog.optionalAsync(.engine, "EngineClient.start", operation: { try await Task.sleep(for: .milliseconds(100)) })
                 await self?.connectionFailed(helperID: helperID, error: .stopped)
             }
         }
@@ -428,6 +438,7 @@ public actor EngineClient {
                 }
                 await self?.connectionFailed(helperID: helperID, error: .stopped)
             } catch {
+                ParrotLog.failure(.engine, "EngineClient.start", error)
                 await self?.connectionFailed(helperID: helperID, error: .invalidResponse)
             }
         }
@@ -440,6 +451,7 @@ public actor EngineClient {
                     await self.diagnose(String(decoding: line, as: UTF8.self))
                 }
             } catch {
+                ParrotLog.failure(.engine, "EngineClient.start", error)
                 await self?.diagnose("Could not read the Parrot helper's diagnostics.")
             }
         }
@@ -459,8 +471,10 @@ public actor EngineClient {
                     unconfirmedRouteWrites[id]?.acknowledged = true
                 }
             case .failure(let id, let error):
+                ParrotLog.failure(.engine, "Engine command failed", error)
                 fail(id, helperID: helperID, error: error)
             case .sessionLost(let udid, let requestID, let reason):
+                ParrotLog.write(.engine, "Engine location session lost", level: .warning)
                 let session = LocationSessionID(generation: helperID, requestID: requestID)
                 eventContinuation.yield(.sessionLost(udid: udid, session: session, reason: reason))
             case .progress(let id, let fraction):
@@ -470,6 +484,7 @@ public actor EngineClient {
             }
             return true
         } catch {
+            ParrotLog.failure(.engine, "EngineClient.receive", error)
             connectionFailed(helperID: helperID, error: .invalidResponse)
             return false
         }
@@ -501,6 +516,7 @@ public actor EngineClient {
 
     private func connectionFailed(helperID: UUID, error: EngineClientError) {
         guard let helper, helper.id == helperID else { return }
+        ParrotLog.failure(.engine, "Engine connection lost", error)
         if shutdownTask == nil {
             eventContinuation.yield(.engineStopped(generation: helperID))
             diagnose(error.localizedDescription)
@@ -511,6 +527,7 @@ public actor EngineClient {
     private func retire(
         _ helper: Helper, error: EngineClientError, deadline: ContinuousClock.Instant
     ) {
+        ParrotLog.failure(.engine, "Retiring engine helper", error)
         self.helper = nil
         unconfirmedRouteWrites.removeAll()
         helper.writer.close()
@@ -530,7 +547,7 @@ public actor EngineClient {
     ) -> AsyncThrowingStream<Data, any Error> {
         AsyncThrowingStream(bufferingPolicy: .bufferingOldest(128)) { continuation in
             DispatchQueue.global().async {
-                defer { try? handle.close() }
+                defer { ParrotLog.optional(.engine, "EngineClient.lines", operation: { try handle.close() }) }
                 var buffer = Data()
                 var chunk = [UInt8](repeating: 0, count: 4096)
                 let descriptor = handle.fileDescriptor

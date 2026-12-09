@@ -39,8 +39,9 @@ public actor TunnelManager: TunnelProvider {
 
     private func change(_ action: TunnelInstaller.Action) async throws(ParrotError) {
         guard !changing else {
-            throw ParrotError(code: "tunnel_installer_busy", message: "The connection service is already being changed.")
+            throw ParrotLog.recorded(.tunnel, code: "tunnel_installer_busy", message: "The connection service is already being changed.")
         }
+        ParrotLog.write(.tunnel, "Connection service action=\(action)")
         changing = true
         healthRevision += 1
         publish(.starting)
@@ -48,6 +49,7 @@ public actor TunnelManager: TunnelProvider {
         do {
             try await install(action)
         } catch {
+            ParrotLog.failure(.tunnel, "Connection service action failed", error)
             publish(await observe())
             throw error
         }
@@ -56,12 +58,12 @@ public actor TunnelManager: TunnelProvider {
         if action == .install {
             let deadline = ContinuousClock.now + .seconds(12)
             while observed != .running, ContinuousClock.now < deadline, !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(250))
+                await ParrotLog.optionalAsync(.tunnel, "TunnelManager.change", operation: { try await Task.sleep(for: .milliseconds(250)) })
                 observed = await observe()
             }
             guard observed == .running else {
                 publish(observed)
-                throw ParrotError(code: "tunnel_not_responding",
+                throw ParrotLog.recorded(.tunnel, code: "tunnel_not_responding",
                                   message: "The connection service isn’t responding. Try Repair in Parrot Settings.")
             }
         }
@@ -70,6 +72,7 @@ public actor TunnelManager: TunnelProvider {
 
     private func publish(_ value: TunnelStatus) {
         guard status != value else { return }
+        ParrotLog.write(.tunnel, "Connection service status=\(value)")
         status = value
         updates.yield(value)
     }

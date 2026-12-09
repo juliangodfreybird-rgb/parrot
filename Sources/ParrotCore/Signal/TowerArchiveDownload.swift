@@ -133,6 +133,7 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
             }
             completionHandler(.allow)
         } catch {
+            ParrotLog.failure(.network, "TowerArchiveDownload.urlSession", error)
             failure = error
             completionHandler(.cancel)
             dataTask.cancel()
@@ -153,6 +154,7 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
             receivedBytes += data.count
             progress(expectedBytes > 0 ? min(1, Double(receivedBytes) / Double(expectedBytes)) : nil)
         } catch {
+            ParrotLog.failure(.network, "TowerArchiveDownload.urlSession", error)
             failure = error
             dataTask.cancel()
         }
@@ -172,6 +174,7 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
             try parser.finish()
             continuation?.resume()
         } catch {
+            ParrotLog.failure(.network, "TowerArchiveDownload.urlSession", error)
             continuation?.resume(throwing: error)
         }
     }
@@ -187,7 +190,7 @@ final class TowerArchiveDownload: NSObject, URLSessionDataDelegate, @unchecked S
     }
 
     private var diagnosticError: ParrotError {
-        if let payload = try? JSONDecoder().decode(ServerError.self, from: diagnostic),
+        if let payload = ParrotLog.optional(.network, "TowerArchiveDownload", operation: { try JSONDecoder().decode(ServerError.self, from: diagnostic) }),
            payload.status.lowercased() == "error" {
             return payload.code.flatMap { Self.recognizedError($0, structured: true) }
                 ?? payload.message.flatMap { Self.recognizedError($0, structured: true) }

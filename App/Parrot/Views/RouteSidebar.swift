@@ -109,10 +109,11 @@ struct RouteSidebar: View {
         Task {
             // Read, parse and simplify off the main thread; GPX is Sendable.
             let outcome: Result<LibraryModel.RouteImport, GPXError>? = await Task.detached { () -> Result<LibraryModel.RouteImport, GPXError>? in
-                guard let data = try? Data(contentsOf: url) else { return nil }
+                guard let data = ParrotLog.optional(.route, "RouteSidebar.importGPX", operation: { try Data(contentsOf: url) }) else { return nil }
                 do throws(GPXError) {
                     return .success(try LibraryModel.routeImport(gpx: GPX(), from: data))
                 } catch {
+                    ParrotLog.failure(.route, "RouteSidebar.importGPX", error)
                     return .failure(error)
                 }
             }.value
@@ -146,6 +147,7 @@ struct RouteSidebar: View {
             try model.library.exportGPX(name: name, points: exportPoints).write(to: url, options: .atomic)
             gpxMessage = "Saved \(url.lastPathComponent)."
         } catch {
+            ParrotLog.failure(.route, "RouteSidebar.exportGPX", error)
             gpxMessage = "Parrot couldn’t write that file."
         }
     }

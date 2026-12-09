@@ -71,7 +71,7 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
     ) async throws(ParrotError) {
         let response: MountResult = try await request(.mount, udid: udid, progress: progress)
         guard response.ddiMounted else {
-            throw ParrotError(code: "ddi_mount_failed", message: "The developer tools did not mount. Unlock your iPhone and try again.")
+            throw ParrotLog.recorded(.engine, code: "ddi_mount_failed", message: "The developer tools did not mount. Unlock your iPhone and try again.")
         }
     }
 
@@ -83,6 +83,7 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
         do {
             return try await sendLocation(.setLocation, coordinate, udid: udid)
         } catch {
+            ParrotLog.failure(.engine, "EngineLocationService.setLocation", error)
             throw Self.parrotError(error)
         }
     }
@@ -91,6 +92,7 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
         do {
             return try await requestRouteBinding(udid: udid)
         } catch {
+            ParrotLog.failure(.engine, "EngineLocationService.bindRouteLocation", error)
             throw Self.parrotError(error)
         }
     }
@@ -102,8 +104,10 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
         do {
             return try await requestRouteBinding(udid: udid, deliveryToken: deliveryToken, onSubmit: onSubmit)
         } catch is RouteWriteNotSent {
+            ParrotLog.failure(.engine, "EngineLocationService.bindRouteLocation", RouteWriteNotSent())
             return nil
         } catch {
+            ParrotLog.failure(.engine, "EngineLocationService.bindRouteLocation", error)
             throw Self.parrotError(error)
         }
     }
@@ -128,6 +132,7 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
             return try await sendLocation(.setRouteLocation, coordinate, udid: udid, continuing: previousSession,
                                           binding: binding, onSubmit: onSubmit)
         } catch {
+            ParrotLog.failure(.engine, "EngineLocationService.setRouteLocation", error)
             throw Self.parrotError(error)
         }
     }
@@ -141,8 +146,10 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
             return try await sendLocation(.setRouteLocation, coordinate, udid: udid, continuing: previousSession,
                                           binding: binding, deliveryToken: deliveryToken, onSubmit: onSubmit)
         } catch is RouteWriteNotSent {
+            ParrotLog.failure(.engine, "EngineLocationService.setRouteLocation", RouteWriteNotSent())
             return nil
         } catch {
+            ParrotLog.failure(.engine, "EngineLocationService.setRouteLocation", error)
             throw Self.parrotError(error)
         }
     }
@@ -155,7 +162,7 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
         onSubmit: (@Sendable (LocationSessionID) -> Void)? = nil
     ) async throws -> LocationSessionID {
         guard coordinate.isValid else {
-            throw ParrotError(
+            throw ParrotLog.recorded(.engine,
                 code: "invalid_coordinates",
                 message: "Enter a latitude from -90 to 90 and a longitude from -180 to 180."
             )
@@ -196,6 +203,7 @@ public final class EngineLocationService: RouteWriteReconciling, RevocableRouteB
         do {
             return try await client.request(command, udid: udid, lat: lat, lon: lon, progress: progress)
         } catch {
+            ParrotLog.failure(.engine, "EngineLocationService.request", error)
             throw Self.parrotError(error)
         }
     }

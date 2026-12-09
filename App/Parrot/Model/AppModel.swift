@@ -227,7 +227,7 @@ final class AppModel {
         while !Task.isCancelled && !quitting {
             await refreshConnectionStatus()
             await checkAgain()
-            try? await Task.sleep(for: .seconds(2))
+            await ParrotLog.optionalAsync(.connection, "AppModel.pollWhileRunning", operation: { try await Task.sleep(for: .seconds(2)) })
         }
     }
 
@@ -258,6 +258,7 @@ final class AppModel {
                 lastPhoneCheckError = nil
             }
         } catch {
+            ParrotLog.failure(.connection, "AppModel.checkAgain", error)
             if !Task.isCancelled, !startingConnection, !quitting { reportPhoneCheckError(error) }
         }
     }
@@ -275,6 +276,7 @@ final class AppModel {
                 await tunnel.recheckHealth()
             }
         } catch {
+            ParrotLog.failure(.connection, "AppModel.refreshReadiness", error)
             guard !Task.isCancelled, !startingConnection, !quitting, readinessRequest == request else { return }
             readiness = nil
             reportPhoneCheckError(error)
@@ -316,7 +318,10 @@ final class AppModel {
             case .install, .repair: try await tunnel.start()
             case .uninstall: try await tunnel.uninstall()
             }
-        } catch { connectionError = error }
+        } catch {
+            ParrotLog.failure(.connection, "AppModel.changeConnection", error)
+            connectionError = error
+        }
         tunnelStatus = await tunnel.status
         connectionUpdateAvailable = await tunnel.updateAvailable
         connectionAction = nil
@@ -331,7 +336,10 @@ final class AppModel {
         do {
             try await locationService.revealDeveloperModeOption(udid: id)
             await refreshReadiness(for: id)
-        } catch { lastError = error }
+        } catch {
+            ParrotLog.failure(.connection, "AppModel.revealDeveloperMode", error)
+            lastError = error
+        }
     }
 
     func prepareDeveloperTools() async {
@@ -354,12 +362,19 @@ final class AppModel {
                 }
             }
             await refreshReadiness(for: id)
-        } catch { lastError = error }
+        } catch {
+            ParrotLog.failure(.connection, "AppModel.prepareDeveloperTools", error)
+            lastError = error
+        }
     }
 
     func teleport(to coordinate: Coordinate) async {
+        ParrotLog.write(.location, "Mac teleport requested")
         guard teleportUnavailable == nil, let phone = selectedPhone,
-              coordinate.isValid, !quitting else { return }
+              coordinate.isValid, !quitting else {
+            ParrotLog.write(.location, "Mac teleport unavailable or invalid coordinate", level: .warning)
+            return
+        }
         let pin = selectedPin.flatMap { $0.coordinate == coordinate ? $0 : nil }
             ?? MapPin(coordinate: coordinate, name: "Dropped pin")
         let location = HeldLocation(pin: pin, phone: phone)
@@ -370,6 +385,7 @@ final class AppModel {
         do {
             try await sendPendingRouteClear(to: phone.id)
         } catch {
+            ParrotLog.failure(.connection, "AppModel.teleport", error)
             if !quitting {
                 spoofState = previous
                 lastError = error
@@ -392,8 +408,10 @@ final class AppModel {
                 return
             }
             spoofState = .holding(location, session)
+            ParrotLog.write(.location, "Mac teleport succeeded")
             routeUncertainty = nil
         } catch {
+            ParrotLog.failure(.connection, "AppModel.teleport", error)
             guard !quitting else { return }
             spoofState = .possiblySimulating(location)
             lastError = error
@@ -401,10 +419,14 @@ final class AppModel {
         }
         do {
             try places.recordTeleport(name: pin.name, coordinate: coordinate)
-        } catch { lastError = error }
+        } catch {
+            ParrotLog.failure(.connection, "AppModel.teleport", error)
+            lastError = error
+        }
     }
 
     func restoreRealLocation() async {
+        ParrotLog.write(.location, "Mac restore requested")
         guard restoreUnavailable == nil, let held = heldLocation else { return }
         spoofState = .restoring(held)
         await route.stop()
@@ -426,6 +448,7 @@ final class AppModel {
                 spoofState = .idle
             }
         } catch {
+            ParrotLog.failure(.connection, "AppModel.restoreRealLocation", error)
             guard !quitting else { return }
             spoofState = .possiblySimulating(routeHeld?.location ?? held)
             lastError = error
@@ -450,6 +473,7 @@ final class AppModel {
         do {
             try await sendPendingRouteClear(to: phone.id)
         } catch {
+            ParrotLog.failure(.connection, "AppModel.startPhoneRoute", error)
             if !quitting { lastError = error }
             return
         }
@@ -507,6 +531,7 @@ final class AppModel {
         do {
             try await sendPendingRouteClear(to: phone.id)
         } catch {
+            ParrotLog.failure(.connection, "AppModel.startPhoneAmbient", error)
             if !quitting { lastError = error }
             return
         }

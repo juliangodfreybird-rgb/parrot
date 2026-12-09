@@ -13,9 +13,9 @@ final class EngineChild: Sendable {
         let childOutput = output.fileHandleForWriting
         let childDiagnostics = diagnostics.fileHandleForWriting
         defer {
-            try? childInput.close()
-            try? childOutput.close()
-            try? childDiagnostics.close()
+            ParrotLog.optional(.engine, "EngineChild.init", operation: { try childInput.close() })
+            ParrotLog.optional(.engine, "EngineChild.init", operation: { try childOutput.close() })
+            ParrotLog.optional(.engine, "EngineChild.init", operation: { try childDiagnostics.close() })
         }
 
         var actions: posix_spawn_file_actions_t?
@@ -71,7 +71,7 @@ final class EngineChild: Sendable {
                 sentKill = true
                 signal(SIGKILL)
             }
-            try? await Task.sleep(for: .milliseconds(10))
+            await ParrotLog.optionalAsync(.engine, "EngineChild.finish", operation: { try await Task.sleep(for: .milliseconds(10)) })
         }
         exitSource.cancel()
     }

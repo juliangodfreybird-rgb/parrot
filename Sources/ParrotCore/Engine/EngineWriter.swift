@@ -68,7 +68,7 @@ final class EngineWriter: Sendable {
             return true
         }
         if shouldClose {
-            queue.async { try? self.input.close() }
+            queue.async { ParrotLog.optional(.engine, "EngineWriter.close", operation: { try self.input.close() }) }
         }
     }
 

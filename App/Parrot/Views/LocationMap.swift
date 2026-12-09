@@ -19,6 +19,8 @@ struct AmbientMapContent {
     var parkPaths: [[Coordinate]] = []
     var houseOutline: [Coordinate] = []
     var bedroom: Coordinate?
+    var wanderStartPoint: Coordinate?
+    var showsWanderStartZone = false
     var selectedFavoriteID: FavoriteSpot.ID?
     var onSelectFavorite: ((FavoriteSpot.ID) -> Void)?
     var canDragCenter = false
@@ -191,8 +193,25 @@ struct LocationMap: View {
                 }
             }
             if let circle = area.circle {
+                if ambient.showsWanderStartZone {
+                    MapCircle(center: circle.center.mapCoordinate,
+                              radius: circle.radius + AmbientModel.wanderStartAllowanceMeters)
+                        .stroke(ParrotPalette.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                }
                 Annotation("Middle of the area", coordinate: circle.center.mapCoordinate, anchor: .center) {
                     centerHandle(color: color, ambient: ambient, proxy: proxy)
+                }
+            }
+            if let startPoint = ambient.wanderStartPoint {
+                Annotation("Start point", coordinate: startPoint.mapCoordinate, anchor: .center) {
+                    Image(systemName: "figure.walk")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 22, height: 22)
+                        .background(ParrotPalette.accent, in: Circle())
+                        .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+                        .shadow(radius: 2, y: 1)
+                        .allowsHitTesting(false)
                 }
             }
             ForEach(area.favorites) { spot in

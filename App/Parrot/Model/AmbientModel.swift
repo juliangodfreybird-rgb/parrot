@@ -8,7 +8,7 @@ enum AmbientKind: String, Equatable {
 
 /// What a click on the map does while editing Wander.
 enum WanderTool: Equatable {
-    case setCenter, addFavorite, drawPath
+    case setCenter, setStartPoint, addFavorite, drawPath
 }
 
 enum WanderStyleChoice: String, CaseIterable {
@@ -39,6 +39,7 @@ final class AmbientModel {
         var style: WanderStyle?
         var savedParkPaths: [[Coordinate]]?
         var parkPathIsOpen: Bool?
+        var startPoint: Coordinate?
     }
 
     static let maxParkPaths = 20
@@ -53,8 +54,10 @@ final class AmbientModel {
 
     // MARK: Wander
 
-    var wanderCenter: Coordinate? { didSet { saveWander() } }
-    var wanderRadius: Double = 500 { didSet { saveWander() } }
+    var wanderCenter: Coordinate? { didSet { wanderBoundsChanged() } }
+    var wanderRadius: Double = 500 { didSet { wanderBoundsChanged() } }
+    private(set) var wanderStartPoint: Coordinate?
+    static let wanderStartAllowanceMeters = 805.0
     var wanderMode: TravelMode = .walk {
         didSet {
             if wanderMode == .drive { wanderMode = .walk }
@@ -93,9 +96,10 @@ final class AmbientModel {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         if let data = defaults.object(forKey: Key.wander) as? Data,
-           let setup = try? JSONDecoder().decode(WanderSetup.self, from: data) {
+           let setup = ParrotLog.optional(.ambient, "AmbientModel.init", operation: { try JSONDecoder().decode(WanderSetup.self, from: data) }) {
             wanderCenter = setup.center.flatMap { $0.isValid ? $0 : nil }
             wanderRadius = Self.clampedRadius(setup.radiusMeters)
+            wanderStartPoint = validWanderStartPoint(setup.startPoint)
             wanderMode = setup.mode == .bike ? .bike : .walk
             favorites = (setup.favorites ?? []).filter(\.coordinate.isValid).map(Self.sanitized)
             switch setup.style ?? .town {
@@ -110,7 +114,7 @@ final class AmbientModel {
             resetWanderTool()
         }
         if let data = (defaults.object(forKey: Key.house) as? Data),
-           let area = try? JSONDecoder().decode(HouseArea.self, from: data) {
+           let area = ParrotLog.optional(.ambient, "AmbientModel.init", operation: { try JSONDecoder().decode(HouseArea.self, from: data) }) {
             houseOutline = area.outline.filter(\.isValid)
             bedroom = area.bedroom.flatMap { $0.isValid ? $0 : nil }
             houseActivityLevel = min(HouseArea.activityRange.upperBound,
@@ -138,17 +142,39 @@ final class AmbientModel {
         wanderStyle != .park && wanderTool == .setCenter
     }
 
+    var isPlacingWanderStartPoint: Bool {
+        wanderStyle == .town && wanderTool == .setStartPoint
+    }
+
+    func clearWanderStartPoint() {
+        wanderStartPoint = nil
+        if isPlacingWanderStartPoint { resetWanderTool() }
+        saveWander()
+    }
+
+    private func validWanderStartPoint(_ point: Coordinate?) -> Coordinate? {
+        guard let point, point.isValid, let wanderCenter,
+              AmbientGeometry.meters(from: wanderCenter, to: point) <= wanderRadius + Self.wanderStartAllowanceMeters
+        else { return nil }
+        return point
+    }
+
+    private func wanderBoundsChanged() {
+        if wanderStartPoint != nil, validWanderStartPoint(wanderStartPoint) == nil {
+            wanderStartPoint = nil
+        }
+        if wanderCenter == nil, isPlacingWanderStartPoint { resetWanderTool() }
+        saveWander()
+    }
+
     /// Edits Wander and returns the regular dropped pin, if the map should show one.
     @discardableResult
     func wanderMapTap(at coordinate: Coordinate) -> MapPin? {
         guard coordinate.isValid else { return nil }
-        if isPlacingWanderCenter {
-            wanderCenter = coordinate
-            return nil
-        }
         let pin = MapPin(coordinate: coordinate, name: "Dropped pin")
+        let placesWithoutPin = isPlacingWanderCenter || isPlacingWanderStartPoint
         wanderClick(pin)
-        return pin
+        return placesWithoutPin ? nil : pin
     }
 
     /// Handles a map click or search result while editing Wander.
@@ -159,6 +185,15 @@ final class AmbientModel {
         case .setCenter:
             guard isPlacingWanderCenter else { return false }
             wanderCenter = pin.coordinate
+        case .setStartPoint:
+            guard isPlacingWanderStartPoint else { return false }
+            guard let point = validWanderStartPoint(pin.coordinate) else {
+                wanderEditMessage = "Start point must be within half a mile of the wander area"
+                return false
+            }
+            wanderStartPoint = point
+            wanderEditMessage = nil
+            saveWander()
         case .addFavorite:
             guard addFavorite(at: pin.coordinate, name: pin.name == "Dropped pin" ? nil : pin.name) else {
                 return false
@@ -441,7 +476,8 @@ final class AmbientModel {
             return WanderArea(parkPaths: playableParkPaths, favorites: namedFavorites, mode: wanderMode)
         }
         guard let wanderCenter else { return nil }
-        return WanderArea(center: wanderCenter, radiusMeters: wanderRadius, favorites: namedFavorites, mode: wanderMode)
+        return WanderArea(center: wanderCenter, radiusMeters: wanderRadius, favorites: namedFavorites,
+                          mode: wanderMode, style: .town, startPoint: wanderStartPoint)
     }
 
     /// Set by `AppModel`: false while loading a saved item would be unsafe.
@@ -456,12 +492,14 @@ final class AmbientModel {
         onLoadMessage(nil)
         wanderMode = area.mode == .bike ? .bike : .walk
         selectedFavoriteID = nil
+        wanderStartPoint = nil
         switch area.style {
         case .town:
             let center = area.center.isValid ? area.center : nil
             let radius = Self.clampedRadius(area.radiusMeters)
             wanderCenter = center
             wanderRadius = radius
+            wanderStartPoint = validWanderStartPoint(area.startPoint)
             favorites = Array(area.favorites.filter { spot in
                 guard spot.coordinate.isValid, let center else { return false }
                 return AmbientGeometry.meters(from: center, to: spot.coordinate) <= radius
@@ -569,7 +607,7 @@ final class AmbientModel {
     func anchor(for kind: AmbientKind) -> MapPin? {
         switch kind {
         case .wander:
-            let start = wanderStyle == .park ? wanderArea?.center : wanderCenter
+            let start = wanderStyle == .park ? wanderArea?.center : (wanderStartPoint ?? wanderCenter)
             return start.map { MapPin(coordinate: $0, name: "Wander area") }
         case .house:
             guard !houseOutline.isEmpty else { return nil }
@@ -588,8 +626,11 @@ final class AmbientModel {
                                 favorites: favorites, mode: wanderMode,
                                 style: isPark ? .park(paths: parkPaths) : .town,
                                 savedParkPaths: isPark || parkPaths.isEmpty ? nil : parkPaths,
-                                parkPathIsOpen: parkPathIsOpen)
-        if let data = try? JSONEncoder().encode(setup) { defaults.set(data, forKey: Key.wander) }
+                                parkPathIsOpen: parkPathIsOpen, startPoint: wanderStartPoint)
+        if let data = ParrotLog.optional(.ambient, "Encode Wander settings", operation: { try JSONEncoder().encode(setup) }) {
+            defaults.set(data, forKey: Key.wander)
+            ParrotLog.write(.settings, "Wander style=\(wanderStyle) mode=\(wanderMode) radiusMeters=\(wanderRadius) favorites=\(favorites.count) paths=\(parkPaths.count) hasStart=\(wanderStartPoint != nil)", level: .debug)
+        }
     }
 
     private func saveHouse() {
@@ -600,7 +641,10 @@ final class AmbientModel {
         }
         // HouseArea tolerates fewer than 3 corners on disk so a half-drawn outline is kept.
         let area = HouseArea(outline: houseOutline, bedroom: bedroom, activityLevel: houseActivityLevel)
-        if let data = try? JSONEncoder().encode(area) { defaults.set(data, forKey: Key.house) }
+        if let data = ParrotLog.optional(.ambient, "Encode House settings", operation: { try JSONEncoder().encode(area) }) {
+            defaults.set(data, forKey: Key.house)
+            ParrotLog.write(.settings, "House activityLevel=\(houseActivityLevel) corners=\(houseOutline.count) hasBedroom=\(bedroom != nil)", level: .debug)
+        }
     }
 }
 

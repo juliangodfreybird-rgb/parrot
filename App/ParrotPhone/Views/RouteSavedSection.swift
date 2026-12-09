@@ -139,10 +139,11 @@ struct RouteSavedSection: View {
         await Task.detached { () -> Result<LibraryModel.RouteImport, GPXError>? in
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { return nil }
+            guard let data = ParrotLog.optional(.route, "RouteSavedSection.read", operation: { try Data(contentsOf: url) }) else { return nil }
             do throws(GPXError) {
                 return .success(try LibraryModel.routeImport(gpx: GPX(), from: data))
             } catch {
+                ParrotLog.failure(.route, "RouteSavedSection.read", error)
                 return .failure(error)
             }
         }.value

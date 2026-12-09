@@ -151,6 +151,7 @@ private struct PhonePercentButton: View {
                     try await Task.sleep(for: next.delay)
                 }
             } catch {
+                ParrotLog.failure(.ui, "PhonePlaybackHUD.beginPress", error)
                 // Cancellation interrupts the repeat delay.
             }
         }

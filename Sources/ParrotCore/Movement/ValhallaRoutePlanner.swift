@@ -16,7 +16,7 @@ private let maximumRouteDistance = 2_000_000.0
 
 private func checkPlanningCancellation() throws(ParrotError) {
     guard !Task.isCancelled else {
-        throw ParrotError(code: "cancelled", message: "Route planning was cancelled.")
+        throw ParrotLog.recorded(.planner, code: "cancelled", message: "Route planning was cancelled.")
     }
 }
 
@@ -36,7 +36,7 @@ private func validWaypoints(_ waypoints: [Coordinate]) throws(ParrotError) -> [C
     }
     try checkPlanningCancellation()
     guard points.count >= 2 else {
-        throw ParrotError(code: "invalid_route", message: "A route needs at least two valid waypoints.")
+        throw ParrotLog.recorded(.planner, code: "invalid_route", message: "A route needs at least two valid waypoints.")
     }
     return points
 }
@@ -72,6 +72,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     }
 
     public func plan(mode: TravelMode, waypoints: [Coordinate]) async throws(ParrotError) -> PlannedRoute {
+        ParrotLog.write(.planner, "Plan route mode=\(mode) waypoints=\(waypoints.count)")
         let ticket = consent.capture()
         let points = try validWaypoints(waypoints)
         if let ticket {
@@ -89,7 +90,10 @@ public struct ValhallaRoutePlanner: RoutePlanner {
                                                         traceEdges: enriched?.edges ?? [], roadSpan: routed.roadSpan,
                                                         pointLimit: maximumRoutePoints)
                     try checkPlanningCancellation()
-                    if ticket.check() { return route }
+                    if ticket.check() {
+                        ParrotLog.write(.planner, "Planned road route shapePoints=\(route.path.count) segments=\(route.segments.count) detectedStops=\(nodes.count)")
+                        return route
+                    }
                 }
             }
         }
@@ -99,6 +103,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
         } else {
             reason = "real roads disabled"
         }
+        ParrotLog.write(.planner, "Straight-line fallback: \(reason)", level: .warning)
         reportDiagnostic?("Straight-line fallback: \(reason)")
         return try makeRoute(mode: mode, waypoints: points, shape: points, segments: [], source: .straightLine)
     }
@@ -119,7 +124,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
         return await withTaskGroup(of: ValhallaTraceAttributes?.self) { group in
             group.addTask { await post("trace_attributes", body: body, ticket: ticket) }
             group.addTask {
-                try? await Task.sleep(for: .seconds(10))
+                await ParrotLog.optionalAsync(.planner, "ValhallaRoutePlanner.fetchTrace", operation: { try await Task.sleep(for: .seconds(10)) })
                 return nil
             }
             let first = await group.next() ?? nil
@@ -131,13 +136,15 @@ public struct ValhallaRoutePlanner: RoutePlanner {
     private func post<Response: Decodable>(
         _ endpoint: String, body: some Encodable, ticket: RoutePlanningConsent.Ticket
     ) async -> Response? {
+        var request = URLRequest(url: baseURL.appendingPathComponent(endpoint), timeoutInterval: 10)
+        let diagnostic = NetworkDiagnostics(request, purpose: "Valhalla \(endpoint)")
         do {
-            var request = URLRequest(url: baseURL.appendingPathComponent(endpoint), timeoutInterval: 10)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("Parrot/0.2 (open-source location simulator)", forHTTPHeaderField: "User-Agent")
             request.httpBody = try JSONEncoder().encode(body)
             let (data, response) = try await session.roadData(for: request, ticket: ticket)
+            diagnostic.received(data, response: response)
             guard !Task.isCancelled else { return nil }
             guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                 let status = (response as? HTTPURLResponse).map { String($0.statusCode) } ?? "non-HTTP response"
@@ -146,6 +153,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
             }
             return try JSONDecoder().decode(Response.self, from: data)
         } catch {
+            diagnostic.failed(error)
             let error = error as NSError
             reportDiagnostic?("Valhalla \(endpoint) failed: \(error.domain)/\(error.code)")
             return nil

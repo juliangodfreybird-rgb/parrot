@@ -1,3 +1,4 @@
+import ParrotCore
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -16,7 +17,10 @@ struct SetupPairingActions: View {
                     .confirmationDialog("Forget this pairing file?", isPresented: $confirmForget, titleVisibility: .visible) {
                         Button("Forget pairing file", role: .destructive) {
                             do { try store.forget() }
-                            catch { store.errorMessage = error.localizedDescription }
+                            catch {
+                                ParrotLog.failure(.ui, "SetupPairingActions", error)
+                                store.errorMessage = error.localizedDescription
+                            }
                         }
                     }
             }

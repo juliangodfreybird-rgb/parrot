@@ -1,3 +1,4 @@
+import ParrotCore
 import Foundation
 import Observation
 import Security
@@ -100,6 +101,7 @@ final class PairingStore {
                 kind = parsed.file.kind
             }
         } catch {
+            ParrotLog.failure(.pairing, "PairingStore.init", error)
             errorMessage = error.localizedDescription
         }
     }
@@ -131,8 +133,10 @@ final class PairingStore {
                         try FileManager.default.removeItem(at: url)
                     }
                 } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
+                    ParrotLog.failure(.pairing, "PairingStore.importFile", error)
                     // The system or the file provider has already removed the copy.
                 } catch {
+                    ParrotLog.failure(.pairing, "PairingStore.importFile", error)
                     errorMessage = [errorMessage, PairingStoreError.inboxCleanup.rawValue].compactMap { $0 }.joined(separator: " ")
                 }
             }
@@ -146,16 +150,17 @@ final class PairingStore {
                         throw PairingStoreError.unreadable
                     }
                     let handle = try FileHandle(forReadingFrom: readableURL)
-                    defer { try? handle.close() }
+                    defer { ParrotLog.optional(.pairing, "PairingStore.importFile", operation: { try handle.close() }) }
                     return try handle.read(upToCount: InstallerPairingHandoff.maximumBytes + 1) ?? Data()
                 }
             }
-            guard coordinationError == nil, let data = try? readResult?.get() else {
+            guard coordinationError == nil, let data = ParrotLog.optional(.pairing, "PairingStore.importFile", operation: { try readResult?.get() }) else {
                 throw PairingStoreError.unreadable
             }
             attemptedImport = true
             try importData(data, filename: url.lastPathComponent)
         } catch {
+            ParrotLog.failure(.pairing, "PairingStore.importFile", error)
             errorMessage = error.localizedDescription
         }
     }
@@ -180,7 +185,7 @@ final class PairingStore {
     ) rethrows -> InstallerPairingHandoff.Decision {
         if candidate == .missing { return .none }
         guard case .file(let data) = candidate,
-              (try? parse(data, filenameID: nil)) != nil else { return .reject }
+              (ParrotLog.optional(.pairing, "PairingStore.stagingDecision", operation: { try parse(data, filenameID: nil) })) != nil else { return .reject }
         guard let existing = try existing() else { return .importFile }
         return existing == data ? .discardDuplicate : .askToReplace
     }
@@ -238,6 +243,7 @@ final class PairingStore {
         do {
             try importData(data)
         } catch {
+            ParrotLog.failure(.pairing, "PairingStore.saveInstallerPairing", error)
             errorMessage = error.localizedDescription
             throw error
         }
@@ -272,7 +278,7 @@ final class PairingStore {
 
     private static nonisolated func parse(_ data: Data, filenameID: String?) throws -> (file: PairingFile, identity: Identity) {
         guard data.count <= InstallerPairingHandoff.maximumBytes,
-              let fields = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any]
+              let fields = (ParrotLog.optional(.pairing, "PairingStore.parse", operation: { try PropertyListSerialization.propertyList(from: data, format: nil) })) as? [String: Any]
         else { throw PairingStoreError.invalid }
 
         func string(_ key: String) -> String? {

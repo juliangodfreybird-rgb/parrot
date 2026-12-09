@@ -81,8 +81,8 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             beginShapeIndex = try values.decode(Int.self, forKey: .beginShapeIndex)
             endShapeIndex = try values.decode(Int.self, forKey: .endShapeIndex)
-            wayID = (try? values.decode(Int64.self, forKey: .wayID))
-                ?? (try? values.decode(String.self, forKey: .wayID)).flatMap(Int64.init)
+            wayID = (ParrotLog.optional(.planner, "ValhallaTraceAttributes.init", operation: { try values.decode(Int64.self, forKey: .wayID) }))
+                ?? (ParrotLog.optional(.planner, "ValhallaTraceAttributes.init", operation: { try values.decode(String.self, forKey: .wayID) })).flatMap(Int64.init)
             length = try values.decodeIfPresent(Double.self, forKey: .length)
             roadClass = try values.decodeIfPresent(String.self, forKey: .roadClass)
             use = try values.decodeIfPresent(String.self, forKey: .use)
@@ -91,8 +91,8 @@ struct ValhallaTraceAttributes: Decodable, Sendable {
             stopSign = try values.decodeIfPresent(Bool.self, forKey: .stopSign)
             endNode = try values.decodeIfPresent(Node.self, forKey: .endNode)
             targetPercentAlong = try values.decodeIfPresent(Double.self, forKey: .targetPercentAlong)
-            postedKPH = try? values.decode(Double.self, forKey: .speedLimit)
-            unlimited = (try? values.decode(String.self, forKey: .speedLimit)) == "unlimited"
+            postedKPH = ParrotLog.optional(.planner, "ValhallaTraceAttributes.init", operation: { try values.decode(Double.self, forKey: .speedLimit) })
+            unlimited = (ParrotLog.optional(.planner, "ValhallaTraceAttributes.init", operation: { try values.decode(String.self, forKey: .speedLimit) })) == "unlimited"
         }
 
         var endControl: TrafficControl.Kind? {

@@ -145,6 +145,7 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
                 try refreshDeveloperTunnel(pairing: pairingForMount)
                 if try developerServiceAvailable() { return }
             } catch {
+                ParrotLog.failure(.connection, "IDeviceFFI.mountDeveloperImage", error)
                 // The refresh and service check log their failures. Report the original mount error.
             }
             throw failure.mapped(otherwise: .imageUnavailable)

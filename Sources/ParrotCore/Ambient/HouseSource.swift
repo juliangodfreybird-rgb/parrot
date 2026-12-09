@@ -189,17 +189,29 @@ final class HouseSource: AmbientSource {
             "Draw the outline of the house with at least three corners on the map, then press Start.")
         var corners = area.outline.filter(\.isValid)
         if corners.count >= 2, corners.first == corners.last { corners.removeLast() }
-        guard corners.count >= 3 else { throw invalid }
+        guard corners.count >= 3 else {
+            ParrotLog.failure(.ambient, "House start rejected", invalid)
+            throw invalid
+        }
         let tooBig = ParrotError(code: "house_bad_outline", message:
             "That outline is too big for a house. Outline just the building (up to about 200 m across).")
-        guard corners.count <= Self.maximumCorners else { throw tooBig }
+        guard corners.count <= Self.maximumCorners else {
+            ParrotLog.failure(.ambient, "House start rejected", tooBig)
+            throw tooBig
+        }
         let origin = Coordinate(latitude: corners.map(\.latitude).reduce(0, +) / Double(corners.count),
                                 longitude: corners.map(\.longitude).reduce(0, +) / Double(corners.count))
         let plane = AmbientPlane(origin: origin)
         let polygon = AmbientPolygon(corners.map(plane.local))
-        guard polygon.area >= 1 else { throw invalid }
+        guard polygon.area >= 1 else {
+            ParrotLog.failure(.ambient, "House start rejected", invalid)
+            throw invalid
+        }
         guard max(polygon.maximum.x - polygon.minimum.x, polygon.maximum.y - polygon.minimum.y)
-                <= Self.maximumOutlineSize else { throw tooBig }
+                <= Self.maximumOutlineSize else {
+            ParrotLog.failure(.ambient, "House start rejected", tooBig)
+            throw tooBig
+        }
         self.plane = plane
         self.polygon = polygon
         longitude = origin.longitude

@@ -1,3 +1,4 @@
+import AppKit
 import ParrotCore
 import SwiftUI
 
@@ -77,6 +78,8 @@ struct ParrotSettings: View {
             }
 
             Section("About & credits") {
+                Button("Share diagnostics log…", action: exportDiagnostics)
+                Button("Clear log", role: .destructive, action: clearDiagnostics)
                 LabeledContent("Parrot", value: "Version \(Self.versionText)")
                 Text("Parrot is free software (MIT). It uses these open projects and data sources:")
                     .fixedSize(horizontal: false, vertical: true)
@@ -96,6 +99,29 @@ struct ParrotSettings: View {
             changingTowers = false
         }
         .onDisappear { token = "" }
+    }
+
+    private func exportDiagnostics() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Parrot-Diagnostics.txt"
+        guard panel.runModal() == .OK, let destination = panel.url, let file = ParrotLog.file else { return }
+        do {
+            let header = "Parrot \(Self.versionText) | macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"
+            try file.snapshot(header: header).write(to: destination, options: .atomic)
+            ParrotLog.write(.ui, "Diagnostics exported")
+        } catch {
+            ParrotLog.failure(.ui, "Diagnostics export failed", error)
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    private func clearDiagnostics() {
+        do {
+            try ParrotLog.file?.clear()
+        } catch {
+            ParrotLog.failure(.ui, "Diagnostics clear failed", error)
+            NSAlert(error: error).runModal()
+        }
     }
 
     private var tokenControls: some View {
@@ -200,6 +226,7 @@ struct ParrotSettings: View {
                 try await cellTowers.setToken(value)
                 tokenSaved = await cellTowers.hasToken()
             } catch {
+                ParrotLog.failure(.settings, "ParrotSettings.saveToken", error)
                 self.error = error
             }
         }
@@ -216,6 +243,7 @@ struct ParrotSettings: View {
                 try await check(candidate)
                 tokenVerified = trimmedToken == candidate
             } catch {
+                ParrotLog.failure(.settings, "ParrotSettings.testToken", error)
                 if trimmedToken == candidate { self.error = error }
             }
         }
@@ -241,6 +269,7 @@ struct ParrotSettings: View {
                     }
                 }
             } catch {
+                ParrotLog.failure(.settings, "ParrotSettings.startDownload", error)
                 if !Task.isCancelled { self.error = error }
             }
             await refreshCountries()
