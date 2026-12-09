@@ -131,7 +131,7 @@ struct AmbientWanderTests {
 
     @Test func outingVisitsOpenPlacesAndUsesOnlyTheStreetAndShortBuildingLeg() throws {
         let a = wanderPoint(-120, 0), b = wanderPoint(0, 0), c = wanderPoint(120, 0)
-        let door = wanderPoint(0, 28)
+        let door = wanderPoint(0, 24)
         let cafe = TownPlace(coordinate: door, kind: .cafe, name: "Elm Café", openingHours: "Mo-Fr 08:00-18:00; Sa 09:00-17:00")
         let bench = TownPlace(coordinate: c, kind: .bench, openingHours: "Mo-Su 07:00-21:00")
         let closed = TownPlace(coordinate: a, kind: .shop, name: "Closed Shop", openingHours: "Mo-Fr 08:00-09:00")

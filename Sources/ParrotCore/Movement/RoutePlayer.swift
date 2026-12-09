@@ -138,7 +138,7 @@ public actor RoutePlayer: RoutePlaying {
 
     init(locationService: any LocationService, planner: (any RoutePlanner)? = nil, seed: UInt64? = nil,
          signalEstimator: (any SignalEstimator)? = nil, streetSource: OverpassStreets? = nil,
-         realNow: (@Sendable () -> Duration)? = nil, plannerTimeout: Duration = .seconds(25),
+         realNow: (@Sendable () -> Duration)? = nil, plannerTimeout: Duration = OverpassEndpoints.streetBudget,
          phoneClock: @escaping PlaybackClock = { tick in
              await RoutePlayer.runClock(every: .seconds(1), tick: tick)
          },
@@ -291,7 +291,7 @@ public actor RoutePlayer: RoutePlaying {
         heldLastTick = false
         updateState(.playing(target))
         if let sample = advanceSimulation(by: 0) {
-            sampleContinuation.yield(sample)
+            publishSample(sample, for: target)
             afterAmbientAdvance(id: id)
         }
 
@@ -523,7 +523,7 @@ public actor RoutePlayer: RoutePlaying {
             sample = advanceSimulation(by: waitingForTownStartFix ? 0 : seconds)
         }
         guard let sample else { return false }
-        sampleContinuation.yield(sample)
+        publishSample(sample, for: target)
         afterAmbientAdvance(id: id)
         if sample.finished && !holding {
             updateState(.finished(target))
@@ -665,6 +665,12 @@ public actor RoutePlayer: RoutePlaying {
         submittedSession = nil
         lostSessions.removeAll()
         stoppedEngines.removeAll()
+    }
+
+    private func publishSample(_ sample: MovementSample, for target: PlaybackTarget) {
+        if case .preview = target, let wander = ambient as? WanderSource,
+           wander.isAwaitingStreets, wander.request?.startPoint == nil { return }
+        sampleContinuation.yield(sample)
     }
 
     private func advanceSimulation(by seconds: TimeInterval) -> MovementSample? {

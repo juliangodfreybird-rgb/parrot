@@ -9,6 +9,12 @@ final class AppSettings {
     /// Shared with ParrotCore's planner: the only gate for sending route points to OpenStreetMap.
     let consent = RoutePlanningConsent()
     @ObservationIgnored var onMovementPreferencesChanged: ((SignalSetting?) -> Void)?
+    var activityLog: Bool {
+        didSet {
+            ParrotLog.isFileLoggingEnabled = activityLog
+            defaults.set(activityLog, forKey: "activityLog")
+        }
+    }
     var advancedControls: Bool {
         didSet {
             defaults.set(advancedControls, forKey: "advanced")
@@ -107,6 +113,7 @@ final class AppSettings {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        activityLog = defaults.object(forKey: "activityLog") as? Bool ?? true
         advancedControls = defaults.bool(forKey: "advanced")
         unit = SpeedUnit(rawValue: defaults.string(forKey: "unit") ?? "") ?? .mph
         realRoadsChoice = defaults.object(forKey: "followRealRoads") as? Bool

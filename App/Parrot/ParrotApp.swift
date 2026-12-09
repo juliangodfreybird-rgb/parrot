@@ -10,8 +10,8 @@ struct ParrotApp: App {
     private let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
 
     init() {
-        ParrotLog.configure(fileURL: URL.applicationSupportDirectory
-            .appending(path: "Parrot/Diagnostics/parrot.log"))
+        ParrotLog.configure(fileURL: URL.applicationSupportDirectory.appending(path: "Parrot/Diagnostics/parrot.log"),
+                            fileLoggingEnabled: UserDefaults.standard.object(forKey: "activityLog") as? Bool ?? true)
         ParrotLog.write(.lifecycle, "macOS app launched")
         let services = ServiceFactory.make()
         cellTowers = services.cellTowers

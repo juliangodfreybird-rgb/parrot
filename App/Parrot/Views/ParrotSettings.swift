@@ -8,6 +8,7 @@ struct ParrotSettings: View {
     let cellTowers: any CellTowerData
     let testTowerToken: (@Sendable (String) async throws(ParrotError) -> Void)?
 
+    @AppStorage("activityLog") private var activityLog = true
     @State private var token = ""
     @State private var tokenSaved = false
     @State private var countryCode = ""
@@ -78,8 +79,12 @@ struct ParrotSettings: View {
             }
 
             Section("About & credits") {
-                Button("Share diagnostics log…", action: exportDiagnostics)
-                Button("Clear log", role: .destructive, action: clearDiagnostics)
+                Toggle("Activity log", isOn: Binding(get: { activityLog }, set: { enabled in
+                    ParrotLog.isFileLoggingEnabled = enabled
+                    activityLog = enabled
+                }))
+                Button("Export activity log", action: exportDiagnostics)
+                Button("Clear activity log", role: .destructive, action: clearDiagnostics)
                 LabeledContent("Parrot", value: "Version \(Self.versionText)")
                 Text("Parrot is free software (MIT). It uses these open projects and data sources:")
                     .fixedSize(horizontal: false, vertical: true)
@@ -103,7 +108,7 @@ struct ParrotSettings: View {
 
     private func exportDiagnostics() {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "Parrot-Diagnostics.txt"
+        panel.nameFieldStringValue = "Parrot-Activity-Log.txt"
         guard panel.runModal() == .OK, let destination = panel.url, let file = ParrotLog.file else { return }
         do {
             let header = "Parrot \(Self.versionText) | macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"

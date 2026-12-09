@@ -60,73 +60,92 @@ struct TownPlace: Sendable {
     var name: String? = nil
     var openingHours: String? = nil
     var bounds: Bounds? = nil
+    var entrance: Coordinate? = nil
+    var buildingID: Int64? = nil
 }
 
 struct TownOpeningHours: Sendable {
     private struct Rule: Sendable {
         let days: Set<Int>
-        let start: Int
-        let end: Int
+        let times: [Range<Int>]
         var closed = false
     }
 
     private static let days = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    private static let allDays = Set(0..<7)
     private let rules: [Rule]
 
     init(_ text: String?, defaults: Range<Int>) {
-        rules = text.flatMap(Self.parse) ?? [
-            Rule(days: Set(0..<7), start: defaults.lowerBound, end: defaults.upperBound),
-        ]
+        rules = text.flatMap(Self.parse) ?? [Rule(days: Self.allDays, times: [defaults])]
     }
 
     func isOpen(weekday: Int, minute: Int) -> Bool {
+        var canCarryFromYesterday = true
         for rule in rules.reversed() {
-            if rule.end > rule.start {
-                if rule.days.contains(weekday), (rule.start..<rule.end).contains(minute) { return !rule.closed }
-            } else if (rule.days.contains(weekday) && minute >= rule.start)
-                        || (rule.days.contains((weekday + 6) % 7) && minute < rule.end) {
-                return true
+            if rule.days.contains(weekday) {
+                if rule.times.contains(where: { $0.contains(minute) }) { return !rule.closed }
             }
+            if canCarryFromYesterday, rule.days.contains((weekday + 6) % 7) {
+                if rule.times.contains(where: { $0.contains(minute + 1440) }) { return !rule.closed }
+                if !rule.closed { canCarryFromYesterday = false }
+            }
+            // A later opening schedule replaces earlier schedules for the
+            // selected day. A timed closure affects only its own intervals.
+            if !rule.closed, rule.days.contains(weekday) { return false }
         }
         return false
     }
 
     private static func parse(_ text: String) -> [Rule]? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed == "24/7" { return [Rule(days: Set(0..<7), start: 0, end: 1440)] }
         var rules: [Rule] = []
-        for group in trimmed.split(separator: ";") {
+        for raw in text.split(separator: ";") {
+            let group = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: #"\s*([,-])\s*"#, with: "$1", options: .regularExpression)
             let fields = group.split(whereSeparator: \.isWhitespace)
-            guard fields.count == 1 || fields.count == 2, let times = fields.last else { return nil }
-            var weekdays = Set(0..<7)
-            if fields.count == 2 {
-                weekdays.removeAll()
-                for selection in fields[0].split(separator: ",") {
+            guard let first = fields.first else { return nil }
+            if fields.count == 1, first == "24/7" {
+                rules.append(Rule(days: allDays, times: [0..<1440]))
+                continue
+            }
+            var weekdays = allDays
+            var schedule = fields[...]
+            if first.first?.isLetter == true, first != "off", first != "closed" {
+                weekdays = []
+                for selection in first.split(separator: ",", omittingEmptySubsequences: false) {
+                    if selection == "PH" { continue }
                     let range = selection.split(separator: "-", omittingEmptySubsequences: false)
                     guard (1...2).contains(range.count), let first = days.firstIndex(of: String(range[0])),
                           let last = days.firstIndex(of: String(range[range.count - 1])) else { return nil }
                     for offset in 0...((last - first + 7) % 7) { weekdays.insert((first + offset) % 7) }
                 }
-                guard !weekdays.isEmpty else { return nil }
+                schedule.removeFirst()
+                if weekdays.isEmpty { continue }
             }
-            if times == "off" || times == "closed" {
-                rules.append(Rule(days: weekdays, start: 0, end: 1440, closed: true))
+            let closed = schedule.last == "off" || schedule.last == "closed"
+            if closed { schedule.removeLast() }
+            if closed, schedule.isEmpty {
+                rules.append(Rule(days: weekdays, times: [0..<1440], closed: true))
                 continue
             }
-            for interval in times.split(separator: ",", omittingEmptySubsequences: false) {
+            guard schedule.count == 1, let intervals = schedule.first else { return nil }
+            var times: [Range<Int>] = []
+            for interval in intervals.split(separator: ",", omittingEmptySubsequences: false) {
                 let ends = interval.split(separator: "-", omittingEmptySubsequences: false)
                 guard ends.count == 2, let start = parseTime(ends[0]), let end = parseTime(ends[1]),
                       start < 1440, start != end else { return nil }
-                rules.append(Rule(days: weekdays, start: start, end: end))
+                times.append(start..<(end < start ? end + 1440 : end))
             }
+            rules.append(Rule(days: weekdays, times: times, closed: closed))
         }
-        return trimmed.isEmpty ? nil : rules
+        return rules.isEmpty ? nil : rules
     }
 
     private static func parseTime(_ text: Substring) -> Int? {
         let fields = text.split(separator: ":", omittingEmptySubsequences: false)
-        guard fields.count == 2, let hour = Int(fields[0]), let minute = Int(fields[1]),
-              (0...24).contains(hour), (0..<60).contains(minute), hour != 24 || minute == 0 else { return nil }
+        guard fields.count == 2, (1...2).contains(fields[0].count), fields[1].count == 2,
+              fields.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let hour = Int(fields[0]), let minute = Int(fields[1]),
+              (0...48).contains(hour), (0..<60).contains(minute), hour != 48 || minute == 0 else { return nil }
         return 60 * hour + minute
     }
 }

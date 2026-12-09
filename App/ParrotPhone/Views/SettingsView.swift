@@ -74,16 +74,18 @@ struct SettingsView: View {
                     }
                 }
                 Section("Diagnostics") {
+                    Toggle("Activity log", isOn: $settings.activityLog)
+                        .onChange(of: settings.activityLog) { refreshLogSize() }
                     ShareLink(item: DiagnosticsExport(header: DiagnosticsExport.deviceHeader),
-                              preview: SharePreview("Parrot diagnostics log")) {
-                        Label("Share diagnostics log", systemImage: "square.and.arrow.up")
+                              preview: SharePreview("Export activity log")) {
+                        Label("Export activity log", systemImage: "square.and.arrow.up")
                     }
-                    Button("Clear log", role: .destructive) {
+                    Button("Clear activity log", role: .destructive) {
                         do {
                             try ParrotLog.file?.clear()
                             diagnosticsError = nil
                         } catch {
-                            diagnosticsError = "Couldn’t clear the diagnostics log."
+                            diagnosticsError = "Couldn’t clear the activity log."
                             ParrotLog.write(.ui, "Clear diagnostics failed (\(ParrotLog.errorCode(error)))", level: .error)
                         }
                         refreshLogSize()

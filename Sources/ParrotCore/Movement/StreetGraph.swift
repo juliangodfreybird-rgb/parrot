@@ -20,6 +20,7 @@ struct StreetGraph: Sendable {
     let edges: [Edge]
     let adjacent: [[Int]]
     let places: [TownPlace]
+    let buildings: [TownBuilding]
 
     struct Builder {
         var nodes: [Coordinate] = []
@@ -42,11 +43,14 @@ struct StreetGraph: Sendable {
                               walkingCost: walkingCost, busyRoad: busyRoad, parkTrail: parkTrail))
         }
 
-        func build(places: [TownPlace] = []) -> StreetGraph { StreetGraph(nodes: nodes, edges: edges, places: places) }
+        func build(places: [TownPlace] = [], buildings: [TownBuilding] = []) -> StreetGraph {
+            StreetGraph(nodes: nodes, edges: edges, places: places, buildings: buildings)
+        }
     }
 
-    private init(nodes: [Coordinate], edges: [Edge], places: [TownPlace] = []) {
+    private init(nodes: [Coordinate], edges: [Edge], places: [TownPlace], buildings: [TownBuilding]) {
         self.places = places
+        self.buildings = buildings
         self.nodes = nodes
         self.edges = edges
         var adjacent = Array(repeating: [Int](), count: nodes.count)
@@ -96,7 +100,7 @@ struct StreetGraph: Sendable {
                 bestDistance = nearest
             }
         }
-        return StreetGraph(nodes: nodes, edges: edges.enumerated().compactMap { best.contains($0.offset) ? $0.element : nil }, places: places)
+        return StreetGraph(nodes: nodes, edges: edges.enumerated().compactMap { best.contains($0.offset) ? $0.element : nil }, places: places, buildings: buildings)
     }
 
     /// Shortest walk (both directions, U-turns allowed) to the nearest node touching an
@@ -144,29 +148,50 @@ struct StreetGraph: Sendable {
         let node: Int
     }
 
-    /// Nearest point on any edge (optionally only edges touching `nodes`).
+    /// Nearest point on any edge (optionally only edges from the given component).
     func snap(_ coordinate: Coordinate, within nodes: Set<Int>? = nil) -> Snap? {
-        let kx = 111_320 * cos(coordinate.latitude * .pi / 180)
-        let ky = 110_540.0
-        func plane(_ c: Coordinate) -> (Double, Double) {
-            ((c.longitude - coordinate.longitude).remainder(dividingBy: 360) * kx, (c.latitude - coordinate.latitude) * ky)
+        snaps(near: coordinate, touching: nodes).min { $0.distance < $1.distance }
+    }
+
+    func snaps(near coordinate: Coordinate, touching nodes: Set<Int>? = nil,
+               within radius: Double = .infinity) -> [Snap] {
+        let frame = WanderPlane(origin: coordinate)
+        let projected = self.nodes.map(frame.point)
+        return edges.indices.compactMap { id in
+            let edge = edges[id]
+            if let nodes, !nodes.contains(edge.a) { return nil }
+            let a = projected[edge.a], delta = projected[edge.b] - a
+            let squaredLength = delta.x * delta.x + delta.y * delta.y
+            let t = squaredLength > 0 ? min(1, max(0, -(a.x * delta.x + a.y * delta.y) / squaredLength)) : 0
+            let offset = a + t * delta
+            let distance = hypot(offset.x, offset.y)
+            guard distance <= radius else { return nil }
+            let point = if t == 0 { self.nodes[edge.a] } else if t == 1 { self.nodes[edge.b] }
+                        else { frame.coordinate(offset) }
+            return Snap(point: point, edge: id, distance: distance, node: t < 0.5 ? edge.a : edge.b)
         }
-        var best: Snap?
+    }
+
+    /// Give a street that crosses the circle an interior junction even when
+    /// its original OSM nodes lie outside on both sides.
+    func addingInteriorJunctions(in area: StreetRequest) -> StreetGraph {
+        let interior = Set(nodes.indices.filter { area.contains(nodes[$0]) })
+        let cuts = snaps(near: area.center, within: area.radius).filter {
+            !interior.contains(edges[$0.edge].a) && !interior.contains(edges[$0.edge].b) && area.contains($0.point)
+        }
+        guard !cuts.isEmpty else { return self }
+        let points = Dictionary(uniqueKeysWithValues: cuts.map { ($0.edge, $0.point) })
+        var builder = Builder()
+        builder.nodes = nodes
+        builder.minimumEdgeLength = 0.000_001
         for (id, edge) in edges.enumerated() {
-            if let nodes, !nodes.contains(edge.a) { continue }
-            let (ax, ay) = plane(self.nodes[edge.a]), (bx, by) = plane(self.nodes[edge.b])
-            let dx = bx - ax, dy = by - ay
-            let denominator = dx * dx + dy * dy
-            let t = denominator > 0 ? min(1, max(0, -(ax * dx + ay * dy) / denominator)) : 0
-            let distance = hypot(ax + t * dx, ay + t * dy)
-            guard distance < (best?.distance ?? .infinity) else { continue }
-            let point = t <= 0 ? self.nodes[edge.a] : t >= 1 ? self.nodes[edge.b]
-                : Coordinate(latitude: self.nodes[edge.a].latitude + t * (self.nodes[edge.b].latitude - self.nodes[edge.a].latitude),
-                             longitude: (self.nodes[edge.a].longitude + t * (self.nodes[edge.b].longitude
-                                - self.nodes[edge.a].longitude).remainder(dividingBy: 360)).remainder(dividingBy: 360))
-            best = Snap(point: point, edge: id, distance: distance, node: t < 0.5 ? edge.a : edge.b)
+            let chain = points[id].map { [edge.a, builder.node($0), edge.b] } ?? [edge.a, edge.b]
+            for (a, b) in zip(chain, chain.dropFirst()) {
+                builder.connect(a, b, name: edge.name, kind: edge.kind, drawn: edge.drawn,
+                                walkingCost: edge.walkingCost, busyRoad: edge.busyRoad, parkTrail: edge.parkTrail)
+            }
         }
-        return best
+        return builder.build(places: places, buildings: buildings)
     }
 
     func shortestPath(from start: Int, to destination: Int, avoiding excludedEdge: Int? = nil,

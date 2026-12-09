@@ -21,11 +21,34 @@ public enum ParrotLog {
     }
 
     public static let subsystem = "app.parrot"
-    private static let configuredFile = OSAllocatedUnfairLock<LogFile?>(initialState: nil)
-    public static var file: LogFile? { configuredFile.withLock { $0 } }
+    private struct FileConfiguration {
+        var file: LogFile?
+        var enabled = true
+    }
 
-    public static func configure(fileURL: URL) {
-        configuredFile.withLock { $0 = LogFile(url: fileURL) }
+    private static let configuration = OSAllocatedUnfairLock(initialState: FileConfiguration())
+    public static var file: LogFile? { configuration.withLock { $0.file } }
+
+    public static func configure(fileURL: URL, fileLoggingEnabled: Bool = true) {
+        configuration.withLock {
+            $0 = FileConfiguration(file: LogFile(url: fileURL), enabled: fileLoggingEnabled)
+        }
+    }
+
+    static func resetFileConfiguration() {
+        configuration.withLock { $0 = FileConfiguration() }
+    }
+
+    public static var isFileLoggingEnabled: Bool {
+        get { configuration.withLock { $0.enabled } }
+        set {
+            configuration.withLock { state in
+                guard state.enabled != newValue else { return }
+                if !newValue { append("Activity log turned off", to: state.file, category: .settings, level: .info) }
+                state.enabled = newValue
+                if newValue { append("Activity log turned on", to: state.file, category: .settings, level: .info) }
+            }
+        }
     }
 
     public typealias Sink = @Sendable (Category, Level, String) -> Void
@@ -47,9 +70,17 @@ public enum ParrotLog {
             sink(category, level, safe)
             return
         }
-        loggers[category]?.log(level: level.osLevel, "[\(level.rawValue, privacy: .public)] \(safe, privacy: .public)")
+        configuration.withLock { state in
+            if state.enabled || level == .error {
+                loggers[category]?.log(level: level.osLevel, "[\(level.rawValue, privacy: .public)] \(safe, privacy: .public)")
+            }
+            if state.enabled { append(safe, to: state.file, category: category, level: level) }
+        }
+    }
+
+    private static func append(_ message: String, to file: LogFile?, category: Category, level: Level) {
         do {
-            try file?.appendSanitized(safe, category: category, level: level, at: .now)
+            try file?.appendSanitized(message, category: category, level: level, at: .now)
         } catch {
             loggers[.ui]?.error("Could not write diagnostics file (code \((error as NSError).code))")
         }

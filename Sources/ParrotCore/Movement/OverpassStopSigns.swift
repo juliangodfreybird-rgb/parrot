@@ -44,7 +44,6 @@ struct OverpassStopSigns: Sendable {
         }
 
         let elements: [Element]
-        let remark: String?
 
         func stops() -> [Node] {
             var coordinates: [Int64: Coordinate] = [:]
@@ -78,11 +77,11 @@ struct OverpassStopSigns: Sendable {
         }
     }
 
-    let url: URL
+    let endpoints: OverpassEndpoints
     let session: URLSession
 
-    init(url: URL, session: URLSession?) {
-        self.url = url
+    init(url: URL?, session: URLSession?) {
+        endpoints = url.map { OverpassEndpoints(urls: [$0]) } ?? .shared
         self.session = session ?? Self.session
     }
 
@@ -114,26 +113,19 @@ struct OverpassStopSigns: Sendable {
             out body;
             """
         let encoded = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
-        var request = URLRequest(url: url, timeoutInterval: 15)
+        var request = URLRequest(url: OverpassEndpoints.urls[0], timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("Parrot/0.3 (open-source location simulator)", forHTTPHeaderField: "User-Agent")
         request.httpBody = Data("data=\(encoded)".utf8)
 
-        let diagnostic = NetworkDiagnostics(request, purpose: "Overpass stop signs")
-        do {
-            let (data, response) = try await session.roadData(for: request, ticket: ticket)
-            diagnostic.received(data, response: response)
-            guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
-            let result = try JSONDecoder().decode(Response.self, from: data)
-            guard result.remark == nil else { return [] }
-            let stops = result.stops()
-            ParrotLog.write(.planner, "Overpass stop signs count=\(stops.count)")
-            return stops
-        } catch {
-            diagnostic.failed(error)
-            return []
-        }
+        guard let result = await endpoints.fetch(Response.self, request: request, purpose: "Overpass stop signs",
+                                                 budget: .seconds(30), ticket: ticket, transport: { request, ticket in
+            try await session.roadData(for: request, ticket: ticket)
+        }), !Task.isCancelled, ticket.check() else { return [] }
+        let stops = result.stops()
+        ParrotLog.write(.planner, "Overpass stop signs count=\(stops.count)")
+        return stops
     }
 
     private static func boundingBox(around shape: [Coordinate]) -> String? {

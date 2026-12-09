@@ -126,6 +126,8 @@ struct AmbientOverpassTests {
             #expect(body.contains("out center"))
             #expect(body.contains("out bb"))
             #expect(body.contains("nwr[\"shop\"]"))
+            #expect(body.contains("node[\"entrance\"]"))
+            #expect(body.contains("way[\"building\"]"))
             let json = """
             {"elements":[
               {"type":"way","id":1,"nodes":[10,11,12],"tags":{"highway":"residential"}},
@@ -133,6 +135,11 @@ struct AmbientOverpassTests {
               {"type":"node","id":11,"lat":40.002,"lon":-75.001},
               {"type":"node","id":12,"lat":40.002,"lon":-74.997},
               {"type":"node","id":10,"lat":40.002,"lon":-75.002,"tags":{"amenity":"bench"}},
+              {"type":"node","id":20,"lat":40.00201,"lon":-75.001,"tags":{"entrance":"yes"}},
+              {"type":"way","id":2,"nodes":[20,21,22,20],"tags":{"building":"yes"},"geometry":[
+                {"lat":40.00201,"lon":-75.001},{"lat":40.0021,"lon":-75.0009},
+                {"lat":40.0021,"lon":-75.0011},{"lat":40.00201,"lon":-75.001}
+              ]},
               {"type":"way","id":2,"center":{"lat":40.002,"lon":-75.001},"tags":{"shop":"bakery","name":"Elm Bakery","opening_hours":"Mo-Su 07:00-21:00"}},
               {"type":"relation","id":3,"center":{"lat":40.002,"lon":-75.002},"tags":{"leisure":"park","name":"Elm Park"}},
               {"type":"relation","id":3,"bounds":{"minlat":40.001,"maxlat":40.003,"minlon":-75.003,"maxlon":-75.001},"tags":{"leisure":"park"}}
@@ -151,6 +158,9 @@ struct AmbientOverpassTests {
         #expect(bakery.name == "Elm Bakery")
         #expect(bakery.coordinate.longitude == -75.001)
         #expect(bakery.openingHours == "Mo-Su 07:00-21:00")
+        #expect(bakery.entrance == Coordinate(latitude: 40.00201, longitude: -75.001))
+        #expect(bakery.buildingID == 2)
+        #expect(graph.buildings.first?.outline.count == 3)
         #expect(graph.places.first { $0.kind == .park }?.bounds?.contains(wanderCenter) == true)
     }
 

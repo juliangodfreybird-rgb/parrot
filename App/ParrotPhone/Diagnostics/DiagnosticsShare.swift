@@ -27,6 +27,6 @@ struct DiagnosticsExport: Transferable {
                 throw error
             }
         }
-        .suggestedFileName("Parrot-Diagnostics.txt")
+        .suggestedFileName("Parrot-Activity-Log.txt")
     }
 }

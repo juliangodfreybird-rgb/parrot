@@ -151,3 +151,34 @@ extension ParrotLogTests {
         XCTAssertTrue(safe.contains("37.123"))
     }
 }
+
+extension ParrotLogTests {
+    func testActivityLogDisablesFileWritesAndResumesWithTransitionLines() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "activity.log")
+        ParrotLog.configure(fileURL: url, fileLoggingEnabled: false)
+        defer { ParrotLog.resetFileConfiguration() }
+        let file = try XCTUnwrap(ParrotLog.file)
+        ParrotLog.write(.lifecycle, "Hidden startup")
+        XCTAssertEqual(try file.size(), 0)
+
+        ParrotLog.isFileLoggingEnabled = true
+        ParrotLog.write(.ui, "Visible before disabling")
+        ParrotLog.isFileLoggingEnabled = false
+        let disabledSnapshot = try file.snapshot(header: "Header")
+        XCTAssertTrue(String(decoding: disabledSnapshot, as: UTF8.self).hasSuffix("Activity log turned off\n"))
+        ParrotLog.write(.ui, "Hidden while disabled", level: .error)
+        XCTAssertEqual(try file.snapshot(header: "Header"), disabledSnapshot)
+
+        try file.clear()
+        ParrotLog.write(.ui, "Hidden after clearing")
+        XCTAssertEqual(try file.size(), 0)
+        ParrotLog.isFileLoggingEnabled = true
+        ParrotLog.write(.ui, "Visible after enabling")
+        let resumed = String(decoding: try file.snapshot(header: "Header"), as: UTF8.self)
+        XCTAssertTrue(resumed.contains("Activity log turned on"))
+        XCTAssertTrue(resumed.hasSuffix("Visible after enabling\n"))
+        XCTAssertFalse(resumed.contains("Hidden"))
+    }
+}

@@ -7,9 +7,6 @@ struct ParrotPhoneApp: App {
     @State private var session: PhoneSession
 
     init() {
-        ParrotLog.configure(fileURL: URL.applicationSupportDirectory
-            .appending(path: "Diagnostics/parrot.log"))
-        ParrotLog.write(.lifecycle, "Launch: \(DiagnosticsExport.deviceHeader)")
         let environment = ProcessInfo.processInfo.environment
         #if DEBUG
         let demo = environment["PARROT_DEMO"] == "1"
@@ -19,6 +16,9 @@ struct ParrotPhoneApp: App {
         let locator = CoreLocationOneShot()
         #endif
         let settings = AppSettings(defaults: Self.settingsDefaults(demo: demo))
+        ParrotLog.configure(fileURL: URL.applicationSupportDirectory.appending(path: "Diagnostics/parrot.log"),
+                            fileLoggingEnabled: settings.activityLog)
+        ParrotLog.write(.lifecycle, "Launch: \(DiagnosticsExport.deviceHeader)")
         settings.migrateHomeAddressIfNeeded()
         _session = State(initialValue: PhoneSession(
             control: Self.makeControl(environment: environment, demo: demo),

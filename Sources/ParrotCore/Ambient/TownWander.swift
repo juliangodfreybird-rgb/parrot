@@ -5,6 +5,7 @@ final class TownWander: AmbientSource {
         let place: TownPlace
         let node: Int
         let doorstep: Coordinate
+        var indoors = false
         let minutes: ClosedRange<Double>
         let weight: Double
         let hours: TownOpeningHours
@@ -83,7 +84,7 @@ final class TownWander: AmbientSource {
     private var distanceBase = 0.0
 
     init(area: WanderArea, settings: MovementSettings, seed: UInt64, start: Date,
-         signal: SignalLevel?, timeZone: TimeZone = .current) throws(ParrotError) {
+         signal: SignalLevel?, timeZone: TimeZone? = nil) throws(ParrotError) {
         guard area.center.isValid else {
             throw ParrotLog.recorded(.wander, code: "wander_bad_area", message: "Pick a valid spot on the map to wander around.")
         }
@@ -105,7 +106,7 @@ final class TownWander: AmbientSource {
         self.signal = signal
         self.seed = seed ^ 0x1234_5678
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
+        calendar.timeZone = timeZone ?? TownTimeZone.at(area.center)
         self.calendar = calendar
         var rng = SplitMix64(state: seed ^ 0x57414E4445520001)
         pace = area.mode == .bike ? rng.uniform(in: 3.5...5) : rng.uniform(in: 0.85...1.15)
@@ -123,39 +124,46 @@ final class TownWander: AmbientSource {
         motion.hold(seed: random.nextSeed())
     }
 
-    func useStreets(_ graph: StreetGraph) -> Bool {
+    func useStreets(_ streets: StreetGraph) -> Bool {
         guard isAwaitingStreets else { return false }
-        let snap: StreetGraph.Snap
+        let graph = streets.addingInteriorJunctions(in: request)
+        let inside = Set(graph.nodes.indices.filter { !graph.adjacent[$0].isEmpty && request.contains(graph.nodes[$0]) })
+        let snap: StreetGraph.Snap?
         if let point = request.startPoint {
-            guard let found = graph.snap(point), found.distance <= 150,
-                  graph.reachableNodes(from: found.node).contains(where: { request.contains(graph.nodes[$0]) })
-            else {
-                ParrotLog.write(.wander, "Town start failed: no connected street near start point", level: .error)
+            var rejected = Set<Int>()
+            snap = graph.snaps(near: point, within: 150).sorted { $0.distance < $1.distance }.first { candidate in
+                guard !rejected.contains(candidate.node) else { return false }
+                let component = graph.reachableNodes(from: candidate.node)
+                if !inside.isDisjoint(with: component) { return true }
+                rejected.formUnion(component)
                 return false
             }
-            snap = found
         } else {
-            // Prefer a reasonably central band and easy streets. Sparse maps can lack
-            // nodes in the band, so accept other interior nodes before failing.
-            var best: (rank: Int, score: Double, snap: StreetGraph.Snap)?
-            for index in graph.nodes.indices {
-                guard let edge = graph.adjacent[index].first else { continue }
-                let coordinate = graph.nodes[index]
-                let fraction = MovementGeodesy.distance(from: request.center, to: coordinate) / request.radius
-                guard fraction <= 1, fraction > 0.000_001 else { continue }
-                let rank = (0.25...0.9).contains(fraction) ? 1 : 0
-                let cost = graph.adjacent[index].map { graph.edges[$0].walkingCost }.min() ?? 1
-                let score = random.uniform() / cost
-                if let best, rank < best.rank || (rank == best.rank && score <= best.score) { continue }
-                best = (rank, score, StreetGraph.Snap(point: coordinate, edge: edge, distance: 0, node: index))
+            let candidates = inside.sorted().map { id in
+                StreetGraph.Snap(point: graph.nodes[id], edge: graph.adjacent[id][0],
+                                 distance: MovementGeodesy.distance(from: request.center, to: graph.nodes[id]), node: id)
             }
-            guard let best else {
-                ParrotLog.write(.wander, "Town start failed: no street in the Wander circle", level: .error)
-                return false
+            let band = candidates.filter { (0.25...0.9).contains($0.distance / request.radius) }
+            if let nearest = band.min(by: { $0.distance < $1.distance }) {
+                // Pick the nearest component with a start in the usual band,
+                // then vary the starting node along that connected network.
+                let component = graph.reachableNodes(from: nearest.node)
+                var preferred = (snap: nearest, score: -Double.infinity)
+                for candidate in band where component.contains(candidate.node) {
+                    let cost = graph.adjacent[candidate.node].map { graph.edges[$0].walkingCost }.min() ?? 1
+                    let score = random.uniform() / cost
+                    if score > preferred.score { preferred = (candidate, score) }
+                }
+                snap = preferred.snap
+            } else {
+                snap = candidates.min { $0.distance < $1.distance }
             }
-            snap = best.snap
         }
-        ParrotLog.write(.wander, "Town start chosen method=\(request.startPoint == nil ? "random" : "start point") snapMeters=\(snap.distance)")
+        guard let snap else {
+            ParrotLog.write(.wander, "Town start failed: no connected street for the Wander circle", level: .error)
+            return false
+        }
+        ParrotLog.write(.wander, "Town start chosen method=\(request.startPoint == nil ? "default" : "start point") snapMeters=\(snap.distance)")
         pending = (graph, snap)
         return true
     }
@@ -232,13 +240,28 @@ final class TownWander: AmbientSource {
         var nodes = TownCoordinateIndex(frame: frame)
         for id in insideNodes { nodes.insert(graph.nodes[id], id: id) }
         windows = TownCoordinateIndex(frame: frame)
+        let buildingMap = TownBuildingMap(graph.buildings, frame: frame)
         for place in graph.places where request.contains(place.coordinate) {
             if place.kind.shopfront { windows.insert(place.coordinate, id: 0) }
-            guard let nearest = nodes.nearest(to: place.coordinate, within: 80) else { continue }
-            let coordinate = graph.nodes[nearest.id]
-            stops.append(Stop(place: place, node: nearest.id,
-                              doorstep: place.kind.indoor && nearest.distance <= 40 ? place.coordinate : coordinate,
-                              minutes: place.kind.dwellMinutes, weight: 1,
+            let target = place.entrance ?? place.coordinate
+            let nearby = nodes.nearest(to: target, within: 80)
+            guard let nearest = nearby ?? (place.kind.indoor ? insideNodes.map({ id in
+                (id: id, distance: MovementGeodesy.distance(from: graph.nodes[id], to: target))
+            }).min(by: { $0.distance < $1.distance }) : nil) else { continue }
+            let limit = place.entrance == nil ? 25 : max(80, nearest.distance)
+            var entryNode = nearest.id
+            var indoors = false
+            if place.kind.indoor, nearest.distance <= limit {
+                let clear = buildingMap.obstructionCheck(for: place, entry: target)
+                if clear(graph.nodes[nearest.id]) {
+                    indoors = true
+                } else if let alternate = nodes.nearest(to: target, within: limit, allowing: { clear(graph.nodes[$0]) }) {
+                    entryNode = alternate.id
+                    indoors = true
+                }
+            }
+            stops.append(Stop(place: place, node: entryNode, doorstep: indoors ? target : graph.nodes[entryNode],
+                              indoors: indoors, minutes: place.kind.dwellMinutes, weight: 1,
                               hours: TownOpeningHours(place.openingHours, defaults: place.kind.defaultHours)))
         }
         for favorite in favorites {
@@ -393,7 +416,7 @@ final class TownWander: AmbientSource {
         // Sort the bounded set for repeatable random draws.
         for id in paths.costs.keys.sorted() where insideSet.contains(id) && id != node {
             let length = paths.lengths[id, default: 0]
-            guard length > 0, let cost = paths.costs[id] else { continue }
+            guard MovementGeodesy.distance(from: graph.nodes[node], to: graph.nodes[id]) >= 1, let cost = paths.costs[id] else { continue }
             let reverses = previousEdge.map { paths.parent[id] == $0 && graph.edges[$0].other(than: node) == id } ?? false
             let score = random.uniform() + min(1, length / 100) * 0.8 - (cost / length - 1) * 0.5
                 - (reverses ? 1 : 0)
@@ -401,20 +424,38 @@ final class TownWander: AmbientSource {
         }
         if let chosen, let path = paths.route(to: chosen, in: graph) {
             route = path[...]
-        } else if let id = graph.adjacent[node].filter({ insideSet.contains(graph.edges[$0].other(than: node)) })
-            .min(by: { graph.edges[$0].walkingCost < graph.edges[$1].walkingCost }) {
+        } else if let id = graph.adjacent[node].filter({ id in
+            let edge = graph.edges[id]
+            return edge.length >= 1 && insideSet.contains(edge.other(than: node))
+        }).min(by: { graph.edges[$0].walkingCost < graph.edges[$1].walkingCost }) {
             route = [id]
-        } else if startingEdge == nil,
-                  let id = graph.adjacent[node].min(by: { graph.edges[$0].walkingCost < graph.edges[$1].walkingCost }) {
-            // A single interior node can still take a short out-and-back on a real street.
-            let leg = StreetLeg(from: graph.nodes[node], to: graph.nodes[graph.edges[id].other(than: node)], edge: id)
-            var distance = min(leg.length, random.uniform(in: 55...110))
-            while distance >= 1, !request.contains(leg.point(at: distance)) { distance /= 2 }
-            if distance >= 1 {
-                let spur = StreetLeg(from: leg.from, to: leg.point(at: distance), edge: id)
-                move([spur, spur.reversed], in: graph, pace: pace, movement: .street)
-            }
+        } else if startingEdge == nil {
+            paceAlongStreet(in: graph)
         }
+    }
+
+    private func paceAlongStreet(in graph: StreetGraph) {
+        // Find the longest local stretch inside the circle, including sub-metre
+        // stretches on very small graphs. Reverse along the same street.
+        let limit = random.uniform(in: 55...110)
+        let options = graph.adjacent[node].map { id in
+            let leg = StreetLeg(from: graph.nodes[node], to: graph.nodes[graph.edges[id].other(than: node)], edge: id)
+            var low = 0.0
+            var high = min(leg.length, limit)
+            if request.contains(leg.point(at: high)) {
+                low = high
+            } else {
+                for _ in 0..<20 {
+                    let middle = (low + high) / 2
+                    if request.contains(leg.point(at: middle)) { low = middle } else { high = middle }
+                }
+            }
+            return (leg: leg, length: low)
+        }
+        guard let best = options.max(by: { $0.length < $1.length }) else { return }
+        let distance = best.length > 0.001 ? best.length : min(best.leg.length, limit)
+        let spur = StreetLeg(from: best.leg.from, to: best.leg.point(at: distance), edge: best.leg.edge)
+        move([spur, spur.reversed], in: graph, pace: pace, movement: .street)
     }
 
     private func scenicLoop(along path: [Int], in graph: StreetGraph) -> [Int] {
@@ -622,11 +663,11 @@ final class TownWander: AmbientSource {
         ParrotLog.write(.wander, "Town arrived \(stopLabel(stop.place)) dwellSeconds=\(Int(until - clock))")
         visit = Visit(stop: id, until: until, trail: trail)
         motion.useCalmRefixes()
-        if stop.place.kind.indoor {
+        if stop.indoors {
             motion.refixInterval = 20...90
             motion.refixMeters = 3...12
         }
-        motion.hold(seed: random.nextSeed(), refixImmediately: stop.place.kind.indoor)
+        motion.hold(seed: random.nextSeed(), refixImmediately: stop.indoors)
     }
 
     private func parkTrail(for stop: Stop, in graph: StreetGraph, dwell: Double) -> [StreetLeg] {
@@ -705,7 +746,8 @@ private struct TownCoordinateIndex {
         cells[Cell(point), default: []].append(Entry(id: id, coordinate: coordinate, point: point))
     }
 
-    func nearest(to coordinate: Coordinate, within radius: Double) -> (id: Int, distance: Double)? {
+    func nearest(to coordinate: Coordinate, within radius: Double,
+                 allowing: (Int) -> Bool = { _ in true }) -> (id: Int, distance: Double)? {
         let point = frame.point(coordinate)
         let low = Cell(point - SIMD2(repeating: radius + 1))
         let high = Cell(point + SIMD2(repeating: radius + 1))
@@ -715,7 +757,7 @@ private struct TownCoordinateIndex {
                 let cell = Cell(x: x, y: y)
                 for entry in cells[cell] ?? [] {
                     let distance = MovementGeodesy.distance(from: coordinate, to: entry.coordinate)
-                    guard distance <= radius, distance < (best?.distance ?? .infinity) else { continue }
+                    guard distance <= radius, distance < (best?.distance ?? .infinity), allowing(entry.id) else { continue }
                     best = (entry.id, distance)
                 }
             }

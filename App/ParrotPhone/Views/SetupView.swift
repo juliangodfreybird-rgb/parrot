@@ -83,8 +83,8 @@ struct SetupView: View {
                 .disabled(isTesting)
                 if !isTesting, testResult == .notConnected {
                     ShareLink(item: DiagnosticsExport(header: DiagnosticsExport.deviceHeader),
-                              preview: SharePreview("Parrot diagnostics log")) {
-                        Label("Share diagnostics", systemImage: "square.and.arrow.up")
+                              preview: SharePreview("Export activity log")) {
+                        Label("Export activity log", systemImage: "square.and.arrow.up")
                     }
                     .font(.footnote)
                     .buttonStyle(.borderless)

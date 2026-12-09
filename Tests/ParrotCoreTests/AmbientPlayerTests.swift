@@ -76,6 +76,46 @@ struct AmbientPlayerTests {
         try await waitUntil { await log.values.last == .some(nil) }
     }
 
+    @Test(arguments: [false, true])
+    func townPreviewFirstSampleIsTheChosenStartOrAnActualStreet(hasStart: Bool) async throws {
+        let transport = StreetTransportFake(blocking: true)
+        defer { Task { await transport.releaseAll() } }
+        let source = RoutePlanningConsent.streetTestConsent().source(transport.load)
+        let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
+        let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6, streetSource: source) { clock.yield($0) }
+        let firstSample = Task {
+            var samples = player.samples.makeAsyncIterator()
+            return await samples.next()
+        }
+        let start = wanderPoint(0, 55)
+        let area = WanderArea(center: wanderCenter, radiusMeters: 150, startPoint: hasStart ? start : nil)
+        await player.startAmbient(.wander(area), settings: .init(), target: .preview(timeScale: 1))
+        var driver = ticks.makeAsyncIterator()
+        let tick = try #require(await driver.next())
+        try await waitUntil { await transport.active == 1 }
+        _ = await tick()
+        let sample: MovementSample?
+        if hasStart {
+            sample = await firstSample.value
+            #expect(sample?.reported == start)
+        } else {
+            await transport.releaseAll()
+            // Detect adoption using the status stream, which is also published
+            // while the preview is deliberately holding its marker.
+            let activities = ActivityLog()
+            let collector = Task { for await activity in player.ambientActivity { await activities.add(activity) } }
+            defer { collector.cancel() }
+            try await waitUntil {
+                _ = await tick()
+                return await activities.values.contains { $0?.kind == .moving }
+            }
+            sample = await firstSample.value
+            let point = try #require(sample?.onPath)
+            #expect(MovementGeodesy.distance(from: wanderCenter, to: point) > 35)
+        }
+        await player.stop()
+    }
+
     @Test func startingARouteClearsTheAmbientActivity() async throws {
         let (_, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6) { clock.yield($0) }
@@ -218,7 +258,7 @@ struct AmbientPlayerTests {
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6,
                                  streetSource: source, realNow: now.now) { clock.yield($0) }
         let target = PlaybackTarget.preview(timeScale: 300)
-        let plan = AmbientPlan.wander(WanderArea(center: wanderCenter, radiusMeters: 150))
+        let plan = AmbientPlan.wander(WanderArea(center: wanderCenter, radiusMeters: 150, startPoint: wanderCenter))
         var driver = ticks.makeAsyncIterator()
         await player.startAmbient(plan, settings: .init(gpsWobble: false), target: target)
         _ = try #require(await driver.next())
@@ -251,7 +291,7 @@ struct AmbientPlayerTests {
         let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 6, streetSource: source,
                                  realNow: now.now, plannerTimeout: .milliseconds(250)) { clock.yield($0) }
-        let plan = AmbientPlan.wander(WanderArea(center: wanderCenter, radiusMeters: 150))
+        let plan = AmbientPlan.wander(WanderArea(center: wanderCenter, radiusMeters: 150, startPoint: wanderCenter))
         let target = PlaybackTarget.preview(timeScale: 100)
         var driver = ticks.makeAsyncIterator()
         await player.startAmbient(plan, settings: .init(gpsWobble: false), target: target)
@@ -383,16 +423,16 @@ struct AmbientPlayerTests {
         var driver = ticks.makeAsyncIterator()
         let tick = try #require(await driver.next())
         var samples = player.samples.makeAsyncIterator()
-        try await waitUntil { await transport.requests.count == 1 }
+        try await waitUntil { await transport.requests.count == 4 }
         // Inside the 20 s gap nothing is retried and nothing moves.
         try await drive(tick, ticks: 6)
-        #expect(await transport.requests.count == 1)
+        #expect(await transport.requests.count == 4)
         #expect((await samples.next()?.distanceCoveredMeters ?? 0) < 1)
         #expect(await service.calls.isEmpty)
         now.advance(.seconds(61))
         try await waitUntil {
             _ = await tick()
-            return await transport.requests.count == 2
+            return await transport.requests.count == 5
         }
         try await waitUntil {
             _ = await tick()
@@ -400,7 +440,7 @@ struct AmbientPlayerTests {
             return false
         }
         #expect(await player.state == .failed(RoutePlayer.streetsUnavailable))
-        #expect(await transport.requests.count == 2)
+        #expect(await transport.requests.count == 5)
         #expect(await transport.maxActive == 1)
         await player.stop()
         #expect(await service.calls.isEmpty)
@@ -431,7 +471,7 @@ struct AmbientPlayerTests {
         let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), planner: StraightLineRoutePlanner(), seed: 6,
                                  signalEstimator: estimator, plannerTimeout: .seconds(3)) { clock.yield($0) }
-        await player.startAmbient(.wander(WanderArea(center: wanderCenter, radiusMeters: 400)),
+        await player.startAmbient(.wander(WanderArea(center: wanderCenter, radiusMeters: 400, startPoint: wanderCenter)),
                                   settings: .init(gpsWobble: false), target: .preview(timeScale: 1))
         var driver = ticks.makeAsyncIterator()
         let tick = try #require(await driver.next())

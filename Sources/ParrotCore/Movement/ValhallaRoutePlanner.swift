@@ -61,7 +61,7 @@ public struct ValhallaRoutePlanner: RoutePlanner {
 
     public init(baseURL: URL = URL(string: "https://valhalla1.openstreetmap.de")!,
                 session: URLSession? = nil, locale: Locale = .current,
-                overpassURL: URL = URL(string: "https://overpass-api.de/api/interpreter")!,
+                overpassURL: URL? = nil,
                 consent: RoutePlanningConsent, reportDiagnostic: (@Sendable (String) -> Void)? = nil) {
         self.baseURL = baseURL
         self.session = session ?? Self.routingSession
