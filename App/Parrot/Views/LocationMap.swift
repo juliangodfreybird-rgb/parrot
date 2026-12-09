@@ -196,6 +196,7 @@ struct LocationMap: View {
                 if ambient.showsWanderStartZone {
                     MapCircle(center: circle.center.mapCoordinate,
                               radius: circle.radius + AmbientModel.wanderStartAllowanceMeters)
+                          .foregroundStyle(.clear)
                         .stroke(ParrotPalette.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
                 }
                 Annotation("Middle of the area", coordinate: circle.center.mapCoordinate, anchor: .center) {

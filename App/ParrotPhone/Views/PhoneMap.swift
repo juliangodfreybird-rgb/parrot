@@ -298,6 +298,7 @@ struct PhoneMap: View {
             if showsWanderStartZone {
                 MapCircle(center: area.center.mapCoordinate,
                           radius: area.radiusMeters + AmbientModel.wanderStartAllowanceMeters)
+                      .foregroundStyle(.clear)
                     .stroke(ParrotPalette.accent.opacity(0.45), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
             }
             Annotation("Middle of the area", coordinate: area.center.mapCoordinate, anchor: .center) {
