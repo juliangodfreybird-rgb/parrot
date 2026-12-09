@@ -24,6 +24,9 @@ final class AppSettings {
             }
         }
     }
+    var mapPackServer: String {
+        didSet { defaults.set(mapPackServer, forKey: "mapPackServer") }
+    }
     @ObservationIgnored private var homeAddressLookup: Task<Void, Never>?
 
     /// The saved Home, if the user set one.
@@ -107,6 +110,7 @@ final class AppSettings {
         self.defaults = defaults
         activityLog = defaults.object(forKey: "activityLog") as? Bool ?? true
         advancedControls = defaults.bool(forKey: "advanced")
+        mapPackServer = defaults.string(forKey: "mapPackServer") ?? MapPackSource.defaultServer
         unit = SpeedUnit(rawValue: defaults.string(forKey: "unit") ?? "") ?? .mph
         realRoadsChoice = defaults.object(forKey: "followRealRoads") as? Bool
         manualBars = defaults.integer(forKey: "manualBars")

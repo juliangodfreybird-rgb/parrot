@@ -431,7 +431,8 @@ final class PhoneSession {
         let service = PhoneLocationService(control: control)
         self.service = service
         let streets = OverpassStreets(consent: settings.consent)
-        let townCache = TownCache(source: streets)
+        let mapPacks = MapPackSource { await settings.mapPackServer }
+        let townCache = TownCache(source: streets, mapPacks: mapPacks)
         self.townCache = townCache
         let player = RoutePlayer(locationService: service, planner: planner, streetSource: streets, townCache: townCache)
         self.player = player

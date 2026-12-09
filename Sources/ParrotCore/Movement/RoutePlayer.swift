@@ -798,7 +798,7 @@ public actor RoutePlayer: RoutePlaying {
     }
 
     private func makeStreetLookup() -> StreetLookup? {
-        if let streetSource { return streetSource.lookup() }
+        if let streetSource { return streetSource.lookup(preferPacksFrom: townCache) }
         // Preserve the explicit planner injection used by existing RoutePlayer clients.
         // Live town sessions use the street source exclusively.
         guard let planner, !(planner is ValhallaRoutePlanner) else { return nil }
@@ -837,7 +837,7 @@ public actor RoutePlayer: RoutePlaying {
         lastPlannerRequest = now
         let token = UUID()
         streetToken = token
-        let deadline = ContinuousClock.now + plannerTimeout
+        let deadline = ContinuousClock.now + plannerTimeout + lookup.extraTimeout
         planDeadlineTask = Task { [weak self] in
             do {
                 try await ContinuousClock().sleep(until: deadline)

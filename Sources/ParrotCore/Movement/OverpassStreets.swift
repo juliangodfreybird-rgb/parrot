@@ -8,6 +8,7 @@ struct StreetLookup: Sendable {
     }
 
     var places: TownMapAccess? = nil
+    var extraTimeout: Duration = .zero
     let result: @Sendable (StreetRequest) async -> Result
 
     func fetch(_ area: StreetRequest) async -> StreetGraph? { await result(area).graph }
@@ -72,12 +73,17 @@ public struct OverpassStreets: Sendable {
         }
     }
 
-    func lookup() -> StreetLookup? {
+    func lookup(preferPacksFrom cache: TownCache? = nil) -> StreetLookup? {
         guard let ticket = consent.capture() else {
             ParrotLog.write(.network, "Overpass streets consent denied", level: .warning)
             return nil
         }
-        return StreetLookup(isAllowed: ticket.check, places: mapAccess(ticket), result: { area in
+        return StreetLookup(isAllowed: ticket.check, places: mapAccess(ticket),
+                            extraTimeout: cache?.mapPacks == nil ? .zero : MapPackSource.budget, result: { area in
+            if let graph = await cache?.lookupPacks(for: area, ticket: ticket) {
+                return .init(graph: graph, places: graph.places)
+            }
+            guard !Task.isCancelled, ticket.check() else { return .init() }
             guard let town = await fetch(area, ticket: ticket) else { return .init() }
             let graph = town.graph(in: area)
             guard !Task.isCancelled, ticket.check() else { return .init() }
@@ -187,7 +193,7 @@ public struct OverpassStreets: Sendable {
     private static let walkHighways = ["pedestrian", "footway", "steps"]
     private static let bikeHighways = ["pedestrian", "footway", "bridleway"]
 
-    private struct Box: CustomStringConvertible {
+    struct Box: CustomStringConvertible {
         let south: Double
         let west: Double
         let north: Double
@@ -213,7 +219,7 @@ public struct OverpassStreets: Sendable {
         }
     }
 
-    private static func boundingBox(center: Coordinate, radius: Double, alsoCovering start: Coordinate? = nil) -> Box {
+    static func boundingBox(center: Coordinate, radius: Double, alsoCovering start: Coordinate? = nil) -> Box {
         func envelope(around point: Coordinate, radius: Double) -> (south: Double, north: Double, longitudeDelta: Double) {
             let angular = radius / MovementGeodesy.earthRadius
             let latitudeDelta = angular * 180 / .pi

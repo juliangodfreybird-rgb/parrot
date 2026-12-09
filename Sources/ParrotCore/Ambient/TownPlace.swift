@@ -1,6 +1,6 @@
 import Foundation
 
-struct TownPlace: Codable, Sendable {
+struct TownPlace: Codable, Sendable, Hashable {
     enum Kind: String, CaseIterable, Codable, Sendable {
         case favorite, cafe = "café", restaurant, shop, bakery, iceCream = "ice cream shop"
         case pharmacy, library, museum, bench, park
@@ -49,7 +49,7 @@ struct TownPlace: Codable, Sendable {
         }
     }
 
-    struct Bounds: Codable, Sendable {
+    struct Bounds: Codable, Sendable, Hashable {
         let minlat: Double
         let minlon: Double
         let maxlat: Double

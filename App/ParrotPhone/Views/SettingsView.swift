@@ -41,6 +41,16 @@ struct SettingsView: View {
                         }
                     }
                 }
+                if settings.advancedControls {
+                    Section {
+                        TextField("Map pack server", text: $settings.mapPackServer)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } footer: {
+                        Text("Leave the server address empty to disable map packs.")
+                    }
+                }
                 if settings.advancedControls, let cache = ambient.townCache {
                     TownDownloadsSection(cache: cache, area: ambient.townDownloadArea,
                                          realRoadsAllowed: settings.followRealRoads)
@@ -50,7 +60,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Privacy")
                 } footer: {
-                    Text("Valhalla receives route waypoints, travel mode, and route shapes for road and speed data. Overpass receives a rough area for stop signs or Town streets. Apple Maps receives the Town area for places and coordinates for walking directions when streets are unavailable. With real roads off, routes use straight lines and Town uses a download that covers the area and starting point.")
+                    Text("Valhalla receives route waypoints, travel mode, and route shapes for road and speed data. The map pack server receives tile requests for the Town area. Overpass receives a rough area for stop signs or Town streets. Apple Maps receives the Town area for places and coordinates for walking directions when streets are unavailable. With real roads off, routes use straight lines and Town uses a download that covers the area and starting point.")
                 }
                 Section("iPhone connection") {
                     NavigationLink { SetupView(model: model) } label: {

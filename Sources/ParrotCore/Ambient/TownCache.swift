@@ -38,14 +38,16 @@ public actor TownCache {
     public typealias Progress = @Sendable (Double) async -> Void
     private let directory: URL
     private let source: OverpassStreets
+    let mapPacks: MapPackSource?
     private var towns: [Town]?
     private var fetching = false
     private var refresh: (id: UUID, task: Task<Archive, any Error>)?
     private var nextRefreshAttempt: ContinuousClock.Instant?
 
-    public init(source: OverpassStreets,
+    public init(source: OverpassStreets, mapPacks: MapPackSource? = nil,
                 directory: URL = URL.applicationSupportDirectory.appending(path: "Parrot/Towns")) {
         self.source = source
+        self.mapPacks = mapPacks
         self.directory = directory
     }
 
@@ -78,7 +80,7 @@ public actor TownCache {
         guard radius <= 3_002 else {
             throw ParrotLog.recorded(.wander, code: "town_download_start", message: "Choose a starting point within the 3 km download area.")
         }
-        let fallback = "Town near \(center.latitude.formatted(.number.precision(.fractionLength(3)))), \(center.longitude.formatted(.number.precision(.fractionLength(3))))"
+        let fallback = Self.defaultName(near: center)
         let request = StreetRequest(center: center, radius: radius, mode: .walk)
         guard !fetching else {
             throw ParrotError(code: "town_download_busy", message: "Another town download is in progress.")
@@ -122,6 +124,45 @@ public actor TownCache {
         }
         ParrotLog.write(.wander, "No usable downloaded town covers Wander", level: .debug)
         return nil
+    }
+
+    func lookupPacks(for area: StreetRequest, ticket: RoutePlanningConsent.Ticket) async -> StreetGraph? {
+        guard let mapPacks, !fetching, ticket.check(), !Task.isCancelled,
+              area.center.isValid, WanderArea.radiusRange.contains(area.radius), area.mode != .drive else { return nil }
+        var radius = area.radius
+        if let start = area.startPoint {
+            guard start.isValid else { return nil }
+            let distance = MovementGeodesy.distance(from: area.center, to: start)
+            guard distance <= radius + 805 else { return nil }
+            radius = max(radius, distance)
+        }
+        let coverage = StreetRequest(center: area.center, radius: radius, mode: area.mode)
+        fetching = true
+        defer { fetching = false }
+        guard let result = await mapPacks.download(coverage, ticket: ticket),
+              let graph = result.graph(in: area), Self.canStart(area, on: graph),
+              ticket.check(), !Task.isCancelled else { return nil }
+        var archive = makeArchive(result, for: coverage, id: UUID(), name: Self.defaultName(near: area.center),
+                                  version: 2)
+        // A disk failure still allows the current session to use the verified graph.
+        try? save(&archive, ticket: ticket)
+        return ticket.check() && !Task.isCancelled ? graph : nil
+    }
+
+    private static func canStart(_ request: StreetRequest, on graph: StreetGraph) -> Bool {
+        let graph = graph.addingInteriorJunctions(in: request)
+        let interior = Set(graph.nodes.indices.filter {
+            !graph.adjacent[$0].isEmpty && request.contains(graph.nodes[$0])
+        })
+        guard !interior.isEmpty else { return false }
+        guard let start = request.startPoint else { return true }
+        var rejected = Set<Int>()
+        for snap in graph.snaps(near: start, within: 150) where !rejected.contains(snap.node) {
+            let component = graph.reachableNodes(from: snap.node)
+            if !interior.isDisjoint(with: component) { return true }
+            rejected.formUnion(component)
+        }
+        return false
     }
 
     func refreshIfStale(_ town: Town, now: Date = .now) async {
@@ -170,14 +211,29 @@ public actor TownCache {
                        progress: @escaping Progress, ticket: RoutePlanningConsent.Ticket) async throws -> Archive {
         ParrotLog.write(.network, "Town download started id=\(id) radiusMeters=\(request.radius)")
         await progress(0)
-        let result = await source.download(request, progress: progress, ticket: ticket)
-        try Task.checkCancellation()
-        guard let result, result.graph(in: request) != nil
-                || result.graph(in: StreetRequest(center: request.center, radius: request.radius, mode: .bike)) != nil else {
-            throw ParrotLog.recorded(.network, code: "town_download_failed", message: "Couldn’t download streets for this town.")
+        let bike = StreetRequest(center: request.center, radius: request.radius, mode: .bike)
+        if let pack = await mapPacks?.download(request, ticket: ticket, progress: progress),
+           pack.graph(in: request) != nil || pack.graph(in: bike) != nil {
+            return makeArchive(pack, for: request, id: id, name: name, version: 2)
         }
-        return Archive(town: Town(id: id, name: name, center: request.center, radius: request.radius,
-                                  bytes: 0, downloadedAt: .now, osmTimestamp: result.osmTimestamp, formatVersion: 1), data: result)
+        try Task.checkCancellation()
+        guard ticket.check() else { throw CancellationError() }
+        if let result = await source.download(request, progress: progress, ticket: ticket),
+           result.graph(in: request) != nil || result.graph(in: bike) != nil {
+            return makeArchive(result, for: request, id: id, name: name, version: 1)
+        }
+        try Task.checkCancellation()
+        throw ParrotLog.recorded(.network, code: "town_download_failed", message: "Couldn’t download streets for this town.")
+    }
+
+    private static func defaultName(near center: Coordinate) -> String {
+        "Town near \(center.latitude.formatted(.number.precision(.fractionLength(3)))), \(center.longitude.formatted(.number.precision(.fractionLength(3))))"
+    }
+
+    private func makeArchive(_ result: OverpassStreets.RawTown, for request: StreetRequest,
+                             id: UUID, name: String, version: Int) -> Archive {
+        Archive(town: Town(id: id, name: name, center: request.center, radius: request.radius, bytes: 0,
+                           downloadedAt: .now, osmTimestamp: result.osmTimestamp, formatVersion: version), data: result)
     }
 
     private func url(_ id: UUID) -> URL { directory.appending(path: "\(id).town") }
@@ -202,8 +258,8 @@ public actor TownCache {
 
     private func validated(_ town: Town, at url: URL, bytes: Int) -> Town? {
         guard url.lastPathComponent == "\(town.id).town",
-              town.center.isValid, (50...3_002).contains(town.radius),
-              town.formatVersion == nil || town.formatVersion == 1 else { return nil }
+              town.center.isValid, (50...(town.formatVersion == 2 ? 10_805 : 3_002)).contains(town.radius),
+              town.formatVersion == nil || town.formatVersion == 1 || town.formatVersion == 2 else { return nil }
         var town = town
         town.bytes = Int64(bytes)
         return town
