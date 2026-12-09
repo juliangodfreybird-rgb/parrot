@@ -147,6 +147,16 @@ final class GeminiAssistantTests: XCTestCase {
         XCTAssertEqual(app.prepared, [.teleport(app.cafe)])
     }
 
+    @MainActor func testCoordinatePairsCannotBeTurnedIntoVerifiedPlaceHandles() async {
+        let tools = AssistantTools(app: AssistantAppStub())
+        let search = await tools.call("search_places", arguments: ["query": "47.6, -122.3"])
+        let geocode = await tools.call("geocode", arguments: ["query": "47.6 -122.3"])
+        for result in [search, geocode] {
+            XCTAssertNotNil(result["error"])
+            XCTAssertNil(result["places"])
+        }
+    }
+
     @MainActor func testOnlyDeletesSavesCreatedInThisRequest() async throws {
         let app = AssistantAppStub()
         app.saves = [.init(id: "old", kind: .favorite, name: "Cafe", setup: .teleport(app.cafe))]
@@ -261,6 +271,40 @@ final class GeminiAssistantTests: XCTestCase {
         XCTAssertTrue(app.saves.isEmpty)
     }
 
+    @MainActor func testModelIdentifierCannotPutTheKeyInTheURL() async throws {
+        let key = "gemini-secret-flash"
+        let models = #"{"models":[{"name":"models/gemini-secret-flash","supportedGenerationMethods":["generateContent"]}]}"#
+        let transport = ScriptedGemini([(models, 200)])
+        let client = GeminiClient(transport: transport)
+        do {
+            _ = try await client.validateKey(key)
+            XCTFail("Expected validation to reject the model identifier")
+        } catch {
+            XCTAssertEqual(error as? GeminiError, .key)
+        }
+        do {
+            _ = try await client.ask("Find a cafe", key: key, model: key, tools: AssistantTools(app: AssistantAppStub()))
+            XCTFail("Expected the request to be rejected before sending")
+        } catch {
+            XCTAssertEqual(error as? GeminiError, .key)
+        }
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertFalse(requests.first?.url?.absoluteString.contains(key) ?? true)
+    }
+
+    @MainActor func testQuotaAndOfflineErrorsStayFriendly() async {
+        for (transport, expected) in [(ScriptedGemini([("{}", 429)]), GeminiError.quota),
+                                      (OfflineGemini(), GeminiError.network)] as [(any GeminiTransport, GeminiError)] {
+            do {
+                _ = try await GeminiClient(transport: transport).validateKey("test-key")
+                XCTFail("Expected validation to fail")
+            } catch {
+                XCTAssertEqual(error as? GeminiError, expected)
+            }
+        }
+    }
+
     @MainActor func testRequestLogsContainNoKeyPromptCoordinatesOrRawError() async throws {
         let key = "secret-key"
         let prompt = "private prompt"
@@ -295,5 +339,12 @@ final class GeminiAssistantTests: XCTestCase {
     @MainActor private func lookup(_ tools: AssistantTools) async throws -> String {
         let result = await tools.call("search_places", arguments: ["query": "cafe"])
         return try XCTUnwrap((result["places"] as? [[String: Any]])?.first?["id"] as? String)
+    }
+}
+
+
+private struct OfflineGemini: GeminiTransport {
+    func send(_ request: URLRequest) async throws -> (Data, Int) {
+        throw URLError(.notConnectedToInternet)
     }
 }

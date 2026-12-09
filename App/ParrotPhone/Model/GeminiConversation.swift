@@ -13,6 +13,15 @@ final class GeminiConversation {
     private(set) var steps: [AssistantStep] = []
     private(set) var changes: [AssistantSettingChange] = []
 
+    @ObservationIgnored private let loadCredential: () throws -> GeminiCredential?
+    @ObservationIgnored private let client: GeminiClient
+
+    init(loadCredential: @escaping () throws -> GeminiCredential? = GeminiCredential.load,
+         client: GeminiClient = GeminiClient()) {
+        self.loadCredential = loadCredential
+        self.client = client
+    }
+
     var changeSummary: String {
         AssistantSetting.allCases.compactMap { setting in
             let edits = changes.filter { $0.setting == setting }
@@ -23,12 +32,13 @@ final class GeminiConversation {
 
     func submit(app: any AssistantApp) {
         let prompt = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, !isThinking else { return }
+        guard !prompt.isEmpty else { return }
+        cancelRequest()
         dismissResult()
         input = ""
         let credential: GeminiCredential
         do {
-            guard let saved = try GeminiCredential.load() else {
+            guard let saved = try loadCredential() else {
                 reply = "Add a Gemini key in Settings to continue."
                 return
             }
@@ -37,23 +47,27 @@ final class GeminiConversation {
             reply = error.localizedDescription
             return
         }
-        let tools = AssistantTools(app: app)
-        isThinking = true
-        request = Task { [weak self] in
-            let response: String
-            do {
-                response = try await GeminiClient().ask(prompt, key: credential.key, model: credential.model, tools: tools)
-            } catch {
-                guard !Task.isCancelled else { return }
-                response = error.localizedDescription
-            }
-            guard !Task.isCancelled, let self else { return }
-            self.request = nil
-            self.isThinking = false
-            self.reply = response
-            self.steps = tools.steps
-            self.changes = tools.changes
+        let tools = AssistantTools(app: app) { [weak self] change in
+            self?.changes.append(change)
         }
+        isThinking = true
+        request = Task { [weak self, client] in
+            do {
+                let response = try await client.ask(prompt, key: credential.key, model: credential.model, tools: tools)
+                guard !Task.isCancelled, let self else { return }
+                self.steps = tools.steps
+                finish(response)
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                finish(error.localizedDescription)
+            }
+        }
+    }
+
+    private func finish(_ response: String) {
+        request = nil
+        isThinking = false
+        reply = response
     }
 
     func undo(app: any AssistantApp) {
@@ -63,14 +77,17 @@ final class GeminiConversation {
     func dismissResult() {
         reply = nil
         steps = []
-        changes = []
         startIssue = nil
     }
 
-    func reset() {
+    private func cancelRequest() {
         request?.cancel()
         request = nil
         isThinking = false
+    }
+
+    func reset() {
+        cancelRequest()
         input = ""
         dismissResult()
     }

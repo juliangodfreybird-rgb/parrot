@@ -15,6 +15,8 @@ struct PhoneAssistantApp: AssistantApp {
         session.settings.assistantEnabled && session.settings.advancedControls && Self.locationIsIdle(session)
     }
 
+    var canUndoSettings: Bool { Self.locationIsIdle(session) }
+
     static func locationIsIdle(_ session: PhoneSession) -> Bool {
         !AmbientGlue.isBusy(session) && !session.isSubmittingLocation && session.teleportDestination == nil
             && session.goHomePhase == .idle && session.magnitude == 0 && session.actualSpeed == 0
@@ -37,6 +39,7 @@ struct PhoneAssistantApp: AssistantApp {
         request.region = MKCoordinateRegion(center: anchor.mapCoordinate,
                                             latitudinalMeters: radius * 2, longitudinalMeters: radius * 2)
         let cached = await session.townCache.assistantPlaces(matching: query, near: anchor, radius: radius)
+        try Task.checkCancellation()
         do {
             let response = try await MKLocalSearch(request: request).start()
             let live: [AssistantPlace] = response.mapItems.prefix(8).compactMap { item in

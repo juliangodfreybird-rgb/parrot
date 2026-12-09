@@ -420,6 +420,7 @@ final class PhoneSession {
         var stepID = UUID()
         var deadline: ContinuousClock.Instant?
         var connecting = false
+        var isStopping = false
     }
     private var assistantRun: AssistantRun?
     @ObservationIgnored private var assistantStepTask: Task<Void, Never>?
@@ -720,7 +721,7 @@ final class PhoneSession {
 
     func stop() async {
         cancelDeveloperImageDownload()
-        assistantStepTask?.cancel()
+        cancelAssistantStep()
         await withCommand {
             ParrotLog.write(.playback, "Stop playback")
             resetGoHome()
@@ -760,7 +761,7 @@ final class PhoneSession {
     @discardableResult
     func restore() async -> Bool {
         cancelDeveloperImageDownload()
-        assistantStepTask?.cancel()
+        cancelAssistantStep()
         return await withCommand { await restoreLocation() }
     }
 
@@ -855,7 +856,9 @@ final class PhoneSession {
                 guard let self, isFaking, pendingCommands == 0 else { return }
                 try await service.resend()
             }, interrupted: { [weak self] in
-                Task { await self?.handleKeepAliveInterruption(id) }
+                guard let self, keepAliveID == id else { return }
+                cancelAssistantStep()
+                Task { await self.handleKeepAliveInterruption(id) }
             })
         } else {
             keepAliveID = nil
@@ -1065,6 +1068,7 @@ final class PhoneSession {
 
 extension PhoneSession {
     struct AssistantProgress {
+        let stepID: UUID
         let step: AssistantStep
         let number: Int
         let count: Int
@@ -1083,7 +1087,7 @@ extension PhoneSession {
             $0.expectedDuration * (1 - (sample?.progress ?? 0)) * 100 / Double(movement.speedPercent)
         }
         return AssistantProgress(
-            step: step, number: run.index + 1, count: run.steps.count,
+            stepID: run.stepID, step: step, number: run.index + 1, count: run.steps.count,
             next: run.steps.dropFirst(run.index + 1).first?.setup.title, isConnecting: run.connecting,
             deadline: run.deadline,
             estimatedSeconds: routeETA.map { $0 + (run.connecting ? Double(step.minutes * 60) : 0) }
@@ -1110,8 +1114,14 @@ extension PhoneSession {
         launchAssistantStep()
     }
 
-    func skipAssistantStep() async {
-        guard let run = assistantRun, run.index + 1 < run.steps.count else { return }
+    private func cancelAssistantStep() {
+        assistantRun?.isStopping = true
+        assistantStepTask?.cancel()
+    }
+
+    func skipAssistantStep(_ stepID: UUID) async {
+        guard let run = assistantRun, !run.isStopping, run.stepID == stepID,
+              run.index + 1 < run.steps.count else { return }
         assistantStepTask?.cancel()
         await advanceAssistantPlan(after: run.stepID, skipping: true)
     }
@@ -1186,12 +1196,14 @@ extension PhoneSession {
             try checkAssistantStep(id)
             try requireAssistantPlayback()
         }
+        // A Town player can be in .playing while it waits for streets and emits no phone fixes.
+        try await waitForAssistantPlayback(id: id, deadline: .now + .seconds(120), awaitingFirstFix: true)
         try await holdAssistantStep(minutes: step.minutes, id: id)
     }
 
     private func checkAssistantStep(_ id: UUID) throws {
         try Task.checkCancellation()
-        guard assistantRun?.stepID == id else { throw CancellationError() }
+        guard let run = assistantRun, run.stepID == id, !run.isStopping else { throw CancellationError() }
         guard isConnected, !isLocationUncertain else {
             throw AssistantToolError(message ?? "Check the iPhone’s connection before starting again.")
         }
@@ -1244,6 +1256,7 @@ extension PhoneSession {
     }
 
     private func holdAssistantStep(minutes: Int, id: UUID) async throws {
+        try checkAssistantStep(id)
         let deadline = ContinuousClock.now + assistantStepDuration(minutes)
         assistantRun?.deadline = deadline
         try await waitForAssistantPlayback(id: id, deadline: deadline)
@@ -1251,7 +1264,8 @@ extension PhoneSession {
 
     /// Wake on player state changes, confirmed fixes or the timed step's deadline.
     private func waitForAssistantPlayback(
-        id: UUID, destination: Coordinate? = nil, deadline: ContinuousClock.Instant? = nil
+        id: UUID, destination: Coordinate? = nil, deadline: ContinuousClock.Instant? = nil,
+        awaitingFirstFix: Bool = false
     ) async throws {
         let (updates, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         assistantWake = wake
@@ -1271,9 +1285,18 @@ extension PhoneSession {
             try checkAssistantStep(id)
             let playbackState = await player.state
             if case let .failed(error) = playbackState { throw error }
-            if let deadline, ContinuousClock.now >= deadline { return }
+            if awaitingFirstFix, await player.lastAcknowledgedFix != nil { return }
+            if let deadline, ContinuousClock.now >= deadline {
+                if awaitingFirstFix {
+                    throw AssistantToolError("The iPhone didn’t confirm the first location for this step.")
+                }
+                return
+            }
             if let destination, case .finished = playbackState,
                await player.lastAcknowledgedFix?.coordinate == destination { return }
+            if (awaitingFirstFix || destination != nil || playingAmbient != nil), playbackState == .idle {
+                throw AssistantToolError("Playback stopped before finishing this step.")
+            }
         }
         throw CancellationError()
     }
@@ -1281,10 +1304,10 @@ extension PhoneSession {
     private func advanceAssistantPlan(after id: UUID, skipping: Bool = false) async {
         await withCommand {
             guard skipping || !Task.isCancelled else { return }
-            guard var run = assistantRun, run.stepID == id else { return }
+            guard var run = assistantRun, run.stepID == id, !run.isStopping else { return }
             // Fence pending writes before the next step reads the confirmed position.
             await settlePlayback()
-            guard skipping || !Task.isCancelled else { return }
+            guard assistantRun?.isStopping == false, skipping || !Task.isCancelled else { return }
             assistantWake = nil
             if state != .idle || isLocationUncertain || !isConnected || run.index + 1 == run.steps.count {
                 assistantRun = nil

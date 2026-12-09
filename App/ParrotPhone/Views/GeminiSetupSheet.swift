@@ -2,8 +2,8 @@ import ParrotCore
 import SwiftUI
 
 struct GeminiSetupSheet: View {
+    @Binding var isPresented: Bool
     let onSave: () -> Void
-    @Environment(\.dismiss) private var dismiss
     @State private var key = ""
     @State private var error: String?
     @State private var saving: Task<Void, Never>?
@@ -33,7 +33,12 @@ struct GeminiSetupSheet: View {
             .navigationTitle("AI assistance")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        saving?.cancel()
+                        isPresented = false
+                    }
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save", action: save)
                         .disabled(saving != nil || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -55,9 +60,10 @@ struct GeminiSetupSheet: View {
             do {
                 let model = try await GeminiClient().validateKey(candidate)
                 try Task.checkCancellation()
+                guard isPresented else { return }
                 try GeminiCredential(key: candidate, model: model).save()
                 onSave()
-                dismiss()
+                isPresented = false
             } catch is CancellationError {
                 return
             } catch {

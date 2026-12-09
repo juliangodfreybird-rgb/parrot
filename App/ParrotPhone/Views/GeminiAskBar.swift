@@ -6,11 +6,9 @@ struct GeminiAskBar: View {
     let height: CGFloat
     let isAtSearchHeight: Bool
     let canStart: Bool
-    let canUndo: Bool
     let onFocus: () -> Void
     let onAsk: () -> Void
     let onStart: () -> Void
-    let onUndo: () -> Void
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -42,7 +40,6 @@ struct GeminiAskBar: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: height)
                 .modifier(PhoneSearchFieldBackground())
-                .disabled(conversation.isThinking)
             }
             if let reply = conversation.reply { result(reply) }
         }
@@ -74,15 +71,6 @@ struct GeminiAskBar: View {
                     .buttonStyle(.borderedProminent)
                     .tint(ParrotPalette.accent)
                     .disabled(!canStart)
-            }
-            if !conversation.changes.isEmpty {
-                HStack {
-                    Text(conversation.changeSummary).foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Button("Undo", action: onUndo)
-                        .buttonStyle(.borderless)
-                        .disabled(!canUndo)
-                }
             }
             if let issue = conversation.startIssue {
                 Text(issue).foregroundStyle(.secondary)

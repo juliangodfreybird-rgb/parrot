@@ -107,10 +107,29 @@ final class PanelInteractionTests: XCTestCase {
         }
     }
 
-    private func launchApp() -> XCUIApplication {
+    func testCancelGeminiSetupLeavesAssistanceOffAndAdvancedHidesTheToggle() {
+        let app = launchApp(advanced: true)
+        app.buttons["Settings"].firstMatch.tap()
+        let assistance = app.switches["AI assistance"].firstMatch
+        XCTAssertTrue(assistance.waitForExistence(timeout: 5))
+        XCTAssertEqual(assistance.value as? String, "0")
+
+        assistance.tap()
+        let cancel = app.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        waitForValue("0", on: assistance)
+
+        let advanced = app.switches["Advanced controls"].firstMatch
+        advanced.tap()
+        XCTAssertTrue(assistance.waitForNonExistence(timeout: 5))
+    }
+
+    private func launchApp(advanced: Bool = false) -> XCUIApplication {
         continueAfterFailure = true
         let app = XCUIApplication()
         app.launchEnvironment["PARROT_DEMO"] = "1"
+        if advanced { app.launchEnvironment["PARROT_DEMO_ADVANCED"] = "1" }
         app.launchEnvironment["PARROT_DEMO_TAB"] = "idle"
         app.launchEnvironment["PARROT_TEST_ATTRIBUTION"] = "1"
         app.launch()

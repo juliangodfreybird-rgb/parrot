@@ -117,7 +117,8 @@ struct TownCacheTests {
         #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "\(saved.id).town").path))
     }
 
-    @Test func staleRefreshStartsAfterCachedPlaybackAndKeepsItsGraph() async throws {
+    @Test(arguments: [false, true])
+    func cachedPlaybackRefreshesOnlyWithoutAConfirmedStart(preserveStart: Bool) async throws {
         let directory = URL.temporaryDirectory.appending(path: "town-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         let fixture = DownloadFixture()
@@ -138,20 +139,21 @@ struct TownCacheTests {
         let (ticks, clock) = AsyncStream<@Sendable () async -> Bool>.makeStream()
         let player = RoutePlayer(locationService: MovementLocationFake(), seed: 18,
                                  streetSource: source, townCache: cache) { clock.yield($0) }
-        await player.startAmbient(.wander(area), settings: .init(gpsWobble: false), target: .preview(timeScale: 20))
+        await player.startAmbient(.wander(area), settings: .init(gpsWobble: false), target: .preview(timeScale: 20),
+                                  startingAt: preserveStart ? startPoint : nil)
         var driver = ticks.makeAsyncIterator()
         let tick = try #require(await driver.next())
         var samples = player.samples.makeAsyncIterator()
         let start = try #require(await samples.next())
         #expect(MovementGeodesy.distance(from: start.onPath, to: startPoint) < 0.05)
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + (preserveStart ? .milliseconds(250) : .seconds(3))
         while let town = await cache.list().first, town.downloadedAt < saved.downloadedAt, .now < deadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         let request = StreetRequest(center: wanderCenter, radius: 400, mode: .walk)
         let updated = try #require(await cache.lookup(for: request)?.graph)
-        #expect(updated.edges.contains { $0.name == "New street" })
-        #expect(await fixture.requests.count == 2)
+        #expect(updated.edges.contains { $0.name == "New street" } == !preserveStart)
+        #expect(await fixture.requests.count == (preserveStart ? 1 : 2))
         for _ in 0..<25 { #expect(await tick()) }
         let walking = try #require(await samples.next())
         #expect(walking.distanceCoveredMeters > 10)

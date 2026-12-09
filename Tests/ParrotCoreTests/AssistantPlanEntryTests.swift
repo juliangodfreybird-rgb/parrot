@@ -30,8 +30,9 @@ final class AssistantPlanEntryTests: XCTestCase {
         let outside = plane.coordinate(.init(-3, 5))
         let entry = try XCTUnwrap(setup.ambientEntry(from: outside))
         XCTAssertNil(try setup.ambientEntry(from: entry))
-        let source = try HouseSource(area: area, settings: .init(gpsWobble: false), seed: 0,
-                                     start: Date(timeIntervalSince1970: 8 * 3600), startingAt: entry)
-        XCTAssertEqual(MovementGeodesy.distance(from: source.advance(by: 0).reported, to: entry), 0, accuracy: 0.001)
+        let start = plane.coordinate(.init(1, 1))
+        let source = try AmbientFactory.make(plan: .house(area), settings: .init(gpsWobble: false), seed: 0,
+                                             start: Date(timeIntervalSince1970: 8 * 3600), startingAt: start)
+        XCTAssertEqual(MovementGeodesy.distance(from: source.advance(by: 0).reported, to: start), 0, accuracy: 0.001)
     }
 }

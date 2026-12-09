@@ -204,7 +204,8 @@ public actor RoutePlayer: RoutePlaying {
         case let .house(area):
             ParrotLog.write(.ambient, "House start requested activityLevel=\(area.activityLevel) target=\(target.diagnosticLabel)")
         }
-        await begin(.ambient(plan, startingAt: coordinate), settings: settings, target: target)
+        await begin(.ambient(plan, startingAt: coordinate), settings: settings, target: target,
+                    refreshDownloadedTown: coordinate == nil)
     }
 
     /// Test seam: the simulated wall-clock time at which the next ambient session begins.
@@ -215,7 +216,8 @@ public actor RoutePlayer: RoutePlaying {
         case ambient(AmbientPlan, startingAt: Coordinate?)
     }
 
-    private func begin(_ content: Content, settings: MovementSettings, target: PlaybackTarget) async {
+    private func begin(_ content: Content, settings: MovementSettings, target: PlaybackTarget,
+                       refreshDownloadedTown: Bool = true) async {
         guard !shuttingDown else { return }
         let operation = UUID()
         transition = operation
@@ -321,7 +323,7 @@ public actor RoutePlayer: RoutePlaying {
         }
 
         guard generation == id else { return }
-        if let cachedTown, let townCache {
+        if refreshDownloadedTown, let cachedTown, let townCache {
             Task { await townCache.refreshIfStale(cachedTown) }
         }
         switch target {

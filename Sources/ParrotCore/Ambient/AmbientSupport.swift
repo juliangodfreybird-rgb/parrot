@@ -19,7 +19,7 @@ enum AmbientFactory {
             try WanderSource(area: area, settings: settings, seed: seed, start: start,
                               signal: signal, startingAt: entry)
         case let .house(area):
-            try HouseSource(area: area, settings: settings, seed: seed, start: start, signal: signal)
+            try HouseSource(area: area, settings: settings, seed: seed, start: start, signal: signal, startingAt: entry)
         }
     }
 }

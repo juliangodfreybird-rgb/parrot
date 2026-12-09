@@ -62,7 +62,9 @@ public struct GeminiClient {
         let url = Self.endpoint.appending(path: "models")
             .appending(queryItems: [URLQueryItem(name: "pageSize", value: "1000")])
         let result = try await request(url, key: key)
-        return Self.pickModel(result["models"] as? [[String: Any]] ?? [])
+        let model = Self.pickModel(result["models"] as? [[String: Any]] ?? [])
+        guard !model.contains(key) else { throw GeminiError.key }
+        return model
     }
 
     static func pickModel(_ models: [[String: Any]]) -> String {
@@ -93,6 +95,7 @@ public struct GeminiClient {
         guard !key.isEmpty else { throw GeminiError.key }
         guard !prompt.contains(key) else { throw GeminiError.keyInMessage }
         let id = Self.validModelID(model) ? model : Self.fallbackModel
+        guard !id.contains(key) else { throw GeminiError.key }
         let url = Self.endpoint.appending(path: "models/\(id):generateContent")
         var contents: [[String: Any]] = [["role": "user", "parts": [["text": prompt]]]]
         for round in 0...Self.maxToolRounds {

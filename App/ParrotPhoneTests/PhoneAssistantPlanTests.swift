@@ -73,8 +73,11 @@ import Testing
 
         let beganPlanning = await waitUntil { planner.requests.count == 1 }
         #expect(beganPlanning)
-        await session.skipAssistantStep()
+        let firstStepID = try #require(session.assistantProgress?.stepID)
+        await session.skipAssistantStep(firstStepID)
         #expect(await waitUntil { session.current == teleport })
+        #expect(session.assistantProgress?.number == 2)
+        await session.skipAssistantStep(firstStepID)
         #expect(session.assistantProgress?.number == 2)
         planning.resume()
         #expect(await waitUntil { planner.cancelledRequest })
@@ -84,6 +87,56 @@ import Testing
         #expect(!session.hasPlayback)
         #expect(control.writes == [origin, teleport])
         #expect(planner.requests.count == 1)
+    }
+
+    @Test func ambientDurationStartsAfterFirstConfirmedWrite() async throws {
+        let (session, control, _) = makePlanSession(duration: { _ in .milliseconds(150) })
+        await session.teleport(to: origin)
+        let house = HouseArea(outline: [
+            origin.moved(meters: 10, heading: 45),
+            origin.moved(meters: 10, heading: 135),
+            origin.moved(meters: 10, heading: 225),
+            origin.moved(meters: 10, heading: 315)
+        ])
+        let write = Suspension()
+        control.write = write
+        let next = origin.moved(meters: 20, heading: 0)
+        try session.startAssistantPlan([
+            AssistantStep(setup: .house(house), minutes: 1),
+            AssistantStep(setup: .teleport(place(next)), minutes: 1)
+        ])
+
+        #expect(await waitUntil { control.writes.count == 2 })
+        #expect(control.writes.last == origin)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(session.assistantProgress?.number == 1)
+        #expect(session.assistantProgress?.deadline == nil)
+        write.resume()
+        #expect(await waitUntil { control.location == next })
+        await session.stop()
+    }
+
+    @Test func preparingAmbientDraftsLeavesThePersistedSetupsIntact() throws {
+        let defaults = makeDefaults()
+        let model = AmbientModel(defaults: defaults)
+        let other = origin.moved(meters: 50, heading: 90)
+        let wander = WanderArea(center: origin, radiusMeters: 200)
+        let newWander = WanderArea(center: other, radiusMeters: 300)
+        let house = HouseArea(outline: [origin, origin.moved(meters: 10, heading: 90),
+                                       origin.moved(meters: 10, heading: 0)])
+        let newHouse = HouseArea(outline: [other, other.moved(meters: 10, heading: 90),
+                                          other.moved(meters: 10, heading: 0)])
+
+        model.load(wander)
+        model.load(house)
+        model.load(newWander, persist: false)
+        model.load(newHouse, persist: false)
+        #expect(model.wanderArea?.center == other)
+        #expect(model.houseOutline == newHouse.outline)
+
+        let reloaded = AmbientModel(defaults: defaults)
+        #expect(reloaded.wanderArea?.center == origin)
+        #expect(reloaded.houseOutline == house.outline)
     }
 
     private func makePlanSession(duration: @escaping (Int) -> Duration = { .seconds($0 * 60) })

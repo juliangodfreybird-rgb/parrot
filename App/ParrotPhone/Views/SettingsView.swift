@@ -152,9 +152,12 @@ struct SettingsView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showsGeminiSetup) {
-                GeminiSetupSheet { settings.assistantEnabled = true }
+            .sheet(isPresented: $showsGeminiSetup, onDismiss: reconcileGeminiKey) {
+                GeminiSetupSheet(isPresented: $showsGeminiSetup) {
+                    settings.assistantEnabled = settings.advancedControls
+                }
             }
+            .task { reconcileGeminiKey() }
             .sheet(isPresented: $showsHomeSetup) {
                 HomeSetupSheet(session: model, settings: settings, search: search)
             }
@@ -167,6 +170,16 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+
+    private func reconcileGeminiKey() {
+        guard settings.assistantEnabled else { return }
+        // A locked or temporarily unavailable Keychain is different from a missing item.
+        do {
+            if try GeminiCredential.load() == nil { settings.assistantEnabled = false }
+        } catch {
+            geminiKeyError = error.localizedDescription
         }
     }
 

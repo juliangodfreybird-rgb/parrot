@@ -115,6 +115,7 @@ public struct AssistantToolError: LocalizedError, Sendable {
 @MainActor
 public protocol AssistantApp {
     var canMakeChanges: Bool { get }
+    var canUndoSettings: Bool { get }
     func findPlaces(_ query: String, near: Coordinate?, geocode: Bool) async throws -> [AssistantPlace]
     func houseOutline(at coordinate: Coordinate) async -> [Coordinate]
     func prepare(_ setup: AssistantSetup) throws
@@ -125,10 +126,15 @@ public protocol AssistantApp {
     func deleteSave(_ item: AssistantSavedItem) throws
 }
 
+public extension AssistantApp {
+    var canUndoSettings: Bool { canMakeChanges }
+}
+
 /// Create one for each user submission. Handles and deletion rights never carry to another request.
 @MainActor
 public final class AssistantTools {
     private let app: any AssistantApp
+    private let onSettingChange: (AssistantSettingChange) -> Void
     private var places: [String: AssistantPlace] = [:]
     private var listedSaves: [String: AssistantSavedItem] = [:]
     private var created: [String: AssistantSavedItem] = [:]
@@ -136,12 +142,15 @@ public final class AssistantTools {
     public private(set) var steps: [AssistantStep] = []
     public private(set) var changes: [AssistantSettingChange] = []
 
-    public init(app: any AssistantApp) { self.app = app }
+    public init(app: any AssistantApp, onSettingChange: @escaping (AssistantSettingChange) -> Void = { _ in }) {
+        self.app = app
+        self.onSettingChange = onSettingChange
+    }
 
     /// Returns false while changes are locked. Preserve newer edits made outside this request.
     @discardableResult
     public static func undoSettings(_ changes: [AssistantSettingChange], in app: any AssistantApp) -> Bool {
-        guard app.canMakeChanges else { return false }
+        guard app.canUndoSettings else { return false }
         for setting in AssistantSetting.allCases {
             let edits = changes.filter { $0.setting == setting }
             var value = app.setting(setting)
@@ -170,6 +179,10 @@ public final class AssistantTools {
         switch name {
         case "search_places", "geocode":
             let query = try text(args, "query")
+            let tokens = query.split { $0.isWhitespace || $0 == "," }
+            if tokens.count == 2, tokens.allSatisfy({ Double($0) != nil }) {
+                throw AssistantToolError("Search for a named place or street address.")
+            }
             let near = try optionalPlace(args, "near_id")?.coordinate
             let found = try await app.findPlaces(query, near: near, geocode: name == "geocode")
             try Task.checkCancellation()
@@ -195,7 +208,9 @@ public final class AssistantTools {
             let old = app.setting(setting)
             if value != old {
                 app.set(setting, value: value)
-                changes.append(.init(setting: setting, before: old, after: value))
+                let change = AssistantSettingChange(setting: setting, before: old, after: value)
+                changes.append(change)
+                onSettingChange(change)
             }
             return ["setting": setting.rawValue, "value": value]
         case "list_saved":

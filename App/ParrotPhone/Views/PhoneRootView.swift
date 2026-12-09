@@ -621,6 +621,9 @@ struct PhoneRootView: View {
                     if !session.isRunningAssistantPlan {
                         placeSearchPanel(detailsVisible: detailOpacity > 0.01)
 
+                        if !assistant.changes.isEmpty {
+                            assistantUndo
+                        }
                         if !searchShowingResults { tabContent }
                     }
                 }
@@ -825,11 +828,23 @@ struct PhoneRootView: View {
     private func assistantBar(_ height: CGFloat) -> GeminiAskBar {
         GeminiAskBar(conversation: assistant, height: height, isAtSearchHeight: panelPosition == .expanded,
                      canStart: session.isConnected && assistantApp.canMakeChanges,
-                     canUndo: assistantApp.canMakeChanges,
                      onFocus: { movePanel(to: .expanded) },
                      onAsk: { assistant.submit(app: assistantApp) },
-                     onStart: startAssistantPlan,
-                     onUndo: { assistant.undo(app: assistantApp) })
+                     onStart: startAssistantPlan)
+    }
+
+    private var assistantUndo: some View {
+        HStack {
+            Text(assistant.changeSummary)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Button("Undo") { assistant.undo(app: assistantApp) }
+                .buttonStyle(.borderless)
+                .disabled(!assistantApp.canUndoSettings)
+        }
+        .font(.footnote)
+        .padding(.horizontal, 18)
+        .padding(.bottom, 8)
     }
 
     private func prepareAssistantDraft(_ setup: AssistantSetup) throws {
@@ -850,13 +865,13 @@ struct PhoneRootView: View {
             if let first = stops.first { center(on: first.coordinate) }
         case let .wander(area):
             library.reportLoad(nil)
-            ambient.load(area)
+            ambient.load(area, persist: false)
             if let message = library.loadMessage { throw AssistantToolError(message) }
             tab = .wander
             center(on: ambient.wanderArea?.center ?? area.center)
         case let .house(area):
             library.reportLoad(nil)
-            ambient.load(area)
+            ambient.load(area, persist: false)
             if let message = library.loadMessage { throw AssistantToolError(message) }
             tab = .house
             if let first = area.outline.first { center(on: first, distance: 600) }
@@ -866,7 +881,7 @@ struct PhoneRootView: View {
     }
 
     private func startAssistantPlan() {
-        guard assistantApp.canMakeChanges else { return }
+        guard assistantApp.canMakeChanges, !assistant.isThinking else { return }
         assistant.startIssue = nil
         do {
             try session.startAssistantPlan(assistant.steps) { [places] place in
@@ -874,6 +889,7 @@ struct PhoneRootView: View {
                     try places.recordTeleport(name: place.name, coordinate: place.coordinate)
                 }
             }
+            assistant.dismissResult()
             if isCompact { movePanel(to: .medium) }
         } catch {
             assistant.startIssue = error.localizedDescription
@@ -908,7 +924,7 @@ struct PhoneRootView: View {
             if let progress = session.assistantProgress {
                 PhonePlanPlaybackBar(
                     progress: progress,
-                    onSkip: { Task { await session.skipAssistantStep() } },
+                    onSkip: { Task { await session.skipAssistantStep(progress.stepID) } },
                     onEnd: { Task { await session.stop() } }
                 )
             } else {

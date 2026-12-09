@@ -492,8 +492,11 @@ final class AmbientModel {
     static let houseTooBigMessage = "This saved house is too big to load (max 200 m)."
 
     /// Replaces the whole Wander setup with a saved one, checked like UI edits.
-    func load(_ area: WanderArea) {
+    func load(_ area: WanderArea, persist: Bool = true) {
         guard loadAllowed() else { onLoadMessage(SavedLoad.blockedMessage); return }
+        let wasLoading = isLoading
+        isLoading = wasLoading || !persist
+        defer { isLoading = wasLoading }
         onLoadMessage(nil)
         wanderMode = area.mode == .bike ? .bike : .walk
         selectedFavoriteID = nil
@@ -524,7 +527,7 @@ final class AmbientModel {
     }
 
     /// Replaces the whole House setup with a saved one, checked like UI edits.
-    func load(_ area: HouseArea) {
+    func load(_ area: HouseArea, persist: Bool = true) {
         guard loadAllowed() else { onLoadMessage(SavedLoad.blockedMessage); return }
         var outline = area.outline.filter(\.isValid)
         guard outline.count >= 3 else {
@@ -536,6 +539,9 @@ final class AmbientModel {
             outline[(i + 1)...].contains { AmbientGeometry.meters(from: a, to: $0) > Self.maxHouseSpanMeters }
         }
         guard !tooBig else { onLoadMessage(Self.houseTooBigMessage); return }
+        let wasLoading = isLoading
+        isLoading = wasLoading || !persist
+        defer { isLoading = wasLoading }
         onLoadMessage(nil)
         houseOutline = outline
         bedroom = area.bedroom.flatMap { $0.isValid && AmbientGeometry.contains($0, in: outline) ? $0 : nil }
