@@ -34,6 +34,10 @@ struct ParrotPhoneApp: App {
         if demo, let defaults = UserDefaults(suiteName: "app.parrot.demo.\(UUID().uuidString)") {
             if ProcessInfo.processInfo.environment["PARROT_DEMO_ADVANCED"] == "1" {
                 defaults.set(true, forKey: "advanced")
+                // Screenshots only: shows the Ask Gemini bar without a saved key.
+                if ProcessInfo.processInfo.environment["PARROT_DEMO_ASSISTANT"] == "1" {
+                    defaults.set(true, forKey: "assistantEnabled")
+                }
             }
             // "lat,lon,name" seeds a saved Home for screenshots.
             if let raw = ProcessInfo.processInfo.environment["PARROT_DEMO_HOME"] {
