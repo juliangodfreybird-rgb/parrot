@@ -35,6 +35,88 @@ struct TownCacheTests {
         #expect(await fixture.requests.count == 1)
     }
 
+    @Test func legacyArchiveNeedsDepartureCoverageAndDropsUnclassifiedShops() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "town-test-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fixture = DownloadFixture()
+        let consent = RoutePlanningConsent.streetTestConsent()
+        let source = consent.source(fixture.load)
+        let initial = TownCache(source: source, directory: directory)
+        let area = WanderArea(center: wanderCenter, radiusMeters: 400, startPoint: wanderPoint(450, 0))
+        let saved = try await initial.download(area: area)
+        #expect(await initial.lookup(for: area) != nil)
+        let file = directory.appending(path: "\(saved.id).town")
+        var archive = try #require(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: Any])
+        var town = try #require(archive["town"] as? [String: Any])
+        town.removeValue(forKey: "formatVersion")
+        archive["town"] = town
+        var data = try #require(archive["data"] as? [String: Any])
+        var places = try #require(data["places"] as? [[String: Any]])
+        var legacyShop = try #require(places.first)
+        legacyShop["kind"] = "shop"
+        legacyShop["name"] = "Mather-Hodge"
+        places.append(legacyShop)
+        data["places"] = places
+        archive["data"] = data
+        try PropertyListSerialization.data(fromPropertyList: archive, format: .binary, options: 0).write(to: file)
+        consent.setAllowed(false)
+        let cache = TownCache(source: source, directory: directory)
+        #expect(await cache.lookup(for: area) == nil)
+        let local = WanderArea(center: wanderCenter, radiusMeters: 400)
+        let graph = try #require(await cache.lookup(for: local)?.graph)
+        #expect(graph.places.compactMap(\.name) == ["Elm Bakery"])
+        let player = RoutePlayer(locationService: MovementLocationFake(), streetSource: source, townCache: cache)
+        let target = PlaybackTarget.preview(timeScale: 1)
+        await player.startAmbient(.wander(local), settings: .init(), target: target)
+        #expect(await player.state == .playing(target))
+        await player.stop()
+        #expect(await fixture.requests.count == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func partialTilesAndRevokedConsentNeverLeaveAnArchive(revoke: Bool) async throws {
+        let directory = URL.temporaryDirectory.appending(path: "town-test-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fixture = DownloadFixture(partialAfterFirst: !revoke)
+        let consent = RoutePlanningConsent.streetTestConsent()
+        let cache = TownCache(source: consent.source(fixture.load), directory: directory)
+        let area = WanderArea(center: wanderCenter, radiusMeters: 1_200)
+        await #expect(throws: ParrotError.self) {
+            try await cache.download(area: area) { fraction in
+                if revoke, fraction > 0 {
+                    consent.setAllowed(false)
+                    consent.setAllowed(true)
+                }
+            }
+        }
+        #expect(await cache.list().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+        #expect(await fixture.requests.count == (revoke ? 1 : 5))
+    }
+
+    @Test func deletingDuringRefreshCancelsTheRequestAndKeepsTheTownDeleted() async throws {
+        let directory = URL.temporaryDirectory.appending(path: "town-test-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let consent = RoutePlanningConsent.streetTestConsent()
+        let fixture = DownloadFixture()
+        let initial = TownCache(source: consent.source(fixture.load), directory: directory)
+        let area = WanderArea(center: wanderCenter, radiusMeters: 400)
+        let saved = try await initial.download(area: area)
+        let paused = StreetTransportFake(blocking: true)
+        defer { Task { await paused.releaseAll() } }
+        let cache = TownCache(source: consent.source(paused.load), directory: directory)
+        let refresh = Task { await cache.refreshIfStale(saved, now: .now.addingTimeInterval(31 * 86_400)) }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await paused.active == 0, .now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await paused.active == 1)
+        try await cache.delete(saved)
+        await paused.releaseAll()
+        await refresh.value
+        #expect(await paused.cancellations == 1)
+        #expect(await cache.list().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "\(saved.id).town").path))
+    }
+
     @Test func staleRefreshStartsAfterCachedPlaybackAndKeepsItsGraph() async throws {
         let directory = URL.temporaryDirectory.appending(path: "town-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -85,6 +167,9 @@ private actor DownloadProgress {
 
 private actor DownloadFixture {
     private(set) var requests: [URLRequest] = []
+    private let partialAfterFirst: Bool
+
+    init(partialAfterFirst: Bool = false) { self.partialAfterFirst = partialAfterFirst }
 
     func load(_ request: URLRequest) async throws -> (Data, URLResponse) {
         requests.append(request)
@@ -100,9 +185,9 @@ private actor DownloadFixture {
             ["type": "way", "id": 11, "nodes": [2, 3], "tags": ["highway": "steps", "name": "Steps"]],
             ["type": "way", "id": 12, "nodes": [1, 4], "tags": ["highway": "bridleway", "bicycle": "yes", "name": "Bridleway"]],
         ]
-        let body = try JSONSerialization.data(withJSONObject: [
-            "elements": elements, "osm3s": ["timestamp_osm_base": "2026-11-01T18:00:00Z"],
-        ])
+        var payload: [String: Any] = ["elements": elements, "osm3s": ["timestamp_osm_base": "2026-11-01T18:00:00Z"]]
+        if refreshed && partialAfterFirst { payload["remark"] = "tile incomplete" }
+        let body = try JSONSerialization.data(withJSONObject: payload)
         return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }

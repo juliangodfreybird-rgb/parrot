@@ -14,12 +14,12 @@ struct TownDownloadsSection: View {
     var body: some View {
         Section("Downloaded towns") {
             Button("Download current wander area") {
-                guard let area, progress == nil else { return }
+                guard let area = downloadableArea, realRoadsAllowed, progress == nil else { return }
                 progress = 0
                 message = nil
                 Task { await download(area) }
             }
-            .disabled(area == nil || !realRoadsAllowed || progress != nil)
+            .disabled(downloadableArea == nil || !realRoadsAllowed || progress != nil)
             if let progress {
                 ProgressView(value: progress) {
                     Text("Downloading town…")
@@ -29,6 +29,8 @@ struct TownDownloadsSection: View {
                 Text(message).foregroundStyle(.secondary)
             } else if !realRoadsAllowed {
                 Text("Turn on Use real roads to download a town.").foregroundStyle(.secondary)
+            } else if area != nil, downloadableArea == nil {
+                Text("Choose a Town area up to 3 km in radius.").foregroundStyle(.secondary)
             }
             ForEach(towns) { town in
                 #if os(iOS)
@@ -48,6 +50,11 @@ struct TownDownloadsSection: View {
         .task { towns = await cache.list() }
     }
 
+    private var downloadableArea: WanderArea? {
+        guard let area, area.radiusMeters <= 3_000 else { return nil }
+        return area
+    }
+
     private func townLabel(_ town: TownCache.Town) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(town.name)
@@ -60,9 +67,7 @@ struct TownDownloadsSection: View {
     private func download(_ area: WanderArea) async {
         defer { progress = nil }
         do {
-            let placemark = await AppleReverseGeocoding.placemark(at: area.center)
-            let name = placemark.flatMap { $0.locality ?? $0.name ?? $0.administrativeArea }
-            try await cache.download(area: area, name: name) { fraction in
+            try await cache.download(area: area) { fraction in
                 await MainActor.run { progress = fraction }
             }
             towns = await cache.list()

@@ -14,8 +14,8 @@ struct TownBuildingMap {
         let y: ClosedRange<Double>
 
         init?(_ building: TownBuilding, frame: WanderPlane) {
+            guard building.outline.count >= 3, building.outline.allSatisfy(\.isValid) else { return nil }
             let points = building.outline.map(frame.point)
-            guard points.count >= 3 else { return nil }
             self.id = building.id
             self.points = points
             x = points.map(\.x).min()!...points.map(\.x).max()!

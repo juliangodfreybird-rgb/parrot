@@ -11,9 +11,9 @@ struct WanderSidebar: View {
     private var ambient: AmbientModel { model.ambient }
     private var route: RouteModel { model.route }
 
-    /// Town only explores real streets, so it needs the "Use real roads" consent.
+    /// Without a town cache, Town requires permission to fetch streets.
     private var townRoadsHint: String? {
-        ambient.wanderStyle == .town && route.followRealRoads != true
+        ambient.wanderStyle == .town && ambient.townCache == nil && route.followRealRoads != true
             ? "Town needs \"Use real roads\" — turn it on in the Route tab or Settings, or use Park." : nil
     }
 

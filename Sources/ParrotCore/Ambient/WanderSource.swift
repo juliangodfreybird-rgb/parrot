@@ -24,6 +24,7 @@ final class WanderSource: AmbientSource {
     var activity: AmbientActivity? { source.activity }
     var isAwaitingStreets: Bool { town?.isAwaitingStreets ?? false }
     var hasAdoptedStreets: Bool { town?.hasAdoptedStreets ?? false }
+    var walkingDirectionsExhausted: Bool { town?.walkingDirectionsExhausted ?? false }
 
     func useApplePlaces(_ places: [TownPlace]) { town?.useApplePlaces(places) }
     func useWalkingDirections(osm: [TownPlace]) { town?.useWalkingDirections(osm: osm) }

@@ -82,7 +82,7 @@ public actor RoutePlayer: RoutePlaying {
         message: "Couldn't load the streets here — try again in a minute.")
     static let streetsNeedRoads = ParrotError(
         code: "wander_needs_real_roads",
-        message: "Town needs \"Use real roads\" — turn it on in the Route tab or Settings, or use Park.")
+        message: "Town needs a downloaded town that covers this area and start, or \"Use real roads\" in Settings.")
     static let noStreetsNearby = ParrotError(
         code: "wander_no_streets_nearby",
         message: "No walkable streets near the starting point or inside the Wander area.")
@@ -230,12 +230,6 @@ public actor RoutePlayer: RoutePlaying {
             if case let .wander(area) = plan, case .town = area.style, area.mode != .drive {
                 newStreetLookup = makeStreetLookup()
             }
-            if case let .wander(area) = plan, case .town = area.style, area.mode != .drive,
-               newStreetLookup?.isAllowed() != true {
-                publishActivity(nil)
-                updateState(.failed(Self.streetsNeedRoads))
-                return
-            }
             let signal = await startingSignal(for: plan)
             guard transition == operation else { return }
             do throws(ParrotError) {
@@ -258,6 +252,11 @@ public actor RoutePlayer: RoutePlaying {
             }
         }
         guard transition == operation, !Task.isCancelled else { return }
+        if let wander = newAmbient as? WanderSource, wander.request != nil,
+           cachedTown == nil, newStreetLookup?.isAllowed() != true {
+            updateState(.failed(Self.streetsNeedRoads))
+            return
+        }
         if case let .phone(udid) = target {
             let pending = requestBinding(udid: udid)
             pendingBinding = pending
@@ -553,7 +552,8 @@ public actor RoutePlayer: RoutePlaying {
             updateState(.finished(target))
         }
         // A loading Town sample is only a map marker. It must never enter phone delivery.
-        guard let phoneFixes, (ambient as? WanderSource)?.isAwaitingStreets != true else { return true }
+        guard let phoneFixes else { return true }
+        if let wander = ambient as? WanderSource, wander.request != nil, !wander.hasAdoptedStreets { return true }
 
         let recovered = heldLastTick && !sample.lagging
         heldLastTick = sample.lagging
@@ -693,7 +693,7 @@ public actor RoutePlayer: RoutePlaying {
 
     private func publishSample(_ sample: MovementSample, for target: PlaybackTarget) {
         if case .preview = target, let wander = ambient as? WanderSource,
-           wander.isAwaitingStreets, wander.request?.startPoint == nil { return }
+           let request = wander.request, !wander.hasAdoptedStreets, request.startPoint == nil { return }
         sampleContinuation.yield(sample)
     }
 
@@ -703,7 +703,8 @@ public actor RoutePlayer: RoutePlaying {
                 cancelRoadPlanning()
                 if self.ambient == nil { return nil }
             }
-            let sample = ambient.advance(by: seconds)
+            // Ambient sources integrate one simulated second at a time.
+            let sample = ambient.advance(by: min(seconds, 30))
             if streetLookup != nil, (ambient as? WanderSource)?.hasAdoptedStreets == true {
                 streetLookup = nil
             }
@@ -758,7 +759,9 @@ public actor RoutePlayer: RoutePlaying {
 
     private func startAppleDirections(osm: [TownPlace]) -> Bool {
         guard let access = appleAccess, access.ticket.check(),
-              let wander = ambient as? WanderSource else { return false }
+              let wander = ambient as? WanderSource, wander.request?.mode == .walk else { return false }
+        planDeadlineTask?.cancel()
+        planDeadlineTask = nil
         streetLookup = nil
         directions = TownDirections(access: access)
         wander.useWalkingDirections(osm: osm)
@@ -789,7 +792,9 @@ public actor RoutePlayer: RoutePlaying {
     private func appleLegReturned(_ path: [Coordinate]?, leg: TownDirections.Leg, id: UUID) {
         guard generation == id, appleAccess?.ticket.check() == true else { return }
         directionsTask = nil
-        (ambient as? WanderSource)?.useWalkingPath(path, for: leg)
+        guard let wander = ambient as? WanderSource else { return }
+        wander.useWalkingPath(path, for: leg)
+        if wander.walkingDirectionsExhausted { failPlayback(Self.streetsUnavailable) }
     }
 
     private func makeStreetLookup() -> StreetLookup? {
@@ -884,7 +889,7 @@ public actor RoutePlayer: RoutePlaying {
             return
         }
         streetFetchFailed()
-        if generation == id, isStreetLookupInFlight { waitForPlannerSlot(id: id) }
+        if generation == id, streetLookup != nil, isStreetLookupInFlight { waitForPlannerSlot(id: id) }
     }
 
     private func streetLookupReturned(_ result: StreetLookup.Result, id: UUID, token: UUID) {

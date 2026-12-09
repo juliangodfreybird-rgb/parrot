@@ -402,7 +402,7 @@ struct AmbientPlayerTests {
             Issue.record("Town should not start without real-road consent.")
             return
         }
-        #expect(error.message == "Town needs \"Use real roads\" — turn it on in the Route tab or Settings, or use Park.")
+        #expect(error.message == "Town needs a downloaded town that covers this area and start, or \"Use real roads\" in Settings.")
         #expect(await transport.requests.isEmpty)
     }
 
@@ -432,15 +432,12 @@ struct AmbientPlayerTests {
         now.advance(.seconds(61))
         try await waitUntil {
             _ = await tick()
-            return await transport.requests.count == 5
-        }
-        try await waitUntil {
-            _ = await tick()
             if case .failed = await player.state { return true }
             return false
         }
         #expect(await player.state == .failed(RoutePlayer.streetsUnavailable))
-        #expect(await transport.requests.count == 5)
+        // The retry respects every mirror's cooldown.
+        #expect(await transport.requests.count == 4)
         #expect(await transport.maxActive == 1)
         await player.stop()
         #expect(await service.calls.isEmpty)

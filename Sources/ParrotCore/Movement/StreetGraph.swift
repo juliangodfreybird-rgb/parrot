@@ -326,6 +326,8 @@ struct StreetRequest: Sendable {
 
     var streetRadius: Double { radius + min(150, max(35, radius * 0.15)) }
 
+    var downloadStreetRadius: Double { radius + 150 }
+
     var fetchRadius: Double {
         guard let startPoint, startPoint.isValid else { return streetRadius }
         let distance = MovementGeodesy.distance(from: center, to: startPoint)

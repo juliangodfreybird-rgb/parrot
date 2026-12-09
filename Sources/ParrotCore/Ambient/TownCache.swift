@@ -9,10 +9,17 @@ public actor TownCache {
         public internal(set) var bytes: Int64
         public let downloadedAt: Date
         public let osmTimestamp: String?
+        // Earlier archives have neither the full departure margin nor filtered shop tags.
+        fileprivate var formatVersion: Int? = nil
 
         func covers(_ area: StreetRequest) -> Bool {
-            MovementGeodesy.distance(from: center, to: area.center) + area.radius <= radius
-                && (area.startPoint.map { MovementGeodesy.distance(from: center, to: $0) <= radius } ?? true)
+            let offset = MovementGeodesy.distance(from: center, to: area.center)
+            let stored = StreetRequest(center: center, radius: radius, mode: area.mode)
+            let streetCoverage = formatVersion == nil ? stored.streetRadius : stored.downloadStreetRadius
+            guard offset + area.radius <= radius, offset + area.streetRadius <= streetCoverage else { return false }
+            guard let start = area.startPoint else { return true }
+            let distance = MovementGeodesy.distance(from: center, to: start)
+            return distance <= radius && distance + 150 <= streetCoverage
         }
     }
 
@@ -20,6 +27,8 @@ public actor TownCache {
         public let town: Town
         let graph: StreetGraph
     }
+
+    private struct Header: Decodable { let town: Town }
 
     private struct Archive: Codable {
         var town: Town
@@ -30,7 +39,9 @@ public actor TownCache {
     private let directory: URL
     private let source: OverpassStreets
     private var towns: [Town]?
-    private var refreshing: Set<UUID> = []
+    private var fetching = false
+    private var refresh: (id: UUID, task: Task<Archive, any Error>)?
+    private var nextRefreshAttempt: ContinuousClock.Instant?
 
     public init(source: OverpassStreets,
                 directory: URL = URL.applicationSupportDirectory.appending(path: "Parrot/Towns")) {
@@ -45,7 +56,7 @@ public actor TownCache {
             try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         } ?? []
         let found = urls.filter { $0.pathExtension == "town" }
-            .compactMap { read($0)?.town }
+            .compactMap(readHeader)
             .sorted { $0.downloadedAt > $1.downloadedAt }
         towns = found
         return found
@@ -69,8 +80,14 @@ public actor TownCache {
         }
         let fallback = "Town near \(center.latitude.formatted(.number.precision(.fractionLength(3)))), \(center.longitude.formatted(.number.precision(.fractionLength(3))))"
         let request = StreetRequest(center: center, radius: radius, mode: .walk)
-        var archive = try await fetch(request, id: UUID(), name: name ?? fallback, progress: progress)
-        try save(&archive)
+        guard !fetching else {
+            throw ParrotError(code: "town_download_busy", message: "Another town download is in progress.")
+        }
+        let ticket = try downloadTicket()
+        fetching = true
+        defer { fetching = false }
+        var archive = try await fetch(request, id: UUID(), name: name ?? fallback, progress: progress, ticket: ticket)
+        try save(&archive, ticket: ticket)
         await progress(1)
         return archive.town
     }
@@ -79,6 +96,7 @@ public actor TownCache {
         do {
             try FileManager.default.removeItem(at: url(town.id))
             towns?.removeAll { $0.id == town.id }
+            if refresh?.id == town.id { refresh?.task.cancel() }
             ParrotLog.write(.wander, "Deleted downloaded town id=\(town.id)")
         } catch {
             ParrotLog.failure(.wander, "Delete downloaded town", error)
@@ -96,7 +114,8 @@ public actor TownCache {
         guard area.center.isValid, WanderArea.radiusRange.contains(area.radius), area.mode != .drive,
               area.startPoint?.isValid != false else { return nil }
         for town in covering(area) {
-            if let archive = read(url(town.id)), let graph = archive.data.graph(in: area) {
+            if let archive = read(url(town.id)), archive.town.covers(area),
+               let graph = archive.data.graph(in: area, excludingLegacyShops: archive.town.formatVersion == nil) {
                 ParrotLog.write(.wander, "Using downloaded town id=\(town.id) edges=\(graph.edges.count)")
                 return Match(town: archive.town, graph: graph)
             }
@@ -106,17 +125,32 @@ public actor TownCache {
     }
 
     func refreshIfStale(_ town: Town, now: Date = .now) async {
-        guard now.timeIntervalSince(town.downloadedAt) > 30 * 86_400,
+        guard !fetching, !Task.isCancelled,
+              nextRefreshAttempt.map({ $0 <= .now }) != false,
+              now.timeIntervalSince(town.downloadedAt) > 30 * 86_400,
               list().contains(where: { $0.id == town.id && $0.downloadedAt == town.downloadedAt }),
-              refreshing.insert(town.id).inserted else { return }
-        defer { refreshing.remove(town.id) }
+              let ticket = source.downloadTicket() else { return }
+        fetching = true
         let request = StreetRequest(center: town.center, radius: town.radius, mode: .walk)
-        do {
+        let task = Task {
             ParrotLog.write(.wander, "Refreshing downloaded town id=\(town.id)")
-            var archive = try await fetch(request, id: town.id, name: town.name, progress: { _ in })
-            guard list().contains(where: { $0.id == town.id && $0.downloadedAt == town.downloadedAt }) else { return }
-            try save(&archive)
+            return try await fetch(request, id: town.id, name: town.name, progress: { _ in }, ticket: ticket)
+        }
+        refresh = (town.id, task)
+        defer {
+            refresh = nil
+            fetching = false
+        }
+        do {
+            var archive = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: { task.cancel() }
+            guard readHeader(url(town.id))?.downloadedAt == town.downloadedAt else { return }
+            try save(&archive, ticket: ticket)
         } catch {
+            if !task.isCancelled && !Task.isCancelled && ticket.check() {
+                nextRefreshAttempt = .now + .seconds(300)
+            }
             ParrotLog.failure(.wander, "Refresh downloaded town", error)
         }
     }
@@ -125,46 +159,72 @@ public actor TownCache {
         list().filter { $0.covers(area) }
     }
 
-    private func fetch(_ request: StreetRequest, id: UUID, name: String,
-                       progress: @escaping Progress) async throws -> Archive {
-        guard let download = source.downloadLookup() else {
+    private func downloadTicket() throws -> RoutePlanningConsent.Ticket {
+        guard let ticket = source.downloadTicket() else {
             throw ParrotLog.recorded(.network, code: "town_download_consent", message: "Turn on Use real roads to download a town.")
         }
+        return ticket
+    }
+
+    private func fetch(_ request: StreetRequest, id: UUID, name: String,
+                       progress: @escaping Progress, ticket: RoutePlanningConsent.Ticket) async throws -> Archive {
         ParrotLog.write(.network, "Town download started id=\(id) radiusMeters=\(request.radius)")
         await progress(0)
-        let result = await download(request, progress)
+        let result = await source.download(request, progress: progress, ticket: ticket)
         try Task.checkCancellation()
         guard let result, result.graph(in: request) != nil
                 || result.graph(in: StreetRequest(center: request.center, radius: request.radius, mode: .bike)) != nil else {
             throw ParrotLog.recorded(.network, code: "town_download_failed", message: "Couldn’t download streets for this town.")
         }
         return Archive(town: Town(id: id, name: name, center: request.center, radius: request.radius,
-                                  bytes: 0, downloadedAt: .now, osmTimestamp: result.osmTimestamp), data: result)
+                                  bytes: 0, downloadedAt: .now, osmTimestamp: result.osmTimestamp, formatVersion: 1), data: result)
     }
 
     private func url(_ id: UUID) -> URL { directory.appending(path: "\(id).town") }
+
+    private func readHeader(_ url: URL) -> Town? {
+        ParrotLog.optional(.wander, "Read downloaded town metadata") {
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            let header = try PropertyListDecoder().decode(Header.self, from: data)
+            return validated(header.town, at: url, bytes: data.count)
+        }
+    }
 
     private func read(_ url: URL) -> Archive? {
         ParrotLog.optional(.wander, "Read downloaded town") {
             let data = try Data(contentsOf: url, options: .mappedIfSafe)
             var archive = try PropertyListDecoder().decode(Archive.self, from: data)
-            archive.town.bytes = Int64(data.count)
+            guard let town = validated(archive.town, at: url, bytes: data.count) else { return nil }
+            archive.town = town
             return archive
         }
     }
 
-    private func save(_ archive: inout Archive) throws {
+    private func validated(_ town: Town, at url: URL, bytes: Int) -> Town? {
+        guard url.lastPathComponent == "\(town.id).town",
+              town.center.isValid, (50...3_002).contains(town.radius),
+              town.formatVersion == nil || town.formatVersion == 1 else { return nil }
+        var town = town
+        town.bytes = Int64(bytes)
+        return town
+    }
+
+    private func save(_ archive: inout Archive, ticket: RoutePlanningConsent.Ticket) throws {
         var updated = list()
         do {
             let encoder = PropertyListEncoder()
             encoder.outputFormat = .binary
-            var data = try encoder.encode(archive)
-            // Updating the embedded byte count can change its encoded width.
-            for _ in 0..<3 where archive.town.bytes != data.count {
-                archive.town.bytes = Int64(data.count)
-                data = try encoder.encode(archive)
-            }
+            // The on-disk byte count is derived on read.
+            let data = try encoder.encode(archive)
+            try Task.checkCancellation()
+            guard ticket.check() else { throw CancellationError() }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            #if os(iOS)
+            var cacheDirectory = directory
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try cacheDirectory.setResourceValues(values)
+            #endif
             try data.write(to: url(archive.town.id), options: .atomic)
             archive.town.bytes = Int64(data.count)
             updated.removeAll { $0.id == archive.town.id }

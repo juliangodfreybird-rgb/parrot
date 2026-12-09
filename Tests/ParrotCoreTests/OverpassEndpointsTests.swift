@@ -35,12 +35,13 @@ struct OverpassEndpointsTests {
         for host in Self.hosts {
             #expect(messages.contains {
                 $0.contains("host=\(host)") && $0.contains("status=503")
-                    && $0.contains("duration=") && $0.contains("bytes=") && $0.contains("Service unavailable")
+                    && $0.contains("duration=") && $0.contains("bytes=")
             })
         }
-        // All four hosts are cooling down. Only the earliest is tried.
+        #expect(!messages.contains { $0.contains("Service unavailable") })
+        // All four hosts are cooling down.
         #expect(await lookup.fetch(area) == nil)
-        #expect(await transport.hosts == Self.hosts + [Self.hosts[0]])
+        #expect(await transport.hosts == Self.hosts)
     }
 
     @Test func successiveRequestsAdvanceRoundRobin() async throws {

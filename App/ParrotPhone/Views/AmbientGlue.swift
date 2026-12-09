@@ -23,7 +23,7 @@ import ParrotCore
     }
 
     static func townNeedsRoads(ambient: AmbientModel, session: PhoneSession) -> Bool {
-        ambient.wanderStyle == .town && !session.settings.followRealRoads
+        ambient.wanderStyle == .town && ambient.townCache == nil && !session.settings.followRealRoads
     }
 
     static let townRoadsHint = "Town needs “Use real roads” — turn it on in Settings, or use Park."

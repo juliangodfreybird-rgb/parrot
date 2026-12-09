@@ -83,6 +83,7 @@ struct AmbientMotion {
                 route.segments[index].signalEstimate = baseSignal
             }
         }
+        held = nil
         begin(MovementSimulator(route: route, settings: settings, seed: seed,
                                 useWalkingSpeedLimits: useWalkingSpeedLimits), factor: speedFactor, holding: false)
     }

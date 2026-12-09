@@ -50,7 +50,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Privacy")
                 } footer: {
-                    Text("Valhalla receives route waypoints, travel mode, and route shapes for road and speed data. Overpass receives a rough area for stop signs or Town streets. Apple Maps receives the Town area for places and coordinates for walking directions when streets are unavailable. With real roads off, routes use straight lines and Town is unavailable.")
+                    Text("Valhalla receives route waypoints, travel mode, and route shapes for road and speed data. Overpass receives a rough area for stop signs or Town streets. Apple Maps receives the Town area for places and coordinates for walking directions when streets are unavailable. With real roads off, routes use straight lines and Town uses a download that covers the area and starting point.")
                 }
                 Section("iPhone connection") {
                     NavigationLink { SetupView(model: model) } label: {

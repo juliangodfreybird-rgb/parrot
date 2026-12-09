@@ -42,7 +42,7 @@ final class TownWander: AmbientSource {
     }
 
     private enum Movement {
-        case street, entering(Int), leaving, park, appleLeg, joiningAppleLeg
+        case street, entering(Int), leaving, park, appleLeg
     }
 
     let request: StreetRequest
@@ -80,6 +80,8 @@ final class TownWander: AmbientSource {
     private var appleLeg: TownDirections.Leg?
     private var applePath: [Coordinate]?
     private var fallbackRetryAt = 0.0
+    private var consecutiveLegFailures = 0
+    private var startedApplePath = false
     private var lastExploreBearing: Double?
     private var destination: Int?
     private var route: ArraySlice<Int> = []
@@ -131,7 +133,8 @@ final class TownWander: AmbientSource {
     }
 
     var isAwaitingStreets: Bool { graph == nil && !fallback }
-    var hasAdoptedStreets: Bool { graph != nil }
+    var hasAdoptedStreets: Bool { graph != nil || startedApplePath }
+    var walkingDirectionsExhausted: Bool { consecutiveLegFailures >= 4 }
 
     func useApplePlaces(_ places: [TownPlace]) {
         applePlaces = places
@@ -146,9 +149,9 @@ final class TownWander: AmbientSource {
 
     func useWalkingDirections(osm: [TownPlace]) {
         guard isAwaitingStreets else { return }
-        osmPlaces = osm
+        osmPlaces = osm.filter { TownPlace.allowsStopName($0.name) }
         fallback = true
-        addFallbackStops(TownPlace.merging(osm: osm, apple: applePlaces))
+        addFallbackStops(TownPlace.merging(osm: osmPlaces, apple: applePlaces))
         for favorite in favorites { stops.append(favoriteStop(favorite, node: 0, doorstep: favorite.coordinate)) }
         beginExploring()
         waitForDirections()
@@ -239,8 +242,9 @@ final class TownWander: AmbientSource {
 
     func advance(by dt: TimeInterval) -> MovementSample {
         let adopting = pending != nil
+        let adoptingApplePath = !startedApplePath && applePath != nil
         if let (graph, snap) = pending { adopt(graph, at: snap) }
-        var remaining = !adopting && dt.isFinite ? max(0, dt) : 0
+        var remaining = !adopting && !adoptingApplePath && dt.isFinite ? max(0, dt) : 0
         var sample: MovementSample
         repeat {
             let step = min(1, remaining)
@@ -272,7 +276,7 @@ final class TownWander: AmbientSource {
                 span += 1
             }
         } while remaining > 1e-9
-        if adopting || isAwaitingStreets { sample.reported = sample.onPath }
+        if adopting || adoptingApplePath || !hasAdoptedStreets { sample.reported = sample.onPath }
         sample.finished = false
         sample.progress = 0
         return sample
@@ -293,7 +297,7 @@ final class TownWander: AmbientSource {
             .reduce(0) { $0 + $1.length } < 300
         enteringCircle = !request.contains(snap.point) || !insideSet.contains(node)
         beginExploring(first: true)
-        osmPlaces = graph.places
+        osmPlaces = graph.places.filter { TownPlace.allowsStopName($0.name) }
         addStreetStops(TownPlace.merging(osm: osmPlaces, apple: applePlaces), in: graph, includeFavorites: true)
         let counts = Dictionary(grouping: stops, by: { $0.place.kind.rawValue })
             .map { "\($0.key)=\($0.value.count)" }.sorted().joined(separator: " ")
@@ -311,11 +315,8 @@ final class TownWander: AmbientSource {
         for place in places where request.contains(place.coordinate) {
             if place.kind.shopfront { windows.insert(place.coordinate, id: 0) }
             let target = place.entrance.flatMap { request.contains($0) ? $0 : nil } ?? place.coordinate
-            let nearby = nodes.nearest(to: target, within: 80)
-            guard let nearest = nearby ?? (place.kind.indoor ? insideNodes.map({ id in
-                (id: id, distance: MovementGeodesy.distance(from: graph.nodes[id], to: target))
-            }).min(by: { $0.distance < $1.distance }) : nil) else { continue }
-            let limit = place.entrance == nil ? 25 : max(80, nearest.distance)
+            guard let nearest = nodes.nearest(to: target, within: 80) else { continue }
+            let limit = place.entrance == nil ? 25.0 : 80.0
             var entryNode = nearest.id
             var indoors = false
             if place.kind.indoor, nearest.distance <= limit {
@@ -379,12 +380,6 @@ final class TownWander: AmbientSource {
             && history.allows(stop.place.kind, at: date, minute: time.minute, calendar: calendar)
     }
 
-    private func stopLabel(_ place: TownPlace) -> String {
-        // Favorite names are user-entered. Include only provider POI names.
-        guard place.kind != .favorite, let name = place.name else { return place.kind.rawValue }
-        return "\(place.kind.rawValue) (\(name))"
-    }
-
     private func samePlace(_ a: Stop, _ b: Stop) -> Bool {
         // OSM can represent the same storefront as a tagged entrance and a building.
         let matchingKind = a.place.kind == b.place.kind || a.place.kind == .favorite || b.place.kind == .favorite
@@ -403,7 +398,7 @@ final class TownWander: AmbientSource {
                 return
             }
             guard clock >= visit.until else { return }
-            ParrotLog.write(.wander, "Town departed \(stopLabel(stops[visit.stop].place))")
+            ParrotLog.write(.wander, "Town departed \(stops[visit.stop].place.kind.rawValue)")
             self.visit = nil
             beginExploring()
             motion.useCalmRefixes()
@@ -483,7 +478,7 @@ final class TownWander: AmbientSource {
     /// Called after a playback tick. The player owns the task and delivers its result
     /// only to the same session. No subsequent leg is built until this one finishes.
     func requestWalkingLeg() -> TownDirections.Leg? {
-        guard fallback, movement == nil, visit == nil, appleLeg == nil, applePath == nil,
+        guard fallback, !walkingDirectionsExhausted, movement == nil, visit == nil, appleLeg == nil, applePath == nil,
               clock >= fallbackRetryAt else { return nil }
         let from = motion.position
         if request.contains(from), explorationSeconds >= exploreUntil {
@@ -503,20 +498,58 @@ final class TownWander: AmbientSource {
     func useWalkingPath(_ points: [Coordinate]?, for leg: TownDirections.Leg) {
         guard appleLeg == leg else { return }
         appleLeg = nil
-        guard let points, let first = points.first, let last = points.last,
-              MovementGeodesy.distance(from: leg.from, to: first) <= 40,
-              MovementGeodesy.distance(from: last, to: leg.to) <= 65,
-              request.contains(last),
-              let firstInside = points.firstIndex(where: request.contains),
-              (!request.contains(leg.from) || firstInside == 0),
-              points[firstInside...].allSatisfy(request.contains) else {
+        guard let points, let path = connectedPath(points, for: leg) else {
             if let destination { cooldown[destination] = clock + 180 }
             destination = nil
             fallbackRetryAt = clock + 20
-            ParrotLog.write(.wander, "Town walking leg unavailable or outside Wander circle", level: .debug)
+            consecutiveLegFailures += 1
+            ParrotLog.write(.wander, "Town walking leg unavailable, disconnected or outside Wander circle", level: .debug)
             return
         }
-        applePath = points
+        consecutiveLegFailures = 0
+        applePath = path
+    }
+
+    private func connectedPath(_ points: [Coordinate], for leg: TownDirections.Leg) -> [Coordinate]? {
+        guard let first = points.first, let last = points.last, points.count >= 2,
+              points.allSatisfy(\.isValid),
+              MovementGeodesy.distance(from: last, to: leg.to) <= (destination == nil ? 65 : 30),
+              request.contains(last) else { return nil }
+        let path: [Coordinate]
+        if first == leg.from {
+            path = points
+        } else if !startedApplePath {
+            // As with the initial street snap, adopt the provider's origin once.
+            guard MovementGeodesy.distance(from: leg.from, to: first) <= 40 else { return nil }
+            path = points
+        } else {
+            // MapKit may include a short prefix behind the current endpoint.
+            // Trim at that endpoint if it lies on the polyline to within a centimetre.
+            guard let start = matchingSegment(in: points, from: leg.from) else { return nil }
+            path = [leg.from] + points[(start + 1)...]
+        }
+        guard let firstInside = path.firstIndex(where: request.contains),
+              (!request.contains(leg.from) || firstInside == 0),
+              path[firstInside...].allSatisfy(request.contains),
+              zip(path, path.dropFirst()).reduce(0, {
+                  $0 + MovementGeodesy.distance(from: $1.0, to: $1.1)
+              }) >= 1 else { return nil }
+        return path
+    }
+
+    private func matchingSegment(in points: [Coordinate], from origin: Coordinate) -> Int? {
+        let frame = WanderPlane(origin: origin)
+        for index in points.indices.dropLast() {
+            let a = frame.point(points[index])
+            let b = frame.point(points[index + 1])
+            let edge = b - a
+            let lengthSquared = edge.x * edge.x + edge.y * edge.y
+            guard lengthSquared > 0 else { continue }
+            let fraction = min(1, max(0, -(a.x * edge.x + a.y * edge.y) / lengthSquared))
+            let nearest = a + edge * fraction
+            if hypot(nearest.x, nearest.y) <= 0.01 { return index }
+        }
+        return nil
     }
 
     private func explorePoint(from point: Coordinate) -> Coordinate {
@@ -551,11 +584,12 @@ final class TownWander: AmbientSource {
             waitForDirections()
         }
         guard let points = applePath, let first = points.first else { return }
-        if first != motion.position {
-            // MapKit can snap the request origin to a nearby sidewalk. Walk to
-            // that first vertex at stroll speed before following the polyline.
-            moveDirectly(to: first, movement: .joiningAppleLeg)
-            return
+        if !startedApplePath {
+            startedApplePath = true
+            if first != motion.position {
+                motion = AmbientMotion(mode: request.mode, at: first, settings: settings, seed: seed, signal: signal)
+                motion.useCalmRefixes()
+            }
         }
         applePath = nil
         let length = zip(points, points.dropFirst()).reduce(0) {
@@ -811,7 +845,7 @@ final class TownWander: AmbientSource {
                 destination = nil
                 waitForDirections()
             }
-        case .leaving, .joiningAppleLeg: break
+        case .leaving: break
         }
     }
 
@@ -830,7 +864,7 @@ final class TownWander: AmbientSource {
         if stop.place.kind == .park, let graph {
             trail = parkTrail(for: stop, in: graph, dwell: until - clock)
         }
-        ParrotLog.write(.wander, "Town arrived \(stopLabel(stop.place)) dwellSeconds=\(Int(until - clock))")
+        ParrotLog.write(.wander, "Town arrived \(stop.place.kind.rawValue) dwellSeconds=\(Int(until - clock))")
         visit = Visit(stop: id, until: until, trail: trail)
         motion.useCalmRefixes()
         if stop.indoors {

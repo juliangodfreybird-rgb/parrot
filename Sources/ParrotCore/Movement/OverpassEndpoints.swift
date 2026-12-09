@@ -17,6 +17,7 @@ actor OverpassEndpoints {
     private var next = 0
     private var bans: [String: Date]
     private var cooldowns: [URL: Date] = [:]
+    private var inFlight: Set<URL> = []
 
     init(urls: [URL] = OverpassEndpoints.urls, defaults: UserDefaults? = nil) {
         self.urls = urls
@@ -32,9 +33,7 @@ actor OverpassEndpoints {
     private func order() -> [URL] {
         let now = Date.now
         let rotated = Array(urls[next...]) + urls[..<next]
-        let healthy = rotated.filter { readyAt($0) <= now }
-        let candidates = healthy.isEmpty
-            ? Array(rotated.sorted { readyAt($0) < readyAt($1) }.prefix(1)) : healthy
+        let candidates = rotated.filter { readyAt($0) <= now && !inFlight.contains($0) }
         if let first = candidates.first, let index = urls.firstIndex(of: first) {
             next = (index + 1) % urls.count
         }
@@ -57,13 +56,23 @@ actor OverpassEndpoints {
         _ type: Body.Type, request: URLRequest, purpose: String, budget: Duration,
         ticket: RoutePlanningConsent.Ticket, transport: @escaping Transport
     ) async -> Body? {
+        await fetchMeasured(type, request: request, purpose: purpose, budget: budget,
+                            ticket: ticket, transport: transport)?.body
+    }
+
+    func fetchMeasured<Body: Decodable & Sendable>(
+        _ type: Body.Type, request: URLRequest, purpose: String, budget: Duration,
+        ticket: RoutePlanningConsent.Ticket, requireComplete: Bool = false,
+        transport: @escaping Transport
+    ) async -> (body: Body, bytes: Int)? {
         guard !Task.isCancelled, ticket.check() else { return nil }
         let deadline = ContinuousClock.now + budget
         let candidates = order()
         var previousHost: String?
         for url in candidates {
             guard !Task.isCancelled, ticket.check(), ContinuousClock.now < deadline else { return nil }
-            if candidates.count > 1, readyAt(url) > .now { continue }
+            guard readyAt(url) <= .now, inFlight.insert(url).inserted else { continue }
+            defer { inFlight.remove(url) }
             let host = url.host ?? "unknown"
             if let previousHost {
                 ParrotLog.write(.network, "\(purpose) switching from host=\(previousHost) to host=\(host)")
@@ -101,22 +110,23 @@ actor OverpassEndpoints {
                 let banned = status == 403 || reason.contains("banned")
                 let timeout = reason.contains("timeout") || reason.contains("timed out")
                 let runtimeError = ["runtime error", "out of memory"].contains { reason.contains($0) }
-                let body = if httpOK, !banned, fields?.error == nil, !timeout, !runtimeError {
+                let body = if httpOK, !banned, fields?.error == nil, !timeout, !runtimeError,
+                              !requireComplete || fields?.remark == nil {
                     try? decoder.decode(type, from: data)
                 } else {
                     nil as Body?
                 }
                 cool(url, banned: banned, transient: status == 429 || timeout || (status ?? 0) >= 500)
-                let outcome = body == nil ? "failed" : "succeeded"
-                let safeText = ParrotLog.safeMessage(String(serverText.prefix(1024))) ?? "[server text omitted]"
-                ParrotLog.write(.network, "\(purpose) \(outcome) host=\(host) status=\(status.map(String.init) ?? "non-HTTP") duration=\(started.duration(to: .now)) bytes=\(data.count) server=\(safeText)",
+                let outcome = banned ? "permanently banned" : body == nil ? "failed" : "succeeded"
+                ParrotLog.write(.network, "\(purpose) \(outcome) host=\(host) status=\(status.map(String.init) ?? "non-HTTP") duration=\(started.duration(to: .now)) bytes=\(data.count)",
                                 level: body == nil ? .error : .info)
                 guard !Task.isCancelled, ticket.check(), ContinuousClock.now < deadline else { return nil }
-                if let body { return body }
+                if let body { return (body, data.count) }
             } catch {
-                let timeout = (error as? URLError)?.code == .timedOut
-                cool(url, banned: false, transient: timeout)
+                let code = (error as? URLError)?.code
+                cool(url, banned: false, transient: code == .timedOut)
                 ParrotLog.failure(.network, "\(purpose) host=\(host) status=none duration=\(started.duration(to: .now)) bytes=0", error)
+                if requireComplete, code == .dataLengthExceedsMaximum { return nil }
             }
         }
         return nil
@@ -135,7 +145,9 @@ actor OverpassEndpoints {
                 ? (try? fields.decode(String.self, forKey: .error))
                     ?? (try? fields.decode(Message.self, forKey: .error))?.message ?? "Overpass reported an error"
                 : nil
-            remark = try? fields.decode(String.self, forKey: .remark)
+            remark = fields.contains(.remark)
+                ? (try? fields.decode(String.self, forKey: .remark)) ?? "Overpass reported a remark"
+                : nil
             message = try? fields.decode(String.self, forKey: .message)
         }
 

@@ -62,6 +62,14 @@ struct TownPlace: Codable, Sendable {
         }
     }
 
+    private static let excludedNameFragments = ["funeral", "mortuary", "bail", "storage"]
+
+    static func allowsStopName(_ name: String?) -> Bool {
+        guard let name else { return true }
+        let lowercase = name.lowercased()
+        return !excludedNameFragments.contains { lowercase.contains($0) }
+    }
+
     let coordinate: Coordinate
     let kind: Kind
     var name: String? = nil

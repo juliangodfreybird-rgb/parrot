@@ -125,7 +125,7 @@ struct AmbientOverpassTests {
             let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self).removingPercentEncoding ?? ""
             #expect(body.contains("out center"))
             #expect(body.contains("out bb"))
-            #expect(body.contains("nwr[\"shop\"]"))
+            #expect(body.contains("nwr[\"shop\"~\"^("))
             #expect(body.contains("node[\"entrance\"]"))
             #expect(body.contains("way[\"building\"]"))
             let json = """
@@ -162,6 +162,36 @@ struct AmbientOverpassTests {
         #expect(bakery.buildingID == 2)
         #expect(graph.buildings.first?.outline.count == 3)
         #expect(graph.places.first { $0.kind == .park }?.bounds?.contains(wanderCenter) == true)
+    }
+
+    @Test func townStopsRequireBrowsableTagsAndSafeNames() async throws {
+        let source = RoutePlanningConsent.streetTestConsent().source { request in
+            let (data, response) = StreetTransportFake.response(for: request)
+            let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            var elements = try #require(json["elements"] as? [[String: Any]])
+            let excludedShops = ["funeral_directors", "car", "car_repair", "car_parts", "motorcycle", "tyres",
+                "storage_rental", "trade", "wholesale", "agrarian", "boat", "caravan", "fuel", "gas",
+                "pawnbroker", "money_lender", "e-cigarette", "vape", "tobacco", "weapons", "frame", "vacant",
+                "yes", "hairdresser", "beauty", "massage", "tattoo", "laundry", "dry_cleaning", "estate_agent",
+                "insurance", "travel_agency", "copyshop", "mobile_phone_repair", "unknown"]
+            var tags = excludedShops.map { ["shop": $0, "name": $0 == "funeral_directors" ? "Mather-Hodge Funeral Home" : "Shop \($0)"] }
+            tags += [
+                ["shop": "funeral_directors", "name": "Mather-Hodge"],
+                ["shop": "general", "name": "SELF STORAGE"], ["shop": "gift", "name": "Dove Mortuary"],
+                ["shop": "books", "name": "Quick bAiL"], ["shop": "general", "name": "Funeral Services"],
+                ["amenity": "bank", "name": "Elm Bank"], ["amenity": "fuel", "shop": "convenience", "name": "Gas Stop"],
+                ["shop": "bakery", "name": "Elm Bakery"], ["shop": "books", "name": "Elm Books"],
+                ["shop": "chemist", "name": "Elm Chemist"], ["amenity": "library", "name": "Elm Library"],
+            ]
+            elements += tags.enumerated().map {
+                ["type": "node", "id": 1_000 + $0.offset, "lat": wanderCenter.latitude,
+                 "lon": wanderCenter.longitude, "tags": $0.element]
+            }
+            return (try JSONSerialization.data(withJSONObject: ["elements": elements]), response)
+        }
+        let lookup = try #require(source.lookup())
+        let graph = try #require(await lookup.fetch(StreetRequest(center: wanderCenter, radius: 150, mode: .walk)))
+        #expect(Set(graph.places.compactMap(\.name)) == ["Elm Bakery", "Elm Books", "Elm Chemist", "Elm Library"])
     }
 
     @Test func offAndRevokedBeforeDispatchNeverReachTransport() async throws {
