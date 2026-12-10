@@ -36,7 +36,7 @@ use crate::{
     },
 };
 
-const DEFAULT_SHA256: &str = "02e686d6967c08dc800a0e8290576ba10362a8399fb9336f940475becdfe454f";
+const DEFAULT_SHA256: &str = "2997f27d4dae78e3d5d972fb46fb84b48da0aa0fdcac2eb01a7f85635c25d038";
 type Result<T> = std::result::Result<T, String>;
 
 fn diagnostic(message: &str, sensitive: &[&str]) -> String {
