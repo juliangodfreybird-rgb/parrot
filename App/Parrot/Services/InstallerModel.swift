@@ -78,7 +78,12 @@ final class InstallerModel {
             return
         }
         if presented && targetDevice == nil { return }
-        let record = records.first { $0.target.device == targetDevice }
+        // "Install on iPhone…" names no device: reuse the most recently installed iPhone's saved sign-in.
+        let record = if let targetDevice {
+            records.first { $0.target.device == targetDevice }
+        } else {
+            records.filter(\.enabled).max { $0.expires < $1.expires }
+        }
         selectedTarget = record?.target
         savedAddress = if let record {
             record.address ?? ""
