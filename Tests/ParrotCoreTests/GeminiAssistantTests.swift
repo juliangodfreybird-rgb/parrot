@@ -19,6 +19,21 @@ private actor ScriptedGemini: GeminiTransport {
 }
 
 @MainActor
+private final class GeminiTestClock {
+    private(set) var now = ContinuousClock.now
+    private(set) var waits: [Duration] = []
+
+    func sleep(_ duration: Duration) async throws {
+        waits.append(duration)
+        now = now.advanced(by: duration)
+    }
+
+    func client(_ transport: any GeminiTransport) -> GeminiClient {
+        GeminiClient(transport: transport, now: { self.now }, sleep: sleep)
+    }
+}
+
+@MainActor
 private final class AssistantAppStub: AssistantApp {
     let cafe = AssistantPlace(name: "Cafe", coordinate: .init(latitude: 47.612345, longitude: -122.324567),
                               openingHours: "Mo-Fr 08:00-17:00")
@@ -48,6 +63,9 @@ private final class AssistantAppStub: AssistantApp {
 }
 
 final class GeminiAssistantTests: XCTestCase {
+    private static let answer = #"{"candidates":[{"content":{"parts":[{"text":"I found a cafe."}]}}]}"#
+    private static let settingsCall = #"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"list_settings"}}]}}]}"#
+
     @MainActor func testValidationUsesOneHeaderAuthenticatedModelsRequest() async throws {
         let transport = ScriptedGemini([(
             """
@@ -72,16 +90,149 @@ final class GeminiAssistantTests: XCTestCase {
         XCTAssertFalse(request.url?.absoluteString.contains("secret-key") ?? true)
     }
 
+    @MainActor func testPickModelPrefersFreeTierOrderThenNewestStableFlash() {
+        let expected = [
+            "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite",
+            "gemini-3.10-flash", "gemini-3.9-flash"
+        ]
+        for start in expected.indices {
+            let ids = Array(expected[start...].reversed()) + ["gemini-4-flash-preview", "gemini-4-flash-image"]
+            let models = ids.map { ["name": "models/\($0)", "supportedGenerationMethods": ["generateContent"]] }
+            XCTAssertEqual(GeminiClient.pickModel(models), expected[start])
+        }
+    }
+
+    @MainActor func testZeroQuotaRetriesSameQuestionAndPersistsWorkingModel() async throws {
+        let transport = ScriptedGemini([
+            (#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for metric: free_tier_requests, limit: 0","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"17s"}]}}"#, 429),
+            (#"{"models":[{"name":"models/gemini-3-flash","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-2.5-flash-lite","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]}]}"#, 200),
+            (#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier","quotaValue":"0"}]}]}}"#, 429),
+            (Self.answer, 200),
+            (Self.answer, 200)
+        ])
+        let clock = GeminiTestClock()
+        let client = clock.client(transport)
+        var savedModel = "gemini-3-flash"
+        var modelChanges: [String] = []
+        let reply = try await client.ask("Find a cafe", key: "test-key", model: savedModel,
+                                         tools: AssistantTools(app: AssistantAppStub())) { model in
+            savedModel = model
+            modelChanges.append(model)
+        }
+        XCTAssertEqual(reply, "I found a cafe.")
+        XCTAssertEqual(modelChanges, ["gemini-2.5-flash-lite"])
+        XCTAssertEqual(clock.waits, [.seconds(1), .seconds(1), .seconds(1)])
+
+        _ = try await client.ask("Find another cafe", key: "test-key", model: savedModel,
+                                 tools: AssistantTools(app: AssistantAppStub()))
+        let requests = await transport.requests
+        XCTAssertEqual(requests.compactMap { $0.url?.path }, [
+            "/v1beta/models/gemini-3-flash:generateContent",
+            "/v1beta/models",
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            "/v1beta/models/gemini-2.5-flash-lite:generateContent",
+            "/v1beta/models/gemini-2.5-flash-lite:generateContent"
+        ])
+        let original = try json(requests[0]) as NSDictionary
+        XCTAssertEqual(try json(requests[2]) as NSDictionary, original)
+        XCTAssertEqual(try json(requests[3]) as NSDictionary, original)
+        XCTAssertEqual(clock.waits.count, 3)
+    }
+
+    @MainActor func testPerMinuteQuotaWaitsForRetryInfoAndLogsOnlyQuotaMetadata() async throws {
+        let quota = #"{"error":{"message":"private prompt test-key","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"},{"quotaId":"test-key"},{"quotaId":"private prompt"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"17.5s"}]}}"#
+        let transport = ScriptedGemini([(quota, 429), (Self.answer, 200)])
+        let clock = GeminiTestClock()
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+        let reply = try await ParrotLog.$sink.withValue({ category, _, message in
+            if category == .network { events.withLock { $0.append(message) } }
+        }) {
+            try await clock.client(transport).ask(
+                "private prompt", key: "test-key", model: GeminiClient.fallbackModel,
+                tools: AssistantTools(app: AssistantAppStub())
+            )
+        }
+        XCTAssertEqual(reply, "I found a cafe.")
+        XCTAssertEqual(clock.waits, [.seconds(17.5)])
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first?.url, requests.last?.url)
+        XCTAssertEqual(events.withLock { $0.filter { $0.contains("429") } }, [
+            "Gemini 429 (perMinute, quota ID: GenerateRequestsPerMinutePerProjectPerModel-FreeTier, retry delay: 17.5s)"
+        ])
+    }
+
+    @MainActor func testPerMinuteQuotaWaitsAtMostThreeTimesAcrossToolRounds() async {
+        let retry = (#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"17s"}]}}"#, 429)
+        let rateLimit = (#"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]}]}}"#, 429)
+        let transport = ScriptedGemini([retry, (Self.settingsCall, 200), rateLimit, retry, retry])
+        let clock = GeminiTestClock()
+        do {
+            _ = try await clock.client(transport).ask(
+                "Read settings", key: "test-key", model: GeminiClient.fallbackModel,
+                tools: AssistantTools(app: AssistantAppStub())
+            )
+            XCTFail("Expected the retry budget to be exhausted")
+        } catch {
+            XCTAssertEqual(error as? GeminiError, .quota)
+        }
+        XCTAssertEqual(clock.waits, [.seconds(17), .seconds(1), .seconds(60), .seconds(17)])
+        let count = await transport.requests.count
+        XCTAssertEqual(count, 5)
+    }
+
+    @MainActor func testCancellationDuringQuotaWaitStopsRetry() async {
+        let quota = #"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"17s"}]}}"#
+        let transport = ScriptedGemini([(quota, 429), (Self.answer, 200)])
+        let client = GeminiClient(transport: transport, sleep: { delay in
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await Task.sleep(for: delay)
+        })
+        let question = Task {
+            try await client.ask("Find a cafe", key: "test-key", model: GeminiClient.fallbackModel,
+                                 tools: AssistantTools(app: AssistantAppStub()))
+        }
+        do {
+            _ = try await question.value
+            XCTFail("Expected cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        let count = await transport.requests.count
+        XCTAssertEqual(count, 1)
+    }
+
+    @MainActor func testDailyQuotaTakesPriorityOverShortRetryAndShowsResetTime() async {
+        let quota = #"{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/generate_requests_per_day"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"17s"}]}}"#
+        let transport = ScriptedGemini([(quota, 429)])
+        let clock = GeminiTestClock()
+        do {
+            _ = try await clock.client(transport).ask(
+                "Find a cafe", key: "test-key", model: GeminiClient.fallbackModel,
+                tools: AssistantTools(app: AssistantAppStub())
+            )
+            XCTFail("Expected the daily quota to be exhausted")
+        } catch {
+            XCTAssertEqual(error.localizedDescription,
+                           "Gemini's free daily limit is used up — it resets at midnight Pacific time.")
+        }
+        XCTAssertTrue(clock.waits.isEmpty)
+        let count = await transport.requests.count
+        XCTAssertEqual(count, 1)
+    }
+
     @MainActor func testScriptedToolLoopPreservesCallIDsAndThoughtSignatures() async throws {
         let transport = ScriptedGemini([
-            (#"{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"a-signature","functionCall":{"id":"call-1","name":"search_places","args":{"query":"cafe"}}}]}}]}"#, 200),
+            (#"{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"a-signature","functionCall":{"id":"call-1","name":"search_places","args":{"query":"cafe"}}},{"functionCall":{"id":"call-2","name":"list_settings"}}]}}]}"#, 200),
             (#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hidden thought","thought":true},{"text":"I found a cafe."}]}}]}"#, 200)
         ])
         let app = AssistantAppStub()
-        let reply = try await GeminiClient(transport: transport).ask(
+        let clock = GeminiTestClock()
+        let reply = try await clock.client(transport).ask(
             "Find a cafe", key: "secret-key", model: "gemini-2.5-flash", tools: AssistantTools(app: app)
         )
         XCTAssertEqual(reply, "I found a cafe.")
+        XCTAssertEqual(clock.waits, [.seconds(1)])
         let requests = await transport.requests
         XCTAssertEqual(requests.count, 2)
         let first = try XCTUnwrap(requests.first)
@@ -103,6 +254,8 @@ final class GeminiAssistantTests: XCTestCase {
         let modelParts = try XCTUnwrap(contents[1]["parts"] as? [[String: Any]])
         XCTAssertEqual(modelParts.first?["thoughtSignature"] as? String, "a-signature")
         let resultParts = try XCTUnwrap(contents[2]["parts"] as? [[String: Any]])
+        XCTAssertEqual(resultParts.compactMap { ($0["functionResponse"] as? [String: Any])?["id"] as? String },
+                       ["call-1", "call-2"])
         let function = try XCTUnwrap(resultParts.first?["functionResponse"] as? [String: Any])
         XCTAssertEqual(function["id"] as? String, "call-1")
         let result = try XCTUnwrap(function["response"] as? [String: Any])
@@ -113,10 +266,9 @@ final class GeminiAssistantTests: XCTestCase {
     }
 
     @MainActor func testLoopStopsAfterEightToolRounds() async throws {
-        let call = #"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"list_settings"}}]}}]}"#
-        let transport = ScriptedGemini(Array(repeating: (call, 200), count: 9))
+        let transport = ScriptedGemini(Array(repeating: (Self.settingsCall, 200), count: 9))
         do {
-            _ = try await GeminiClient(transport: transport).ask(
+            _ = try await GeminiTestClock().client(transport).ask(
                 "Read settings", key: "secret-key", model: GeminiClient.fallbackModel, tools: AssistantTools(app: AssistantAppStub())
             )
             XCTFail("Expected the tool loop to stop")
@@ -317,7 +469,7 @@ final class GeminiAssistantTests: XCTestCase {
             if category == .network { events.withLock { $0.append(message) } }
         }) {
             do {
-                _ = try await GeminiClient(transport: transport).ask(
+                _ = try await GeminiTestClock().client(transport).ask(
                     prompt, key: key, model: GeminiClient.fallbackModel, tools: AssistantTools(app: AssistantAppStub())
                 )
                 XCTFail("Expected Gemini to reject the key")

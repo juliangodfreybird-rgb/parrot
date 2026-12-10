@@ -11,6 +11,7 @@ struct SettingsView: View {
     @State private var showsHomeSetup = false
     @State private var showsGeminiSetup = false
     @State private var geminiKeyError: String?
+    @State private var geminiModel: String?
     @State private var confirmsRemoveHome = false
     @State private var showsTutorial = false
     @State private var logSize: Int?
@@ -45,11 +46,13 @@ struct SettingsView: View {
                             }
                         ))
                         if settings.assistantEnabled {
+                            if let geminiModel { Text("Model: \(geminiModel)").foregroundStyle(.secondary) }
                             Button("Remove key", role: .destructive) {
                                 do {
                                     try GeminiCredential.remove()
                                     settings.assistantEnabled = false
                                     geminiKeyError = nil
+                                    geminiModel = nil
                                 } catch {
                                     geminiKeyError = error.localizedDescription
                                 }
@@ -177,7 +180,9 @@ struct SettingsView: View {
         guard settings.assistantEnabled else { return }
         // A locked or temporarily unavailable Keychain is different from a missing item.
         do {
-            if try GeminiCredential.load() == nil { settings.assistantEnabled = false }
+            geminiModel = try GeminiCredential.load()?.model
+            if geminiModel == nil { settings.assistantEnabled = false }
+            geminiKeyError = nil
         } catch {
             geminiKeyError = error.localizedDescription
         }

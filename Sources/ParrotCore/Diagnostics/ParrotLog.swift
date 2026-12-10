@@ -65,6 +65,20 @@ public enum ParrotLog {
         emit(category, safe, level: level)
     }
 
+    static func geminiQuota(_ classification: String, quotaIDs: [String], retryDelay: Double?) {
+        let ids = quotaIDs.compactMap { id -> String? in
+            guard id.utf8.count <= 128, id.range(of: #"\A[A-Za-z0-9_-]+\z"#, options: .regularExpression) != nil else {
+                return nil
+            }
+            // Known Google quota names would otherwise match the generic long-identifier redaction.
+            let known = #"\AGenerate(?:Content)?(?:Requests|InputTokens|OutputTokens|Tokens)(?:Per(?:Minute|Day|Project|Model|User|Region))+(?:-(?:FreeTier|PaidTier|Tier[1-9]))?\z"#
+            return id.range(of: known, options: .regularExpression) != nil ? id : safeMessage(id)
+        }
+        let delay = retryDelay.map { "\($0)s" } ?? "none"
+        let quota = ids.isEmpty ? "none" : ids.joined(separator: ", ")
+        emit(.network, "Gemini 429 (\(classification), quota ID: \(quota), retry delay: \(delay))", level: .warning)
+    }
+
     private static func emit(_ category: Category, _ safe: String, level: Level) {
         if let sink {
             sink(category, level, safe)

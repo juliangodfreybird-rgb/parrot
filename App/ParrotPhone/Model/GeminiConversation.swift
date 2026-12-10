@@ -52,8 +52,21 @@ final class GeminiConversation {
         }
         isThinking = true
         request = Task { [weak self, client] in
+            var savedModel = credential.model
             do {
-                let response = try await client.ask(prompt, key: credential.key, model: credential.model, tools: tools)
+                let response = try await client.ask(
+                    prompt, key: credential.key, model: credential.model, tools: tools
+                ) { model in
+                    guard !Task.isCancelled, let self else { return }
+                    do {
+                        guard let current = try self.loadCredential(),
+                              current.key == credential.key, current.model == savedModel else { return }
+                        try GeminiCredential(key: current.key, model: model).save()
+                        savedModel = model
+                    } catch {
+                        ParrotLog.write(.network, "Couldn’t save the Gemini model", level: .error)
+                    }
+                }
                 guard !Task.isCancelled, let self else { return }
                 self.steps = tools.steps
                 finish(response)
