@@ -540,6 +540,7 @@ async fn run() -> JobResult<()> {
     )
     .map_err(|_| "signing_failed")?;
 
+    progress("device", 65)?;
     let matches = |candidate: &str| same_udid(candidate, udid);
     let (current, transport) = discover_targets(Some(&matches), address.as_deref(), Some(udid))
         .await?

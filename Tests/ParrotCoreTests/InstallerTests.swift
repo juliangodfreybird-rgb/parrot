@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import Security
 @testable import ParrotCore
+@testable import ParrotInstallerModel
 
 @Test func installerProtocolDecodesFragmentedAndBatchedFrames() throws {
     var stream = InstallEventStream()
@@ -111,6 +112,111 @@ private final class MockInstallKeychain: InstallKeychain {
     func remove(account: String) throws {
         if failure { throw Failure.unavailable }
         values.removeValue(forKey: account)
+    }
+}
+
+@Suite @MainActor
+struct InstallerModelTests {
+    private let phone = InstallTarget(device: "phone", scope: "team")
+    private let expiry = Date(timeIntervalSince1970: 1_000_000)
+    private let saved = InstallCredentials(email: "saved@example.invalid", password: "saved fixture")
+
+    @Test(arguments: [true, false])
+    func deviceRequestPreservesTypedSignInAndRemember(_ remember: Bool) throws {
+        let renewal = InstallRenewal(target: phone, expires: expiry, enabled: false, address: "phone.local")
+        try withInstaller(records: [renewal]) { model, _, _ in
+            model.show()
+            model.email = "typed@example.invalid"
+            model.password = "typed fixture"
+            model.setRemember(remember)
+            model.stagePairing = false
+            model.address = "edited.local"
+
+            model.show(targetDevice: phone.device)
+
+            #expect(model.email == "typed@example.invalid")
+            #expect(model.password == "typed fixture")
+            #expect(model.remember == remember)
+            #expect(!model.stagePairing)
+            #expect(model.address == "edited.local")
+            #expect(model.savedAddress == "phone.local")
+            #expect(model.renewing)
+        }
+    }
+
+    @Test func deviceRequestKeepsTheSelectedPhoneAndRefillsAnEmptyField() throws {
+        let first = InstallRenewal(target: phone, expires: expiry, enabled: true, address: "phone.local")
+        let other = InstallTarget(device: "other", scope: "team")
+        let second = InstallRenewal(target: other, expires: expiry.addingTimeInterval(-1), enabled: true)
+        try withInstaller(records: [first, second]) { model, store, _ in
+            try store.update(saved, for: phone, remember: true)
+            model.show()
+            model.show(targetDevice: other.device)
+
+            #expect(model.savedAddress == "phone.local")
+            #expect(model.email == saved.email)
+            #expect(model.password == saved.password)
+
+            model.password = ""
+            model.show(targetDevice: phone.device)
+            #expect(model.password == saved.password)
+
+            model.email = "different@example.invalid"
+            model.password = ""
+            model.show(targetDevice: phone.device)
+            #expect(model.email == "different@example.invalid")
+            #expect(model.password.isEmpty)
+        }
+    }
+
+    @Test func disabledRenewalStartsWithRememberOn() throws {
+        let renewal = InstallRenewal(target: phone, expires: expiry, enabled: false)
+        try withInstaller(records: [renewal]) { model, store, _ in
+            try store.update(saved, for: phone, remember: true)
+            model.show(targetDevice: phone.device)
+
+            #expect(model.renewing)
+            #expect(model.remember)
+            #expect(model.email.isEmpty)
+            #expect(model.password.isEmpty)
+            #expect(try store.load(for: phone) == saved)
+        }
+    }
+
+    @Test func successfulInstallSavesAndEnablesRenewalAfterTurningRememberBackOn() throws {
+        let renewal = InstallRenewal(target: phone, expires: expiry, enabled: true)
+        try withInstaller(records: [renewal]) { model, store, defaults in
+            try store.update(saved, for: phone, remember: true)
+            model.show(targetDevice: phone.device)
+
+            model.setRemember(false)
+            #expect(try store.load(for: phone) == nil)
+            let disabledData = try #require(defaults.data(forKey: "iphoneInstallRenewals"))
+            #expect(try JSONDecoder().decode([InstallRenewal].self, from: disabledData).first?.enabled == false)
+
+            model.setRemember(true)
+            model.recordInstall(target: phone, account: saved, expires: expiry.addingTimeInterval(604_800),
+                                remember: model.remember, automatic: false, pairing: "ready", address: nil)
+
+            #expect(try store.load(for: phone) == saved)
+            let installedData = try #require(defaults.data(forKey: "iphoneInstallRenewals"))
+            #expect(try JSONDecoder().decode([InstallRenewal].self, from: installedData).first?.enabled == true)
+            model.show(targetDevice: phone.device)
+            #expect(model.progress == 100)
+        }
+    }
+
+    private func withInstaller(
+        records: [InstallRenewal],
+        _ run: (InstallerModel, InstallCredentialStore, UserDefaults) throws -> Void
+    ) throws {
+        let suite = "InstallerModelTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(try JSONEncoder().encode(records), forKey: "iphoneInstallRenewals")
+        let store = InstallCredentialStore(keychain: MockInstallKeychain())
+        let model = InstallerModel(defaults: defaults, credentials: store, clearRenewalNotifications: { _ in })
+        try run(model, store, defaults)
     }
 }
 

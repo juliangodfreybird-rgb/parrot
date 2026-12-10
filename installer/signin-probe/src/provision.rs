@@ -65,6 +65,7 @@ use security_framework_sys::{
     keychain_item::{SecItemCopyMatching, SecItemDelete},
 };
 use sha2::{Digest, Sha256};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use x509_cert::{
     Certificate,
     der::{Decode, DecodePem, Encode},
@@ -268,24 +269,15 @@ pub(crate) async fn inspect_phone(
     }))
 }
 
-// List and inspect within one budget, retaining completed candidates if a later
-// inspection exhausts it. Targeted scans stop at the first authenticated match.
 pub(crate) async fn discover_providers(
     target: Option<&(dyn Fn(&str) -> bool + Sync)>,
 ) -> Result<Vec<(Phone, UsbmuxdProvider)>, Failure> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let address = UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into());
-    let devices = tokio::time::timeout(Duration::from_secs(5), async {
-        address.connect(1).await?.get_devices().await
-    })
-    .await
-    .map_err(|_| Failure::NoDevice)?
-    .map_err(|_| Failure::NoDevice)?;
-    inspect_devices(
-        devices,
-        address,
+    poll_devices(
+        &address,
         target,
-        deadline,
+        Instant::now() + Duration::from_secs(30),
+        async || address.connect(1).await?.get_devices().await,
         async |provider: &UsbmuxdProvider, udid: &str, connection| {
             inspect_phone(provider, udid, connection).await
         },
@@ -293,21 +285,61 @@ pub(crate) async fn discover_providers(
     .await
 }
 
-async fn inspect_devices(
-    devices: Vec<UsbmuxdDevice>,
-    address: UsbmuxdAddr,
+// Each ListDevices response is a snapshot. A network device can disappear
+// before inspection and reappear later with a different usbmuxd device ID.
+async fn poll_devices(
+    address: &UsbmuxdAddr,
     target: Option<&(dyn Fn(&str) -> bool + Sync)>,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
+    mut list: impl AsyncFnMut() -> Result<Vec<UsbmuxdDevice>, IdeviceError>,
     mut inspect: impl AsyncFnMut(
         &UsbmuxdProvider,
         &str,
         Connection,
     ) -> Result<Option<Phone>, IdeviceError>,
 ) -> Result<Vec<(Phone, UsbmuxdProvider)>, Failure> {
-    use tokio::time::{Instant, timeout_at};
+    let mut failure = Failure::NoDevice;
+    let mut failed_usb = Vec::new();
+    while Instant::now() < deadline {
+        let started = Instant::now();
+        if let Ok(Ok(devices)) =
+            timeout_at(deadline.min(started + Duration::from_secs(5)), list()).await
+        {
+            match inspect_devices(
+                devices,
+                address,
+                target,
+                deadline,
+                &mut failed_usb,
+                &mut inspect,
+            )
+            .await
+            {
+                Ok(phones) => return Ok(phones),
+                Err(Failure::NoDevice) => {}
+                Err(error) => failure = error,
+            }
+        }
+        sleep_until(deadline.min(started + Duration::from_secs(1))).await;
+    }
+    Err(failure)
+}
 
+// Retain completed candidates if a later inspection exhausts the budget.
+// Targeted scans stop at the first authenticated match.
+async fn inspect_devices(
+    devices: Vec<UsbmuxdDevice>,
+    address: &UsbmuxdAddr,
+    target: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    deadline: Instant,
+    failed_usb: &mut Vec<String>,
+    mut inspect: impl AsyncFnMut(
+        &UsbmuxdProvider,
+        &str,
+        Connection,
+    ) -> Result<Option<Phone>, IdeviceError>,
+) -> Result<Vec<(Phone, UsbmuxdProvider)>, Failure> {
     let mut phones: Vec<(Phone, UsbmuxdProvider)> = Vec::new();
-    let mut failed_usb: Vec<String> = Vec::new();
     let mut preflight_failed = false;
     for device in preferred_devices(devices) {
         if Instant::now() >= deadline {
@@ -353,7 +385,11 @@ async fn inspect_devices(
             Ok(Ok(None)) => {}
             _ => {
                 preflight_failed = true;
-                if usb {
+                if usb
+                    && !failed_usb
+                        .iter()
+                        .any(|failed| same_udid(failed, &device.udid))
+                {
                     failed_usb.push(device.udid);
                 }
             }
@@ -1618,14 +1654,105 @@ mod tests {
         ]
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn discovery_waits_for_the_requested_phone() {
+        let address = UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into());
+        let matches = |udid: &str| same_udid(udid, TARGET_UDID);
+        let mut polls = 0;
+        let phones = poll_devices(
+            &address,
+            Some(&matches),
+            Instant::now() + Duration::from_secs(5),
+            async || {
+                polls += 1;
+                Ok(discovery_fixture()
+                    .into_iter()
+                    .take(if polls < 3 { 1 } else { 2 })
+                    .collect())
+            },
+            async |_: &UsbmuxdProvider, udid: &str, connection| {
+                assert_eq!(udid, TARGET_UDID);
+                Ok(Some(Phone {
+                    udid: udid.into(),
+                    connection,
+                    installed_bundles: vec![],
+                }))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(polls, 3);
+        assert_eq!(phones.len(), 1);
+        assert_eq!(phones[0].0.udid, TARGET_UDID);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_retries_after_a_phone_disappears_during_inspection() {
+        let address = UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into());
+        let mut polls = 0;
+        let mut attempted = Vec::new();
+        let phones = poll_devices(
+            &address,
+            None,
+            Instant::now() + Duration::from_secs(5),
+            async || {
+                polls += 1;
+                if polls == 2 {
+                    return Ok(vec![]);
+                }
+                let mut device = discovery_fixture().swap_remove(1);
+                device.device_id = if polls == 1 { 2 } else { 5 };
+                Ok(vec![device])
+            },
+            async |provider: &UsbmuxdProvider, udid: &str, connection| {
+                attempted.push(provider.device_id);
+                if provider.device_id == 2 {
+                    return Err(IdeviceError::DeviceNotFound);
+                }
+                Ok(Some(Phone {
+                    udid: udid.into(),
+                    connection,
+                    installed_bundles: vec![],
+                }))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(polls, 3);
+        assert_eq!(attempted, [2, 5]);
+        assert_eq!(phones[0].1.device_id, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_returns_no_device_at_the_deadline_if_no_phone_appears() {
+        let address = UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut polls = 0;
+        let result = poll_devices(
+            &address,
+            None,
+            deadline,
+            async || {
+                polls += 1;
+                Ok(vec![])
+            },
+            async |_: &UsbmuxdProvider, _: &str, _| panic!("nothing to inspect"),
+        )
+        .await;
+        assert!(matches!(result, Err(Failure::NoDevice)));
+        assert!(Instant::now() >= deadline);
+        assert_eq!(polls, 3);
+    }
+
     #[tokio::test]
     async fn recorded_device_is_inspected_on_usb_before_any_wireless_entry() {
         let matches = |udid: &str| same_udid(udid, TARGET_UDID);
         let phones = inspect_devices(
             discovery_fixture(),
-            UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into()),
+            &UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into()),
             Some(&matches),
-            tokio::time::Instant::now() + Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(1),
+            &mut Vec::new(),
             async |provider: &UsbmuxdProvider, udid: &str, connection| {
                 assert_eq!(provider.device_id, 3);
                 Ok(Some(Phone {
@@ -1641,19 +1768,28 @@ mod tests {
         assert_eq!(phones[0].0.connection, Connection::Usb);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_usb_preflight_preserves_the_error_and_allows_only_same_udid_fallback() {
+        let address = UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into());
         for same_udid_visible in [false, true] {
-            let mut devices = discovery_fixture();
-            devices.retain(|device| {
-                device.device_id != 4 && (same_udid_visible || device.device_id != 2)
-            });
+            let mut polls = 0;
             let mut attempted = Vec::new();
-            let result = inspect_devices(
-                devices,
-                UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.into()),
+            let result = poll_devices(
+                &address,
                 None,
-                tokio::time::Instant::now() + Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(3),
+                async || {
+                    polls += 1;
+                    Ok(discovery_fixture()
+                        .into_iter()
+                        .filter(|device| match device.device_id {
+                            1 => true,
+                            2 => polls > 1 && same_udid_visible,
+                            3 => polls == 1,
+                            _ => false,
+                        })
+                        .collect())
+                },
                 async |provider: &UsbmuxdProvider, udid: &str, connection| {
                     attempted.push(provider.device_id);
                     if connection == Connection::Usb {

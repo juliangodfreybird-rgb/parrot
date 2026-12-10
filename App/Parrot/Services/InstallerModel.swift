@@ -15,7 +15,7 @@ final class InstallerModel {
     var presented = false
     var email = ""
     var password = ""
-    var remember = true
+    private(set) var remember = true
     var stagePairing = true
     var address = ""
     private(set) var savedAddress = ""
@@ -47,20 +47,29 @@ final class InstallerModel {
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
-    @ObservationIgnored private let credentials = InstallCredentialStore()
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let credentials: InstallCredentialStore
+    @ObservationIgnored private let clearRenewalNotifications: (String) -> Void
     @ObservationIgnored private let addressKey = "iphoneInstallAddress"
     @ObservationIgnored private let recordsKey = "iphoneInstallRenewals"
     @ObservationIgnored private var records: [InstallRenewal] = []
     @ObservationIgnored private var selectedTarget: InstallTarget?
     @ObservationIgnored private var pendingTargetDevice: String?
 
-    init() {
-        if let data = UserDefaults.standard.data(forKey: recordsKey),
+    init(defaults: UserDefaults = .standard, credentials: InstallCredentialStore = InstallCredentialStore(),
+         clearRenewalNotifications: @escaping (String) -> Void = { device in
+             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [device])
+             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [device])
+         }) {
+        self.defaults = defaults
+        self.credentials = credentials
+        self.clearRenewalNotifications = clearRenewalNotifications
+        if let data = defaults.data(forKey: recordsKey),
            let saved = try? JSONDecoder().decode([InstallRenewal].self, from: data) {
             records = saved
         }
-        uncertainInstall = UserDefaults.standard.bool(forKey: uncertainKey)
-        if let data = UserDefaults.standard.data(forKey: budgetsKey) {
+        uncertainInstall = defaults.bool(forKey: uncertainKey)
+        if let data = defaults.data(forKey: budgetsKey) {
             // A damaged budget cannot safely authorize an automatic sign-in.
             if let saved = try? JSONDecoder().decode([String: InstallRetryBudget].self, from: data) {
                 budgets = saved
@@ -77,7 +86,21 @@ final class InstallerModel {
             presented = true
             return
         }
-        if presented && targetDevice == nil { return }
+        if presented {
+            guard progress < 100, let targetDevice,
+                  let record = records.first(where: { $0.target.device == targetDevice }),
+                  selectedTarget == nil || selectedTarget == record.target else { return }
+            if selectedTarget == nil {
+                selectedTarget = record.target
+                renewing = true
+                let addressWasEdited = address != savedAddress
+                savedAddress = record.address ?? ""
+                if !addressWasEdited { address = savedAddress }
+            }
+            fillSavedSignIn(for: record)
+            return
+        }
+
         // "Install on iPhone…" names no device: reuse the most recently installed iPhone's saved sign-in.
         let record = if let targetDevice {
             records.first { $0.target.device == targetDevice }
@@ -88,19 +111,28 @@ final class InstallerModel {
         savedAddress = if let record {
             record.address ?? ""
         } else {
-            UserDefaults.standard.string(forKey: addressKey) ?? ""
+            defaults.string(forKey: addressKey) ?? ""
         }
         address = savedAddress
-        let saved = canAcceptCredentials ? record.flatMap { try? credentials.load(for: $0.target, enabled: $0.enabled) } : nil
         deletionError = false
-        email = saved?.email ?? ""
-        password = saved?.password ?? ""
-        remember = record?.enabled ?? true
+        email = ""
+        password = ""
+        remember = true
+        if let record { fillSavedSignIn(for: record) }
         stagePairing = record == nil
         renewing = record != nil
         progress = 0
         status = canAcceptCredentials ? "" : "Parrot couldn’t protect installer credentials on this Mac."
         presented = true
+    }
+
+    private func fillSavedSignIn(for record: InstallRenewal) {
+        guard canAcceptCredentials, email.isEmpty || password.isEmpty,
+              let saved = try? credentials.load(for: record.target, enabled: record.enabled) else { return }
+        if email.isEmpty { email = saved.email }
+        if password.isEmpty, InstallSafety.accountKey(email) == InstallSafety.accountKey(saved.email) {
+            password = saved.password
+        }
     }
 
     func dismiss() {
@@ -124,7 +156,7 @@ final class InstallerModel {
             records[index].address = value
             saveRecords()
         } else {
-            UserDefaults.standard.set(value, forKey: addressKey)
+            defaults.set(value, forKey: addressKey)
         }
     }
 
@@ -144,7 +176,12 @@ final class InstallerModel {
     func startManual() {
         guard canStartManual else { return }
         saveAddress()
-        let previous = selectedTarget.flatMap { try? credentials.load(for: $0, enabled: remember) }
+        let previous: InstallCredentials? = if remember,
+            let record = records.first(where: { $0.target == selectedTarget }) {
+            try? credentials.load(for: record.target, enabled: record.enabled)
+        } else {
+            nil
+        }
         let priorKey = previous.flatMap {
             InstallSafety.accountKey($0.email) == InstallSafety.accountKey(email) ? $0.accountKey : nil
         }
@@ -224,8 +261,8 @@ final class InstallerModel {
     private func setUncertain(_ value: Bool) -> Bool {
         uncertainInstall = value
         confirmedDeviceRestart = false
-        UserDefaults.standard.set(value, forKey: uncertainKey)
-        return UserDefaults.standard.synchronize()
+        defaults.set(value, forKey: uncertainKey)
+        return defaults.synchronize()
     }
 
     private func normalizeTimestamps() {
@@ -256,8 +293,8 @@ final class InstallerModel {
     @discardableResult
     private func saveBudgets() -> Bool {
         if let data = try? JSONEncoder().encode(budgets) {
-            UserDefaults.standard.set(data, forKey: budgetsKey)
-            return UserDefaults.standard.synchronize()
+            defaults.set(data, forKey: budgetsKey)
+            return defaults.synchronize()
         }
         return false
     }
@@ -511,8 +548,8 @@ final class InstallerModel {
         }
     }
 
-    private func recordInstall(target: InstallTarget, account: InstallCredentials?, expires: Date,
-                               remember: Bool, automatic: Bool, pairing: String, address: String?) {
+    func recordInstall(target: InstallTarget, account: InstallCredentials?, expires: Date,
+                       remember: Bool, automatic: Bool, pairing: String, address: String?) {
         var keychainFailure = false
         if !automatic {
             do {
@@ -528,8 +565,7 @@ final class InstallerModel {
         records.append(InstallRenewal(target: target, expires: expires, enabled: remember && !keychainFailure,
                                       address: address))
         saveRecords()
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [target.device])
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [target.device])
+        clearRenewalNotifications(target.device)
         selectedTarget = target
         renewing = true
         progress = 100
@@ -551,8 +587,7 @@ final class InstallerModel {
         let record = records[index]
         records[index] = InstallRenewal(target: target, expires: record.expires, enabled: false, address: record.address)
         saveRecords()
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [target.device])
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [target.device])
+        clearRenewalNotifications(target.device)
         do {
             try credentials.remove(for: target)
             deletionError = false
@@ -563,7 +598,7 @@ final class InstallerModel {
 
     private func saveRecords() {
         if let data = try? JSONEncoder().encode(records) {
-            UserDefaults.standard.set(data, forKey: recordsKey)
+            defaults.set(data, forKey: recordsKey)
         }
     }
 
