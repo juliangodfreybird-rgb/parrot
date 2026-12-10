@@ -59,6 +59,13 @@ struct PlaceSearchPanel: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fieldHeight = $0 }
                 .padding(.horizontal, 18)
             if let assistant, fieldHeight > 0 {
+                // A short divider keeps the place search and Ask Gemini visually separate.
+                Capsule()
+                    .fill(.secondary.opacity(0.3))
+                    .frame(height: 1)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 4)
+                    .accessibilityHidden(true)
                 assistant(fieldHeight).padding(.horizontal, 18)
             }
             if showingResults {
