@@ -55,15 +55,10 @@ public struct SystemInstallKeychain: InstallKeychain {
         return query
     }
 
-    private static let interactionLock = NSLock()
-
     public func read(account: String) throws -> Data? {
-        Self.interactionLock.lock()
-        defer { Self.interactionLock.unlock() }
-        var previous: DarwinBoolean = false
-        try check(SecKeychainGetUserInteractionAllowed(&previous))
-        try check(SecKeychainSetUserInteractionAllowed(false))
-        defer { _ = SecKeychainSetUserInteractionAllowed(previous.boolValue) }
+        // kSecUseAuthenticationUIFail (in readQuery) already forbids prompts. Don't also switch
+        // keychain interaction off: that blocks macOS from silently re-approving a rebuilt Parrot
+        // signed with the same certificate, so the saved sign-in vanished after every update.
         var query = Self.readQuery(for: account)
         query[kSecReturnData] = true
         query[kSecMatchLimit] = kSecMatchLimitOne
