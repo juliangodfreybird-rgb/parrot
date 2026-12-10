@@ -57,6 +57,30 @@ import Testing
         #expect(session.message == nil)
     }
 
+    @Test func travelArrivesBeforeStayAndNextTravelStartsAtTheHeldFix() async throws {
+        let (session, control, planner) = makePlanSession(duration: { _ in .milliseconds(300) })
+        let destination = origin.moved(meters: 0.3, heading: 90)
+        let end = destination.moved(meters: 0.3, heading: 90)
+        await session.teleport(to: origin)
+        var teleports: [AssistantPlace] = []
+        try session.startAssistantPlan([
+            .init(setup: .travel(to: place(destination), mode: .walk), minutes: 0),
+            .init(setup: .stay(at: place(destination)), minutes: 30),
+            .init(setup: .travel(to: place(end), mode: .bike), minutes: 0)
+        ]) { teleports.append($0) }
+
+        #expect(await waitUntil { session.assistantProgress?.deadline != nil })
+        #expect(session.assistantProgress?.number == 2)
+        #expect(control.location == destination)
+        #expect(planner.requests.count == 1)
+        #expect(await waitUntil { !session.isRunningAssistantPlan })
+        #expect(planner.requests.map(\.points) == [[origin, destination], [destination, end]])
+        #expect(planner.requests.map(\.mode) == [.walk, .bike])
+        #expect(control.location == end)
+        #expect(teleports.isEmpty)
+        #expect(session.message == nil)
+    }
+
     @Test func skipCancelsTheOldPlannerAndNormalStopEndsThePlan() async throws {
         let (session, control, planner) = makePlanSession()
         await session.teleport(to: origin)

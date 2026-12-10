@@ -54,7 +54,7 @@ struct GeminiAskBar: View {
     private func result(_ reply: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(reply).lineLimit(1)
+                Text(reply)
                     .accessibilityLabel(reply)
                 Spacer(minLength: 4)
                 Button("Dismiss Gemini result", systemImage: "xmark") { conversation.dismissResult() }
@@ -86,8 +86,11 @@ struct GeminiAskBar: View {
         VStack(alignment: .leading, spacing: 3) {
             ForEach(conversation.steps.indices, id: \.self) { index in
                 let step = conversation.steps[index]
-                if case .route = step.setup {
-                    Text("\(index + 1). \(step.setup.title) · Est. \(step.minutes) min, ends on arrival")
+                if step.setup.endsOnArrival {
+                    let estimate = step.minutes > 0 ? "Est. \(step.minutes) min, " : ""
+                    Text("\(index + 1). \(step.setup.title) · \(estimate)ends on arrival")
+                } else if step.minutes == 0 {
+                    Text("\(index + 1). \(step.setup.title)")
                 } else {
                     Text("\(index + 1). \(step.setup.title) · \(step.minutes) min")
                 }

@@ -91,6 +91,10 @@ final class AppSettings {
         get { realRoadsChoice == true }
         set { realRoadsChoice = newValue }
     }
+
+    func resetRealRoadsChoice() {
+        realRoadsChoice = nil
+    }
     /// 0 = Auto, 1...4 = fixed bars (only honoured while Advanced is on).
     var manualBars: Int {
         didSet {

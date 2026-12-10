@@ -9,11 +9,10 @@ extension AssistantSetup {
                 let range = WanderArea.radiusRange
                 let radius = area.radiusMeters.isFinite
                     ? min(range.upperBound, max(range.lowerBound, area.radiusMeters)) : range.lowerBound
-                guard MovementGeodesy.distance(from: area.center, to: current) > radius else { return nil }
-                if let start = area.startPoint, start.isValid, MovementGeodesy.distance(from: area.center, to: start) <= radius {
-                    return start
+                if let start = area.startPoint, start.isValid, MovementGeodesy.distance(from: area.center, to: start) <= radius + 805 {
+                    return current == start ? nil : start
                 }
-                return area.center
+                return MovementGeodesy.distance(from: area.center, to: current) > radius ? area.center : nil
             case let .park(paths):
                 guard let origin = ParkStreetGraph.startPoint(in: paths) else {
                     throw ParrotError(code: "wander_no_park_paths", message: "This Park Wander needs a usable path.")
@@ -39,7 +38,7 @@ extension AssistantSetup {
             }
             if polygon.contains(plane.local(current)) { return nil }
             return plane.coordinate(polygon.poleOfInaccessibility())
-        case .teleport, .route:
+        case .teleport, .route, .travel, .stay:
             return nil
         }
     }

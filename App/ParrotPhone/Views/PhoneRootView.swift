@@ -71,7 +71,6 @@ struct PhoneRootView: View {
     @State private var restoreCommandPending = false
     @State private var restoreFallback: (restoredAt: Date, coordinate: Coordinate?)?
     @State private var assistant = GeminiConversation()
-    @State private var assistantSearchCenter = Self.initialCenter
     @State private var searchShowingResults = false
     @State private var searchReset = 0
     @State private var modal: Modal?
@@ -416,8 +415,6 @@ struct PhoneRootView: View {
                      coveredBottom: collapsedCoverage)
                 .onMapCameraChange { context in
                     guard mapWidth > 0, context.camera.distance > 0, context.rect.width > 0 else { return }
-                    assistantSearchCenter = Coordinate(latitude: context.camera.centerCoordinate.latitude,
-                                                       longitude: context.camera.centerCoordinate.longitude)
                     mapCameraDistance = context.camera.distance
                     let metersPerMapPoint = MKMetersPerMapPointAtLatitude(context.camera.centerCoordinate.latitude)
                     mapScalePerCameraMeter = context.rect.width * metersPerMapPoint / (mapWidth * context.camera.distance)
@@ -821,7 +818,7 @@ struct PhoneRootView: View {
 
     private var assistantApp: PhoneAssistantApp {
         PhoneAssistantApp(session: session, places: places, library: library,
-                          center: assistantSearchCenter, prepareDraft: prepareAssistantDraft)
+                          prepareDraft: prepareAssistantDraft)
     }
 
     private func assistantBar(_ height: CGFloat) -> GeminiAskBar {
@@ -874,6 +871,8 @@ struct PhoneRootView: View {
             if let message = library.loadMessage { throw AssistantToolError(message) }
             tab = .house
             if let first = area.outline.first { center(on: first, distance: 600) }
+        case .travel, .stay:
+            throw AssistantToolError("Review and start this step from the plan.")
         }
         searchReset += 1
         expandDetails()

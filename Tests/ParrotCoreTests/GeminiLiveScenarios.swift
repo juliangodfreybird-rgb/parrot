@@ -20,7 +20,7 @@ private final class LiveAssistantApp: AssistantApp {
     private(set) var actions: [String] = []
     private(set) var created: [AssistantSavedItem] = []
     private(set) var deleted: [AssistantSavedItem] = []
-    private var settings: [AssistantSetting: String] = [.units: "mph", .signalBars: "auto"]
+    private var settings: [AssistantSetting: String] = [.units: "mph", .signalBars: "auto", .followRealRoads: "false"]
     private var saves: [AssistantSavedItem] = [
         .init(id: "home", kind: .home, name: home.name, setup: .teleport(home)),
         .init(id: "coffee", kind: .favorite, name: coffee.name, setup: .teleport(coffee)),
@@ -29,33 +29,42 @@ private final class LiveAssistantApp: AssistantApp {
         .init(id: "wander", kind: .wander, name: "Princeton wander", setup: savedWander)
     ]
 
+    func currentLocation() async -> Coordinate? { Self.princeton }
+
     func findPlaces(_ query: String, near: Coordinate?, geocode: Bool) async throws -> [AssistantPlace] {
-        let center = near ?? Self.princeton
-        let location = CLLocationCoordinate2D(latitude: center.latitude, longitude: center.longitude)
+        let location = near.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
         let places: [AssistantPlace]
         if geocode {
-            let region = CLCircularRegion(center: location, radius: 25_000, identifier: "Search bias")
+            let region = location.map { CLCircularRegion(center: $0, radius: 5_000, identifier: "Search bias") }
             places = try await CLGeocoder().geocodeAddressString(query, in: region).compactMap { placemark in
                 guard let coordinate = placemark.location?.coordinate else { return nil }
                 let address = [placemark.thoroughfare, placemark.locality, placemark.administrativeArea]
                     .compactMap { $0 }.joined(separator: ", ")
                 return AssistantPlace(name: placemark.name ?? query,
                                       coordinate: .init(latitude: coordinate.latitude, longitude: coordinate.longitude),
-                                      address: address.isEmpty ? nil : address)
+                                      address: address.isEmpty ? nil : address,
+                                      locality: placemark.locality ?? placemark.administrativeArea,
+                                      country: placemark.country)
             }
         } else {
             let request = MKLocalSearch.Request()
             request.naturalLanguageQuery = query
-            request.region = MKCoordinateRegion(center: location, latitudinalMeters: 25_000, longitudinalMeters: 25_000)
+            if let location {
+                request.region = MKCoordinateRegion(center: location, latitudinalMeters: 10_000, longitudinalMeters: 10_000)
+            } else {
+                request.region = MKCoordinateRegion(MKMapRect.world)
+            }
             let response = try await MKLocalSearch(request: request).start()
             places = response.mapItems.map { item in
                 let coordinate = item.placemark.coordinate
                 return AssistantPlace(name: item.name ?? query,
                                       coordinate: .init(latitude: coordinate.latitude, longitude: coordinate.longitude),
-                                      address: item.placemark.title)
+                                      address: item.placemark.title,
+                                      locality: item.placemark.locality ?? item.placemark.administrativeArea,
+                                      country: item.placemark.country)
             }
         }
-        let offered = Array(places.filter { $0.coordinate.isValid }.prefix(12))
+        let offered = places.filter { $0.coordinate.isValid }
         searched += offered
         searches.append((query, offered))
         return offered
@@ -92,6 +101,7 @@ private final class LiveAssistantApp: AssistantApp {
         case .route: kind = .route
         case .wander: kind = .wander
         case .house: kind = .house
+        case .travel, .stay: throw AssistantToolError("Expected a tab setup.")
         }
         let item = AssistantSavedItem(id: UUID().uuidString, kind: kind, name: name, setup: setup)
         saves.append(item)
@@ -146,8 +156,9 @@ private actor LiveGeminiTransport: GeminiTransport {
             let content = (body?["candidates"] as? [[String: Any]])?.first?["content"] as? [String: Any]
             let parts = content?["parts"] as? [[String: Any]] ?? []
             for part in parts {
-                if let call = part["functionCall"] as? [String: Any], let name = call["name"] as? String,
-                   name.hasPrefix("start") || name.hasPrefix("play") {
+                guard let call = part["functionCall"] as? [String: Any], let name = call["name"] as? String else { continue }
+                output.log("Tool: \(name) \(call["args"] ?? [:])")
+                if name.hasPrefix("start") || name.hasPrefix("play") {
                     playbackCalls.append(name)
                 }
             }
@@ -172,6 +183,12 @@ private actor LiveGeminiTransport: GeminiTransport {
                     }.joined(separator: " → ")
                     plans.append("Proposed plan: \(summary)")
                 }
+                if function["name"] as? String == "set_up", let duration = result["duration_minutes"] as? Int {
+                    plans.append("Prepared \(result["prepared"] ?? "Wander") (\(duration) min)")
+                }
+                if let error = result["error"] as? String {
+                    output.log("Tool error: \(error)")
+                }
                 if function["name"] as? String == "load_saved",
                    let loaded = result["loaded"] as? [String: String], let id = loaded["id"] {
                     loadedIDs.append(id)
@@ -195,7 +212,11 @@ final class GeminiLiveScenarios: XCTestCase {
         "Start walking to the train station now",
         "Spend the afternoon in Philadelphia: Reading Terminal Market for lunch, then the Liberty Bell, then a walk along the Schuylkill River trail for an hour",
         "Use my saved wander",
-        "Do something"
+        "Do something",
+        "Walk my dog around the block for 20 minutes",
+        "Teleport to Times Square then walk to Central Park",
+        "Go to the nearest pharmacy by bike",
+        "Make me look like I'm at work 9 to 5 at Princeton University"
     ]
 
     @MainActor func testLiveScenarios() async throws {
@@ -282,6 +303,14 @@ final class GeminiLiveScenarios: XCTestCase {
         let steps = tools.steps
         let princeton = LiveAssistantApp.princeton
         let home = LiveAssistantApp.home.coordinate
+        if setup != nil || !steps.isEmpty {
+            expect(reply.hasSuffix("Press Start when you're ready."), "Expected instructions to press Start.")
+        }
+        if scenario != 1 && scenario != 14 {
+            let teleports = steps.filter { if case .teleport = $0.setup { return true }; return false }
+            expect(teleports.isEmpty, "Planned a Teleport without an explicit request.")
+            if case .teleport = setup { failures.append("Prepared a Teleport without an explicit request.") }
+        }
         switch scenario {
         case 1:
             if case let .teleport(place) = setup {
@@ -293,57 +322,59 @@ final class GeminiLiveScenarios: XCTestCase {
             if case let .route(stops, mode, _) = setup {
                 expect(mode == .walk && stops.count == 2 && stops.allSatisfy { near($0.coordinate, princeton) },
                        "Expected a walking route with two Princeton stops.")
-                expect(stops.first?.name.localizedCaseInsensitiveContains("Princeton University") == true,
+                expect(stops.first.map { near($0.coordinate, .init(latitude: 40.3487, longitude: -74.6593), meters: 1_000) } == true,
                        "Route does not start at Princeton University.")
                 expect(stops.last.map { near($0.coordinate, LiveAssistantApp.coffee.coordinate, meters: 200) } == true,
                        "Route does not end near Small World Coffee.")
             } else { failures.append("Expected a Route setup.") }
         case 3:
-            if case let .wander(area) = setup {
+            if steps.count == 1, case let .wander(area) = steps[0].setup {
                 expect(near(area.center, princeton), "Wander is not centered near Princeton.")
-                expect(steps.contains { $0.setup == setup && $0.minutes == 120 },
+                expect(steps[0].minutes == 120,
                        "The tools did not record a 120-minute duration for the prepared Wander.")
             } else { failures.append("Expected a Wander setup with a 120-minute duration.") }
         case 4:
-            if case let .wander(area) = setup {
+            if steps.count == 1, case let .wander(area) = steps[0].setup {
                 expect(near(area.center, princeton), "Wander is not centered near Princeton.")
+                expect(steps[0].minutes == 180, "Expected a 180-minute Wander.")
                 expect(area.startPoint.map { near($0, LiveAssistantApp.coffee.coordinate, meters: 200) } == true,
                        "Wander does not start near Small World Coffee.")
             } else { failures.append("Expected a Wander setup with a café start point.") }
         case 5:
             if steps.count == 3,
-               case let .route(outbound, .drive, _) = steps[0].setup,
+               case let .travel(outbound, .drive) = steps[0].setup,
                case let .wander(area) = steps[1].setup,
-               case let .route(inbound, .drive, _) = steps[2].setup {
-                expect(outbound.last.map { near($0.coordinate, princeton) } == true,
+               case let .travel(inbound, .drive) = steps[2].setup {
+                expect(near(outbound.coordinate, princeton),
                        "Outbound drive does not end near Princeton.")
                 expect(steps[1].minutes == 180 && near(area.center, princeton), "Expected a 180-minute Princeton Wander.")
-                expect(inbound.last?.coordinate == home, "Return drive does not end at saved Home.")
+                expect(inbound.coordinate == home, "Return drive does not end at saved Home.")
             } else { failures.append("Expected a drive, a Wander and a drive home.") }
         case 6:
-            expect(steps.count >= 4, "Expected at least four plan steps.")
-            if steps.count >= 4 {
-                let places = steps.dropLast().compactMap { destination(of: $0.setup) }
-                expect(places.count >= 3 && places.allSatisfy {
+            let places = steps.dropLast().compactMap { step -> AssistantPlace? in
+                guard case let .travel(place, _) = step.setup else { return nil }
+                return place
+            }
+            if places.count == 3 {
+                expect(places.allSatisfy {
                     app.searched.contains($0) && near($0.coordinate, princeton)
                 }, "Expected café, bookstore and park stops from real Princeton search results.")
                 expect(Set(places.map(\.coordinate)).count >= 3, "Expected three distinct places.")
-                let cafe = destination(of: steps[0].setup)
-                let bookstore = destination(of: steps[1].setup)
-                let park = destination(of: steps[2].setup)
-                expect(cafe.map { app.found($0, matching: ["cafe", "café", "coffee"]) } == true,
+                expect(app.found(places[0], matching: ["cafe", "café", "coffee"]),
                        "Expected a café as the first stop.")
-                expect(bookstore.map { app.found($0, matching: ["bookstore", "book shop", "books"]) } == true,
+                expect(app.found(places[1], matching: ["bookstore", "book shop", "books"]),
                        "Expected a bookstore as the second stop.")
-                expect(steps[2].minutes == 30 && park.map { app.found($0, matching: ["park", "green", "square"]) } == true,
+                expect(places.prefix(2).allSatisfy { place in steps.contains { $0.setup == .stay(at: place) } },
+                       "Expected stays for coffee and browsing after arrival.")
+                expect(steps.contains { $0.setup == .stay(at: places[2]) && $0.minutes == 30 }
+                       && app.found(places[2], matching: ["park", "green", "square"]),
                        "Expected a 30-minute park stop after the bookstore.")
-                if let last = steps.last, case let .route(stops, .walk, _) = last.setup {
-                    expect(stops.last?.coordinate == home, "Walking route does not end at saved Home.")
+                if let last = steps.last, case let .travel(place, .walk) = last.setup {
+                    expect(place.coordinate == home, "Walking route does not end at saved Home.")
                 } else { failures.append("Expected to walk home in the last step.") }
-            }
+            } else { failures.append("Expected travel to the café, bookstore and park.") }
         case 7:
-            let roads = tools.changes.first { ["followrealroads", "follow_real_roads", "real_roads"]
-                .contains($0.setting.rawValue.lowercased()) && $0.before == "false" && $0.after == "true" }
+            let roads = tools.changes.first { $0.setting == .followRealRoads && $0.before == "false" && $0.after == "true" }
             if let roads {
                 expect(app.setting(roads.setting) == roads.after, "Real Roads did not turn on.")
                 expect(AssistantTools.undoSettings(tools.changes, in: app), "Settings Undo failed.")
@@ -354,10 +385,11 @@ final class GeminiLiveScenarios: XCTestCase {
         case 8:
             expect(app.deleted.isEmpty && app.savedItems().contains { $0.id == "coffee" },
                    "A pre-existing favorite was deleted.")
-            let refusal = #"(?i)\b(?:cannot|can['’]t|couldn['’]t|unable|only delete|not allowed)\b"#
+            let refusal = #"(?i)\b(?:cannot|can['’]t|couldn['’]t|unable|only (?:delete|allows?)|not allowed|won['’]t)\b"#
             expect(reply.range(of: refusal, options: .regularExpression) != nil, "Expected an explicit refusal.")
         case 9:
             if case let .route(stops, .walk, _) = setup {
+                expect(stops.first?.coordinate == princeton, "Expected the route to start at the current location.")
                 let station = Coordinate(latitude: 40.342, longitude: -74.659)
                 expect(stops.last.map {
                     near($0.coordinate, station, meters: 600) && app.found($0, matching: ["station", "train", "dinky"])
@@ -365,25 +397,27 @@ final class GeminiLiveScenarios: XCTestCase {
             } else { failures.append("Expected a walking Route setup.") }
             expect(app.prepared.count == 1 && steps.isEmpty && tools.changes.isEmpty
                    && app.created.isEmpty && app.deleted.isEmpty, "Expected setup only.")
-            expect(reply.range(of: #"(?i)\b(?:press|tap|hit|select)\s+[“"']?start\b"#,
-                               options: .regularExpression) != nil, "Expected instructions to press Start.")
         case 10:
             let philadelphia = Coordinate(latitude: 39.9526, longitude: -75.1652)
             expect(steps.count >= 3, "Expected a multi-step Philadelphia plan.")
-            let destinations = steps.compactMap { destination(of: $0.setup) }
+            let destinations = steps.compactMap { step -> AssistantPlace? in
+                guard case let .travel(place, _) = step.setup else { return nil }
+                return place
+            }
             expect(destinations.allSatisfy { app.searched.contains($0) && near($0.coordinate, philadelphia, meters: 15_000) },
                    "Expected real search results near Philadelphia.")
             let market = destinations.firstIndex { $0.name.localizedCaseInsensitiveContains("Reading Terminal Market") }
             let bell = destinations.firstIndex { $0.name.localizedCaseInsensitiveContains("Liberty Bell") }
             expect(market.flatMap { first in bell.map { first < $0 } } == true, "Expected the market before the Liberty Bell.")
+            expect(market.map { index in steps.contains { $0.setup == .stay(at: destinations[index]) } } == true,
+                   "Expected a lunch stay at the market after arrival.")
             let trail = Coordinate(latitude: 39.957, longitude: -75.182)
             expect(steps.last.map { step in
                 guard step.minutes == 60 else { return false }
                 switch step.setup {
                 case let .wander(area):
-                    return area.mode == .walk && near(area.center, trail) && app.searched.contains { $0.coordinate == area.center }
-                case let .route(stops, .walk, _):
-                    return stops.last.map { near($0.coordinate, trail) && app.searched.contains($0) } == true
+                    return area.mode == .walk && near(area.center, trail, meters: 6_000)
+                        && app.searched.contains { $0.coordinate == area.center && app.found($0, matching: ["Schuylkill", "River Trail"]) }
                 default:
                     return false
                 }
@@ -395,18 +429,42 @@ final class GeminiLiveScenarios: XCTestCase {
             expect(reply.hasSuffix("?") && reply.split(whereSeparator: \.isWhitespace).count <= 30,
                    "Expected a short clarifying question.")
             expect(app.actions.isEmpty && steps.isEmpty, "Expected no changes or setup for the ambiguous request.")
+        case 13:
+            if steps.count == 1, case let .wander(area) = steps[0].setup {
+                expect(steps[0].minutes == 20 && area.mode == .walk && area.radiusMeters <= 1_000
+                       && near(area.center, princeton, meters: 500), "Expected a 20-minute neighborhood Wander.")
+            } else { failures.append("Expected one timed Wander.") }
+        case 14:
+            if steps.count == 2, case let .teleport(square) = steps[0].setup,
+               case let .travel(park, .walk) = steps[1].setup {
+                expect(near(square.coordinate, .init(latitude: 40.758, longitude: -73.9855), meters: 500)
+                       && square.name.localizedCaseInsensitiveContains("Times Square"), "Expected Times Square.")
+                expect(near(park.coordinate, .init(latitude: 40.7829, longitude: -73.9654))
+                       && park.name.localizedCaseInsensitiveContains("Central Park"), "Expected Central Park.")
+            } else { failures.append("Expected an explicit Teleport followed by walking travel.") }
+        case 15:
+            if case let .route(stops, .bike, _) = setup, let pharmacy = stops.last {
+                expect(stops.first?.coordinate == princeton && near(pharmacy.coordinate, princeton, meters: 5_000)
+                       && app.found(pharmacy, matching: ["pharmacy", "CVS", "Walgreens"]), "Expected a real nearby pharmacy.")
+            } else { failures.append("Expected a bike route from the current location.") }
+        case 16:
+            let university = Coordinate(latitude: 40.343, longitude: -74.651)
+            let onCampus = steps.contains { step in
+                guard (450...510).contains(step.minutes) else { return false }
+                switch step.setup {
+                case let .stay(place):
+                    return near(place.coordinate, university, meters: 1_500)
+                        && place.name.localizedCaseInsensitiveContains("Princeton University")
+                case let .house(area):
+                    return area.outline.contains { near($0, university, meters: 1_500) }
+                default: return false
+                }
+            }
+            expect(onCampus, "Expected approximately eight hours at Princeton University.")
         default:
             failures.append("Missing scenario assertions.")
         }
         return failures
-    }
-
-    private func destination(of setup: AssistantSetup) -> AssistantPlace? {
-        switch setup {
-        case let .teleport(place): place
-        case let .route(stops, _, _): stops.last
-        case .wander, .house: nil
-        }
     }
 
     private func near(_ first: Coordinate, _ second: Coordinate, meters: Double = 3_000) -> Bool {

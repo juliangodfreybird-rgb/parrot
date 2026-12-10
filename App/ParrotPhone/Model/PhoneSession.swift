@@ -1101,11 +1101,8 @@ extension PhoneSession {
               !isLocationUncertain else {
             throw AssistantToolError("Wait until the iPhone is connected and location changes have finished.")
         }
-        if settings.realRoadsChoice == nil, steps.contains(where: {
-            if case .route = $0.setup { return true }
-            return false
-        }) {
-            throw AssistantToolError("Choose a road preference in Route, then tap Start again.")
+        if settings.realRoadsChoice == nil, steps.contains(where: { $0.setup.endsOnArrival }) {
+            throw AssistantToolError("Choose whether to use real roads in Settings, then tap Start again.")
         }
         resetJoystick()
         message = nil
@@ -1147,6 +1144,23 @@ extension PhoneSession {
                 }
                 try checkAssistantStep(id)
                 guard wrote else { throw AssistantToolError(message ?? "Parrot couldn’t move to that place.") }
+                if step.minutes > 0 { try await holdAssistantStep(minutes: step.minutes, id: id) }
+
+            case let .travel(place, mode):
+                let origin = try await assistantOrigin(id)
+                try await playAssistantRoute(mode: mode, waypoints: [origin, place.coordinate], movement: movement, id: id)
+
+            case let .stay(place):
+                guard try await assistantOrigin(id) == place.coordinate else {
+                    throw AssistantToolError("Reach \(place.name) before starting this stay.")
+                }
+                if !isFaking {
+                    // The preceding travel was already at its destination. Hold the confirmed fix.
+                    try await withCommand {
+                        try checkAssistantStep(id)
+                        _ = try await service.setLocation(place.coordinate, udid: PhoneLocationService.udid)
+                    }
+                }
                 try await holdAssistantStep(minutes: step.minutes, id: id)
 
             case let .route(stops, mode, speedPercent):
@@ -1219,7 +1233,16 @@ extension PhoneSession {
 
     private func assistantOrigin(_ id: UUID) async throws -> Coordinate {
         try checkAssistantStep(id)
-        if let current { return current }
+        let location = await assistantLocation()
+        try checkAssistantStep(id)
+        guard let location else {
+            throw AssistantToolError("Parrot couldn’t find your current location. Allow location access or start with a Teleport step.")
+        }
+        return location
+    }
+
+    func assistantLocation() async -> Coordinate? {
+        if let current, current.isValid, !isLocationUncertain { return current }
         let restoredAt = realLocationRestoredAt
         let cached = CurrentLocationChoice.cachedFix(
             map: lastRealFix, manager: startSpots.coreLocation?.cachedRealFix(restoredAt: restoredAt),
@@ -1227,10 +1250,9 @@ extension PhoneSession {
         )
         if let cached, cached.isRecent() { return cached.coordinate }
         let real = await startSpots.freshLocation()
-        try checkAssistantStep(id)
         guard let coordinate = real, coordinate.isValid,
               coordinate != lastSimulatedLocationBeforeRestore else {
-            throw AssistantToolError("Parrot couldn’t find your current location. Allow location access or start with a Teleport step.")
+            return nil
         }
         return coordinate
     }

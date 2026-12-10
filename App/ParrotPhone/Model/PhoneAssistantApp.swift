@@ -8,7 +8,6 @@ struct PhoneAssistantApp: AssistantApp {
     let session: PhoneSession
     let places: PlacesStore
     let library: LibraryModel
-    let center: Coordinate
     let prepareDraft: (AssistantSetup) throws -> Void
 
     var canMakeChanges: Bool {
@@ -22,34 +21,46 @@ struct PhoneAssistantApp: AssistantApp {
             && session.goHomePhase == .idle && session.magnitude == 0 && session.actualSpeed == 0
     }
 
+    func currentLocation() async -> Coordinate? { await session.assistantLocation() }
+
     func findPlaces(_ query: String, near: Coordinate?, geocode: Bool) async throws -> [AssistantPlace] {
-        let anchor = near ?? center
         let radius = 5_000.0
         if geocode {
-            let region = CLCircularRegion(center: anchor.mapCoordinate, radius: radius, identifier: "Gemini geocode")
+            let region = near.map {
+                CLCircularRegion(center: $0.mapCoordinate, radius: radius, identifier: "Gemini geocode")
+            }
             let found = try await CLGeocoder().geocodeAddressString(query, in: region)
-            return found.prefix(8).compactMap { item in
+            return found.compactMap { item in
                 guard let name = item.name ?? item.locality, let point = item.location?.coordinate else { return nil }
-                return AssistantPlace(name: name, coordinate: Coordinate(latitude: point.latitude, longitude: point.longitude))
+                return AssistantPlace(name: name, coordinate: Coordinate(latitude: point.latitude, longitude: point.longitude),
+                                      locality: item.locality ?? item.administrativeArea, country: item.country)
             }
         }
 
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
-        request.region = MKCoordinateRegion(center: anchor.mapCoordinate,
-                                            latitudinalMeters: radius * 2, longitudinalMeters: radius * 2)
-        let cached = await session.townCache.assistantPlaces(matching: query, near: anchor, radius: radius)
+        let cached: [AssistantPlace]
+        if let near {
+            request.region = MKCoordinateRegion(center: near.mapCoordinate,
+                                                latitudinalMeters: radius * 2, longitudinalMeters: radius * 2)
+            cached = await session.townCache.assistantPlaces(matching: query, near: near, radius: radius)
+        } else {
+            request.region = MKCoordinateRegion(MKMapRect.world)
+            cached = []
+        }
         try Task.checkCancellation()
         do {
             let response = try await MKLocalSearch(request: request).start()
-            let live: [AssistantPlace] = response.mapItems.prefix(8).compactMap { item in
+            let live: [AssistantPlace] = response.mapItems.compactMap { item in
                 guard let name = item.name, !name.isEmpty else { return nil }
                 let point = item.placemark.coordinate
                 return AssistantPlace(name: name, coordinate: Coordinate(latitude: point.latitude, longitude: point.longitude),
-                                      address: item.placemark.title)
+                                      address: item.placemark.title,
+                                      locality: item.placemark.locality ?? item.placemark.administrativeArea,
+                                      country: item.placemark.country)
             }
-            return cached + live.filter { place in
-                !cached.contains { local in
+            return live + cached.filter { local in
+                !live.contains { place in
                     local.name.compare(place.name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
                         && local.coordinate.distance(to: place.coordinate) < 40
                 }
@@ -71,6 +82,7 @@ struct PhoneAssistantApp: AssistantApp {
         switch setting {
         case .units: session.settings.unit == .mph ? "mph" : "kmh"
         case .signalBars: session.settings.manualBars == 0 ? "auto" : String(session.settings.manualBars)
+        case .followRealRoads: session.settings.realRoadsChoice.map { String($0) } ?? "unset"
         }
     }
 
@@ -78,6 +90,12 @@ struct PhoneAssistantApp: AssistantApp {
         switch setting {
         case .units: session.settings.unit = value == "mph" ? .mph : .kmh
         case .signalBars: session.settings.manualBars = Int(value) ?? 0
+        case .followRealRoads:
+            if let choice = Bool(value) {
+                session.settings.followRealRoads = choice
+            } else if value == "unset" {
+                session.settings.resetRealRoadsChoice()
+            }
         }
     }
 
@@ -105,6 +123,7 @@ struct PhoneAssistantApp: AssistantApp {
         case let .route(stops, mode, _): content = .route(mode: mode, waypoints: stops.map(\.coordinate))
         case let .wander(area): content = .wander(area)
         case let .house(area): content = .house(area)
+        case .travel, .stay: throw AssistantToolError("Save a Route or another tab setup.")
         }
         let item = library.add(name: name, content: content)
         guard library.items.contains(item) else { throw AssistantToolError("Couldn’t save the item.") }

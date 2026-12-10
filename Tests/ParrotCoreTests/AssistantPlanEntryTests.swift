@@ -7,9 +7,15 @@ final class AssistantPlanEntryTests: XCTestCase {
 
     func testTownConnectsOnlyIfOutsideTheCircle() throws {
         let start = MovementGeodesy.destination(from: center, bearing: 90, distance: 10)
-        let setup = AssistantSetup.wander(WanderArea(center: center, radiusMeters: 50, startPoint: start))
+        let setup = AssistantSetup.wander(WanderArea(center: center, radiusMeters: 50))
         XCTAssertNil(try setup.ambientEntry(from: center))
-        XCTAssertEqual(try setup.ambientEntry(from: MovementGeodesy.destination(from: center, bearing: 0, distance: 60)), start)
+        let outside = MovementGeodesy.destination(from: center, bearing: 0, distance: 60)
+        XCTAssertEqual(try setup.ambientEntry(from: outside), center)
+
+        let withStart = AssistantSetup.wander(WanderArea(center: center, radiusMeters: 50, startPoint: start))
+        XCTAssertEqual(try withStart.ambientEntry(from: outside), start)
+        XCTAssertEqual(try withStart.ambientEntry(from: center), start)
+        XCTAssertNil(try withStart.ambientEntry(from: start))
     }
 
     func testParkConnectsToNearestDrawnPath() throws {

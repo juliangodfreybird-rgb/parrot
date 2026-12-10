@@ -6,12 +6,15 @@ import XCTest
 private actor ScriptedGemini: GeminiTransport {
     private let replies: [(String, Int)]
     private let timeouts: Set<Int>
+    private let transform: @Sendable (String, URLRequest) throws -> String
     private var nextReply = 0
     private(set) var requests: [URLRequest] = []
 
-    init(_ replies: [(String, Int)], timeouts: Set<Int> = []) {
+    init(_ replies: [(String, Int)], timeouts: Set<Int> = [],
+         transform: @escaping @Sendable (String, URLRequest) throws -> String = { body, _ in body }) {
         self.replies = replies
         self.timeouts = timeouts
+        self.transform = transform
     }
 
     func send(_ request: URLRequest) async throws -> (Data, Int) {
@@ -21,7 +24,7 @@ private actor ScriptedGemini: GeminiTransport {
         guard replies.indices.contains(nextReply) else { throw URLError(.badServerResponse) }
         let (body, status) = replies[nextReply]
         nextReply += 1
-        return (Data(body.utf8), status)
+        return (Data(try transform(body, request).utf8), status)
     }
 }
 
@@ -48,9 +51,16 @@ private final class AssistantAppStub: AssistantApp {
     var prepared: [AssistantSetup] = []
     var saves: [AssistantSavedItem] = []
     var deletions: [String] = []
-    var settings: [AssistantSetting: String] = [.units: "mph", .signalBars: "auto"]
+    var settings: [AssistantSetting: String] = [.units: "mph", .signalBars: "auto", .followRealRoads: "unset"]
+    var location: Coordinate? = .init(latitude: 47.61, longitude: -122.32)
+    var searches: [(query: String, near: Coordinate?, geocode: Bool)] = []
+    var searchResults: ((String, Coordinate?, Bool) throws -> [AssistantPlace])?
 
-    func findPlaces(_ query: String, near: Coordinate?, geocode: Bool) async throws -> [AssistantPlace] { [cafe] }
+    func currentLocation() async -> Coordinate? { location }
+    func findPlaces(_ query: String, near: Coordinate?, geocode: Bool) async throws -> [AssistantPlace] {
+        searches.append((query, near, geocode))
+        return try searchResults?(query, near, geocode) ?? [cafe]
+    }
     func houseOutline(at coordinate: Coordinate) async -> [Coordinate] { [] }
     func prepare(_ setup: AssistantSetup) throws { prepared.append(setup) }
     func setting(_ setting: AssistantSetting) -> String { settings[setting, default: ""] }
@@ -504,8 +514,8 @@ final class GeminiAssistantTests: XCTestCase {
         XCTAssertEqual(place["opening_hours"] as? String, app.cafe.openingHours)
     }
 
-    @MainActor func testLoopStopsAfterEightToolRounds() async throws {
-        let transport = ScriptedGemini(Array(repeating: (Self.settingsCall, 200), count: 9))
+    @MainActor func testLoopStopsAfterSixteenToolRounds() async throws {
+        let transport = ScriptedGemini(Array(repeating: (Self.settingsCall, 200), count: 17))
         do {
             _ = try await GeminiTestClock().client(transport).ask(
                 "Read settings", key: "secret-key", model: GeminiClient.fallbackModel, tools: AssistantTools(app: AssistantAppStub())
@@ -515,7 +525,12 @@ final class GeminiAssistantTests: XCTestCase {
             XCTAssertEqual(error as? GeminiError, .toolLimit)
         }
         let count = await transport.requests.count
-        XCTAssertEqual(count, 9)
+        XCTAssertEqual(count, 17)
+        let succeeds = ScriptedGemini(Array(repeating: (Self.settingsCall, 200), count: 16) + [(Self.answer, 200)])
+        let reply = try await GeminiTestClock().client(succeeds).ask(
+            "Read settings", key: "secret-key", model: GeminiClient.fallbackModel, tools: AssistantTools(app: AssistantAppStub())
+        )
+        XCTAssertEqual(reply, "I found a cafe.")
     }
 
     @MainActor func testRejectsStartAndInventedPlacesAndForgetsIDsAcrossRequests() async throws {
@@ -575,7 +590,7 @@ final class GeminiAssistantTests: XCTestCase {
     @MainActor func testSettingsAllowListAndUndoAndPlaybackGuard() async throws {
         let app = AssistantAppStub()
         let tools = AssistantTools(app: app)
-        for restricted in ["assistantEnabled", "api_key", "vpn", "pairing", "followRealRoads"] {
+        for restricted in ["assistantEnabled", "api_key", "vpn", "pairing"] {
             let result = await tools.call("change_setting", arguments: ["setting": restricted, "value": "true"])
             XCTAssertNotNil(result["error"])
         }
@@ -600,22 +615,28 @@ final class GeminiAssistantTests: XCTestCase {
 
         app.canMakeChanges = true
         XCTAssertTrue(AssistantTools.undoSettings(tools.changes, in: app))
-        XCTAssertEqual(app.settings, [.units: "mph", .signalBars: "auto"])
+        XCTAssertEqual(app.settings, [.units: "mph", .signalBars: "auto", .followRealRoads: "unset"])
     }
 
     @MainActor func testPlanValidatesEveryStepAndDoesNotPrepareOrStart() async throws {
         let app = AssistantAppStub()
         let tools = AssistantTools(app: app)
         let id = try await lookup(tools)
-        let first: [String: Any] = ["kind": "teleport", "place_id": id, "minutes": 5]
-        let invalid: [String: Any] = ["kind": "wander", "place_id": "fabricated", "minutes": 20]
+        let first: [String: Any] = ["kind": "travel", "to": id, "mode": "drive"]
+        let invalid: [String: Any] = ["kind": "wander", "center": "fabricated", "minutes": 20]
         let failure = await tools.call("propose_plan", arguments: ["steps": [first, invalid]])
         XCTAssertNotNil(failure["error"])
         XCTAssertTrue(tools.steps.isEmpty)
-        let second: [String: Any] = ["kind": "wander", "place_id": id, "minutes": 20]
+        let second: [String: Any] = ["kind": "wander", "center": id, "minutes": 20]
         let success = await tools.call("propose_plan", arguments: ["steps": [first, second]])
         XCTAssertNil(success["error"])
-        XCTAssertEqual(tools.steps.map(\.minutes), [5, 20])
+        XCTAssertEqual(tools.steps.map(\.minutes), [0, 20])
+        XCTAssertEqual(tools.steps.first?.setup, .travel(to: app.cafe, mode: .drive))
+        let unconnected = await tools.call("propose_plan", arguments: [
+            "steps": [["kind": "stay", "at": id, "minutes": 30]]
+        ])
+        XCTAssertNotNil(unconnected["error"])
+        XCTAssertEqual(tools.steps.map(\.minutes), [0, 20])
         XCTAssertTrue(app.prepared.isEmpty)
     }
 
@@ -623,7 +644,7 @@ final class GeminiAssistantTests: XCTestCase {
         let tools = AssistantTools(app: AssistantAppStub())
         let id = try await lookup(tools)
         func step(_ minutes: Any) -> [String: Any] {
-            ["kind": "teleport", "place_id": id, "minutes": minutes]
+            ["kind": "wander", "center": id, "minutes": minutes]
         }
 
         let valid = await tools.call("propose_plan", arguments: ["steps": [step(720), step(239), step(1)]])
@@ -632,11 +653,226 @@ final class GeminiAssistantTests: XCTestCase {
 
         for invalid: [[String: Any]] in [
             [step(0), step(1)], [step(721), step(1)], [step(1.5), step(1)],
-            [step(true), step(1)], [step(720), step(241)], [step(1), ["kind": "teleport", "place_id": id]]
+            [step(true), step(1)], [step(720), step(241)], [step(1), ["kind": "wander", "center": id]]
         ] {
             let rejected = await tools.call("propose_plan", arguments: ["steps": invalid])
             XCTAssertNotNil(rejected["error"])
             XCTAssertEqual(tools.steps.map(\.minutes), [720, 239, 1])
+        }
+    }
+
+    @MainActor func testPlaceSearchOffersGlobalAndLocalLandmarksAndBatchesRegionQueries() async throws {
+        let app = AssistantAppStub()
+        let paris = AssistantPlace(name: "Paris", coordinate: .init(latitude: 48.85, longitude: 2.35))
+        let tower = AssistantPlace(name: "Eiffel Tower", coordinate: .init(latitude: 48.8584, longitude: 2.2945),
+                                   locality: "Paris", country: "France")
+        let localTower = AssistantPlace(name: "Local Eiffel Tower", coordinate: app.cafe.coordinate,
+                                        locality: "Seattle", country: "United States")
+        let fillers = (1...8).map {
+            AssistantPlace(name: "Match \($0)", coordinate: .init(latitude: 48.85, longitude: Double($0)))
+        }
+        app.searchResults = { query, anchor, geocode in
+            if query == "Paris, France", anchor == nil, geocode { return [paris] }
+            if anchor == paris.coordinate { return [tower] }
+            return anchor == nil ? [tower] + fillers : [localTower]
+        }
+        let transport = try toolScript([
+            [("search_places", ["queries": ["Eiffel Tower", "Cafe"]])],
+            [("geocode", ["query": "Eiffel Tower", "near": "Paris, France"])],
+            [("search_places", ["queries": ["Eiffel Tower", "Cafe"], "near": "Paris, France"])],
+            [("set_up", ["kind": "teleport", "place_id": "@Eiffel Tower@"])]
+        ])
+        let reply = try await ask("Teleport me to the Eiffel Tower", app: app, transport: transport)
+        XCTAssertEqual(app.prepared, [.teleport(tower)])
+        XCTAssertTrue(reply.hasSuffix("Press Start when you're ready."))
+        XCTAssertEqual(app.searches.map(\.query), [
+            "Eiffel Tower", "Eiffel Tower", "Cafe", "Cafe", "Paris, France", "Eiffel Tower",
+            "Paris, France", "Eiffel Tower", "Cafe"
+        ])
+        XCTAssertEqual(app.searches.map(\.near), [
+            nil, app.location, nil, app.location, nil, paris.coordinate, nil, paris.coordinate, paris.coordinate
+        ])
+        XCTAssertEqual(app.searches.map(\.geocode), [false, false, false, false, true, true, true, false, false])
+        let requests = await transport.requests
+        let results = try XCTUnwrap(Self.toolResults(in: requests[1]).first?["results"] as? [[String: Any]])
+        let candidates = try XCTUnwrap(results.first?["places"] as? [[String: Any]])
+        XCTAssertEqual(candidates.count, 5)
+        XCTAssertEqual(candidates.first?["locality"] as? String, "Paris")
+        XCTAssertEqual(candidates.first?["country"] as? String, "France")
+        XCTAssertGreaterThan(candidates.first?["distance_meters"] as? Double ?? 0, 1_000_000)
+        XCTAssertTrue(candidates.contains { $0["name"] as? String == "Local Eiffel Tower" })
+    }
+
+    @MainActor func testTimedWanderUsesVerifiedStartAndTheSingleStepPlayer() async throws {
+        let app = AssistantAppStub()
+        let start = AssistantPlace(name: "Start Cafe", coordinate: .init(latitude: 47.612, longitude: -122.324))
+        app.saves = [.init(id: "favorite", kind: .favorite, name: start.name, setup: .teleport(start))]
+        let transport = try toolScript([
+            [("search_places", ["query": "Town center"]), ("list_saved", ["kind": "favorite"])],
+            [("get_saved", ["id": "favorite"])],
+            [("set_up", ["kind": "wander", "center": "@Cafe@", "start_place": "@Start Cafe@",
+                         "duration_minutes": 180, "radius_meters": 500])]
+        ])
+        let tools = AssistantTools(app: app)
+        _ = try await ask("Wander for 3 hours starting at Start Cafe", app: app, transport: transport, tools: tools)
+        let step = try XCTUnwrap(tools.steps.first)
+        XCTAssertEqual(tools.steps.count, 1)
+        XCTAssertEqual(step.minutes, 180)
+        guard case let .wander(area) = step.setup else { return XCTFail("Expected Wander") }
+        XCTAssertEqual(area.center, app.cafe.coordinate)
+        XCTAssertEqual(area.startPoint, start.coordinate)
+        XCTAssertTrue(app.prepared.isEmpty)
+        let badDuration = await tools.call("set_up", arguments: ["saved_id": "favorite", "duration_minutes": 20])
+        XCTAssertNotNil(badDuration["error"])
+        XCTAssertEqual(tools.steps, [step])
+
+        let dogWalk = try toolScript([
+            [("current_place", [:])],
+            [("set_up", ["kind": "wander", "center": "@Current location@", "duration_minutes": 20, "radius_meters": 300])]
+        ])
+        let dogTools = AssistantTools(app: app)
+        _ = try await ask("Walk my dog around the block for 20 minutes", app: app, transport: dogWalk, tools: dogTools)
+        XCTAssertEqual(dogTools.steps, [.init(setup: .wander(.init(center: try XCTUnwrap(app.location), radiusMeters: 300)),
+                                           minutes: 20)])
+    }
+
+    @MainActor func testSequentialPlansUseTravelStayWanderAndExplicitTeleport() async throws {
+        let app = AssistantAppStub()
+        let home = AssistantPlace(name: "Home", coordinate: try XCTUnwrap(app.location))
+        app.saves = [.init(id: "home", kind: .home, name: "My place", setup: .teleport(home))]
+        let wander = WanderArea(center: app.cafe.coordinate, radiusMeters: 500, startPoint: app.cafe.coordinate)
+        let cases: [(String, [[String: Any]], [AssistantStep])] = [
+            ("Drive to town, wander three hours, then drive home", [
+                ["kind": "travel", "to": "@Cafe@", "mode": "drive"],
+                ["kind": "wander", "center": "@Cafe@", "start_place": "@Cafe@", "duration_minutes": 180],
+                ["kind": "travel", "to": "@Home@", "mode": "drive"]
+            ], [.init(setup: .travel(to: app.cafe, mode: .drive), minutes: 0),
+                .init(setup: .wander(wander), minutes: 180),
+                .init(setup: .travel(to: home, mode: .drive), minutes: 0)]),
+            ("Work at the café 9 to 5", [
+                ["kind": "travel", "to": "@Cafe@", "mode": "walk"],
+                ["kind": "stay", "at": "@Cafe@", "minutes": 480]
+            ], [.init(setup: .travel(to: app.cafe, mode: .walk), minutes: 0),
+                .init(setup: .stay(at: app.cafe), minutes: 480)]),
+            ("Teleport to the café then walk home", [
+                ["kind": "teleport", "to": "@Cafe@"],
+                ["kind": "travel", "to": "@Home@", "mode": "walk"]
+            ], [.init(setup: .teleport(app.cafe), minutes: 0),
+                .init(setup: .travel(to: home, mode: .walk), minutes: 0)])
+        ]
+        for (prompt, steps, expected) in cases {
+            let tools = AssistantTools(app: app)
+            let transport = try toolScript([
+                [("search_places", ["queries": ["Cafe", "Home"]])],
+                [("propose_plan", ["steps": steps])]
+            ])
+            let reply = try await ask(prompt, app: app, transport: transport, tools: tools)
+            XCTAssertEqual(tools.steps, expected)
+            XCTAssertTrue(reply.hasSuffix("Press Start when you're ready."))
+        }
+        XCTAssertFalse(app.searches.contains { $0.query == "Home" })
+        XCTAssertTrue(app.prepared.isEmpty)
+    }
+
+    @MainActor func testSingleTravelPreparesARouteFromCurrentLocation() async throws {
+        let app = AssistantAppStub()
+        let origin = AssistantPlace(name: "Current location", coordinate: try XCTUnwrap(app.location))
+        for (prompt, mode) in [("Start walking to the train station now", TravelMode.walk),
+                               ("Go to the nearest pharmacy by bike", .bike), ("Drive to the cafe", .drive)] {
+            let transport = try toolScript([
+                [("search_places", ["query": "destination"])],
+                [("set_up", ["kind": "route", "to": "@Cafe@", "mode": mode.rawValue])]
+            ], reply: "Your route is ready. Tap Start to begin.")
+            let tools = AssistantTools(app: app)
+            let reply = try await ask(prompt, app: app, transport: transport, tools: tools)
+            XCTAssertEqual(reply, "Your route is ready. Press Start when you're ready.")
+            XCTAssertEqual(app.prepared.last, .route(stops: [origin, app.cafe], mode: mode, speedPercent: nil))
+            XCTAssertTrue(tools.steps.isEmpty)
+        }
+    }
+
+    @MainActor func testRealRoadsAndNewFavoriteCanBeChangedInOneToolRoundWithUndo() async throws {
+        let app = AssistantAppStub()
+        let transport = try toolScript([
+            [("search_places", ["query": "Cafe"]), ("list_settings", [:])],
+            [("change_setting", ["setting": "follow_real_roads", "value": "true"]),
+             ("create_save", ["name": "Cafe", "setup": ["kind": "teleport", "place_id": "@Cafe@"]])]
+        ], reply: "Real roads are on and Cafe is saved.")
+        let tools = AssistantTools(app: app)
+        let reply = try await ask("Turn on real roads and save Cafe as a favorite", app: app, transport: transport, tools: tools)
+        XCTAssertEqual(reply, "Real roads are on and Cafe is saved.")
+        XCTAssertEqual(app.setting(.followRealRoads), "true")
+        XCTAssertEqual(app.saves.map(\.name), ["Cafe"])
+        XCTAssertTrue(app.prepared.isEmpty)
+        XCTAssertEqual(tools.changes, [.init(setting: .followRealRoads, before: "unset", after: "true")])
+        XCTAssertTrue(AssistantTools.undoSettings(tools.changes, in: app))
+        XCTAssertEqual(app.setting(.followRealRoads), "unset")
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 3)
+        let results = try Self.toolResults(in: requests[2])
+        XCTAssertEqual(results.count, 4)
+        XCTAssertEqual(results.dropFirst(2).first?["setting"] as? String, "follow_real_roads")
+        XCTAssertNotNil(results.last?["created"])
+    }
+
+    @MainActor func testAmbiguousRequestAsksOneQuestionWithoutChanges() async throws {
+        let app = AssistantAppStub()
+        app.saves = [.init(id: "favorite", kind: .favorite, name: "Cafe", setup: .teleport(app.cafe))]
+        let transport = try toolScript([], reply: "What would you like to set up?")
+        let tools = AssistantTools(app: app)
+        let reply = try await ask("Do something", app: app, transport: transport, tools: tools)
+        XCTAssertEqual(reply, "What would you like to set up?")
+        XCTAssertTrue(app.prepared.isEmpty && app.searches.isEmpty && tools.steps.isEmpty && tools.changes.isEmpty)
+        XCTAssertEqual(app.saves.map(\.id), ["favorite"])
+        let requests = await transport.requests
+        XCTAssertEqual(requests.count, 1)
+        let body = try json(try XCTUnwrap(requests.first))
+        let instruction = try XCTUnwrap(body["systemInstruction"] as? [String: [[String: String]]])
+        let systemPrompt = try XCTUnwrap(instruction["parts"]?.first?["text"])
+        for rule in ["ask one short clarifying question and make no changes", "Never pick an unrequested saved item",
+                     "one or two short sentences", "only if explicitly requested", "Never start playback"] {
+            XCTAssertTrue(systemPrompt.contains(rule), "Missing prompt rule: \(rule)")
+        }
+    }
+
+    @MainActor private func ask(_ prompt: String, app: AssistantAppStub, transport: ScriptedGemini,
+                                tools: AssistantTools? = nil) async throws -> String {
+        try await GeminiTestClock().client(transport).ask(
+            prompt, key: "secret-key", model: GeminiClient.fallbackModel, tools: tools ?? AssistantTools(app: app)
+        )
+    }
+
+    private func toolScript(_ rounds: [[(String, [String: Any])]], reply: String = "Ready.") throws -> ScriptedGemini {
+        let turns = rounds.map { round in
+            round.map { name, args in ["functionCall": ["name": name, "args": args]] as [String: Any] }
+        } + [[["text": reply]]]
+        let replies = try turns.map { parts in
+            let data = try JSONSerialization.data(withJSONObject: ["candidates": [["content": ["role": "model", "parts": parts]]]])
+            return (String(decoding: data, as: UTF8.self), 200)
+        }
+        return ScriptedGemini(replies) { body, request in
+            var resolved = body
+            for result in try Self.toolResults(in: request) {
+                let groups = result["results"] as? [[String: Any]] ?? [result]
+                for group in groups {
+                    for place in group["places"] as? [[String: Any]] ?? [] {
+                        guard let name = place["name"] as? String, let id = place["id"] as? String else { continue }
+                        resolved = resolved.replacingOccurrences(of: "@\(name)@", with: id)
+                    }
+                }
+            }
+            return resolved
+        }
+    }
+
+    private static func toolResults(in request: URLRequest) throws -> [[String: Any]] {
+        let data = try XCTUnwrap(request.httpBody)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let contents = try XCTUnwrap(body["contents"] as? [[String: Any]])
+        return contents.flatMap { content in
+            (content["parts"] as? [[String: Any]] ?? []).compactMap { part in
+                (part["functionResponse"] as? [String: Any])?["response"] as? [String: Any]
+            }
         }
     }
 

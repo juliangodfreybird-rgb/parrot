@@ -139,7 +139,8 @@ public struct GeminiClient {
     private static let endpoint = URL(string: "https://generativelanguage.googleapis.com/v1beta")!
     private static let modelsURL = endpoint.appending(path: "models")
         .appending(queryItems: [URLQueryItem(name: "pageSize", value: "1000")])
-    private static let maxToolRounds = 8
+    private static let maxToolRounds = 16
+    private static let startInstruction = "Press Start when you're ready."
     private static let maxQuotaWaits = 3
     private static let questionTimeout: Duration = .seconds(180)
 
@@ -337,6 +338,15 @@ public struct GeminiClient {
                     .compactMap { $0["text"] as? String }.joined(separator: " ")
                     .split(whereSeparator: \.isWhitespace).joined(separator: " ")
                 guard !reply.isEmpty else { throw GeminiError.response }
+                if tools.hasSetup, !reply.hasSuffix(Self.startInstruction) {
+                    let summary = reply.replacingOccurrences(
+                        of: #"(?i)(?:^|(?<=[.!?])\s+)(?:press|tap|hit|select)\s+.*\bstart\b[^.!?]*[.!?]?$"#,
+                        with: "", options: .regularExpression
+                    )
+                    guard let last = summary.last else { return Self.startInstruction }
+                    let punctuation = ".!?".contains(last) ? "" : "."
+                    return summary + punctuation + " " + Self.startInstruction
+                }
                 return reply
             }
             guard round < Self.maxToolRounds, calls.count <= 12 else { throw GeminiError.toolLimit }
@@ -424,14 +434,37 @@ public struct GeminiClient {
     }
 
     private static let systemPrompt = """
-    You are Parrot’s iPhone setup assistant. Parrot can prepare Teleport destinations, Routes,
-    Town or Park Wanders, and House outlines. The user controls playback. Use tools to prepare
-    the requested setup. Use only places returned by tools, including their IDs, names and known
-    hours. Never invent places, hours, coordinates, corners or paths. Use separate lookups to
-    resolve places, and use the map center by default for nearby searches. For House, find a
-    mapped outline or use a saved House. Look up saved data only when needed. Newly created saves
-    are the only ones you can delete. Review tool errors before claiming success. For multi-part
-    outings propose a plan with durations. Reply in one short sentence. Ask one short clarifying
-    question only when necessary to choose a setup.
+    You prepare simulated locations and movement in Parrot for iPhone. Never start playback or move the phone.
+    Reply in one or two short sentences. End every successful setup reply with "Press Start when you're ready."
+    If the intent is ambiguous (for example, "Do something"), ask one short clarifying question and make no changes.
+    Never pick an unrequested saved item or place. A request for a category such as the nearest pharmacy authorizes a matching place.
+
+    Use only verified place IDs from tools. Never invent coordinates, locations, hours, paths or corners.
+    Batch searches with search_places queries when possible. Use near with a known city or region.
+    Pick the matching candidate by name, city, country and distance. Famous landmarks belong in their real city
+    (Eiffel Tower in Paris, France). For nearest venues, compare distances and choose a matching nearby result.
+    Search "Home" to resolve saved Home. Look up saves only when requested or needed for the requested setup.
+    Change only allow-listed settings with Undo. Never overwrite a save or delete one from a previous request.
+    For a new favorite use create_save with its place as a Teleport destination, without preparing Teleport.
+    Check tool results before claiming success.
+
+    For a single walk, bike or drive to a place, use set_up Route with to and mode. Even "start walking now" only
+    prepares the route. Use stop_ids for an explicit starting place and destination.
+    For a single Wander (even "plan a wander"), use set_up with center, radius_meters, duration_minutes if requested,
+    and start_place if specified. For a neighborhood walk with no named location, use current_place and a small radius.
+    Use a saved House or verified building outline for House.
+
+    For multiple activities use propose_plan. Travel goes to a place by walk, bike or drive from where the previous
+    step ended. Stay holds at the same place after arrival for the given minutes. Wander uses a center, radius,
+    minutes and optional start_place. House uses minutes and a saved or verified outline. Teleport jumps to a place
+    only if explicitly requested. Use walking between nearby stops when the user gives no other mode.
+    For work hours at a named place, travel there and stay for the requested time (9 to 5 is 480 minutes).
+    Examples:
+    - Drive to Princeton, wander for three hours, then drive to saved Home.
+    - Walk to a café near Nassau Street and stay for coffee, walk to a bookstore and stay to browse,
+      walk to a park and stay thirty minutes, then walk to saved Home.
+    - Travel to Reading Terminal Market and stay for lunch, walk to the Liberty Bell and stay for a visit,
+      then walk to the Schuylkill River Trail and wander there for an hour.
+    - Teleport to Times Square, then walk to Central Park.
     """
 }

@@ -6,18 +6,26 @@ public struct AssistantPlace: Sendable, Equatable {
     public let coordinate: Coordinate
     public let address: String?
     public let openingHours: String?
+    public let locality: String?
+    public let country: String?
 
-    public init(name: String, coordinate: Coordinate, address: String? = nil, openingHours: String? = nil) {
+    public init(name: String, coordinate: Coordinate, address: String? = nil, openingHours: String? = nil,
+                locality: String? = nil, country: String? = nil) {
         self.name = name
         self.coordinate = coordinate
         self.address = address
         self.openingHours = openingHours
+        self.locality = locality
+        self.country = country
     }
 }
 
 public enum AssistantSetup: Sendable, Equatable {
     case teleport(AssistantPlace)
     case route(stops: [AssistantPlace], mode: TravelMode, speedPercent: Int?)
+    // Plan-only actions. A tab route has explicit waypoints, while travel starts from the confirmed fix.
+    case travel(to: AssistantPlace, mode: TravelMode)
+    case stay(at: AssistantPlace)
     case wander(WanderArea)
     case house(HouseArea)
 
@@ -26,6 +34,8 @@ public enum AssistantSetup: Sendable, Equatable {
         case let .teleport(place): "Teleport to \(place.name)"
         case let .route(stops, mode, _):
             "\(mode.rawValue.capitalized) to \(stops.last?.name ?? "destination")"
+        case let .travel(place, mode): "\(mode.rawValue.capitalized) to \(place.name)"
+        case let .stay(place): "Stay at \(place.name)"
         case let .wander(area):
             switch area.style {
             case .town: "Town Wander"
@@ -34,10 +44,18 @@ public enum AssistantSetup: Sendable, Equatable {
         case .house: "House"
         }
     }
+
+    public var endsOnArrival: Bool {
+        switch self {
+        case .route, .travel: true
+        default: false
+        }
+    }
 }
 
 public struct AssistantStep: Sendable, Equatable {
     public let setup: AssistantSetup
+    /// Zero means no travel estimate or an immediate Teleport step.
     public let minutes: Int
 
     public init(setup: AssistantSetup, minutes: Int) {
@@ -45,16 +63,35 @@ public struct AssistantStep: Sendable, Equatable {
         self.minutes = minutes
     }
 
-    static let countRange = 2...8
+    static let countRange = 1...8
     static let minuteRange = 1...720
     static let maximumTotalMinutes = 960
 
     public static func validate(_ steps: [Self]) throws(AssistantToolError) {
         guard countRange.contains(steps.count) else {
-            throw AssistantToolError("A plan needs 2–8 steps.")
+            throw AssistantToolError("A plan needs 1–8 steps.")
         }
-        guard steps.allSatisfy({ minuteRange.contains($0.minutes) }) else {
-            throw AssistantToolError("Each step needs a duration from 1 minute to 12 hours.")
+        var arrival: Coordinate?
+        for step in steps {
+            switch step.setup {
+            case let .travel(place, _), let .teleport(place):
+                arrival = place.coordinate
+            case let .stay(place):
+                guard arrival == place.coordinate else {
+                    throw AssistantToolError("Put a travel step to the same place before a stay.")
+                }
+            case let .route(stops, _, _):
+                arrival = stops.last?.coordinate
+            case .wander, .house:
+                arrival = nil
+            }
+            if step.minutes == 0 {
+                if step.setup.endsOnArrival { continue }
+                if case .teleport = step.setup { continue }
+            }
+            guard minuteRange.contains(step.minutes) else {
+                throw AssistantToolError("Step durations must be from 1 minute to 12 hours.")
+            }
         }
         guard steps.reduce(0, { $0 + $1.minutes }) <= maximumTotalMinutes else {
             throw AssistantToolError("Keep the plan to 16 hours or less.")
@@ -64,12 +101,13 @@ public struct AssistantStep: Sendable, Equatable {
 
 /// The only app-wide settings available to the assistant.
 public enum AssistantSetting: String, CaseIterable, Sendable {
-    case units, signalBars = "signal_bars"
+    case units, signalBars = "signal_bars", followRealRoads = "follow_real_roads"
 
     public var label: String {
         switch self {
         case .units: "Units"
         case .signalBars: "Signal bars"
+        case .followRealRoads: "Use real roads"
         }
     }
 
@@ -77,6 +115,7 @@ public enum AssistantSetting: String, CaseIterable, Sendable {
         switch self {
         case .units: ["mph", "kmh"]
         case .signalBars: ["auto", "1", "2", "3", "4"]
+        case .followRealRoads: ["true", "false"]
         }
     }
 }
@@ -116,6 +155,8 @@ public struct AssistantToolError: LocalizedError, Sendable {
 public protocol AssistantApp {
     var canMakeChanges: Bool { get }
     var canUndoSettings: Bool { get }
+    func currentLocation() async -> Coordinate?
+    /// A nil anchor requests a global search without a device or map region.
     func findPlaces(_ query: String, near: Coordinate?, geocode: Bool) async throws -> [AssistantPlace]
     func houseOutline(at coordinate: Coordinate) async -> [Coordinate]
     func prepare(_ setup: AssistantSetup) throws
@@ -128,6 +169,7 @@ public protocol AssistantApp {
 
 public extension AssistantApp {
     var canUndoSettings: Bool { canMakeChanges }
+    func currentLocation() async -> Coordinate? { nil }
 }
 
 /// Create one for each user submission. Handles and deletion rights never carry to another request.
@@ -139,6 +181,7 @@ public final class AssistantTools {
     private var listedSaves: [String: AssistantSavedItem] = [:]
     private var created: [String: AssistantSavedItem] = [:]
     private var prepared: AssistantSetup?
+    var hasSetup: Bool { prepared != nil || !steps.isEmpty }
     public private(set) var steps: [AssistantStep] = []
     public private(set) var changes: [AssistantSettingChange] = []
 
@@ -178,15 +221,10 @@ public final class AssistantTools {
     private func run(_ name: String, _ args: [String: Any]) async throws -> [String: Any] {
         switch name {
         case "search_places", "geocode":
-            let query = try text(args, "query")
-            let tokens = query.split { $0.isWhitespace || $0 == "," }
-            if tokens.count == 2, tokens.allSatisfy({ Double($0) != nil }) {
-                throw AssistantToolError("Search for a named place or street address.")
-            }
-            let near = try optionalPlace(args, "near_id")?.coordinate
-            let found = try await app.findPlaces(query, near: near, geocode: name == "geocode")
-            try Task.checkCancellation()
-            return ["places": register(Array(found.prefix(12)))]
+            return try await search(args, geocode: name == "geocode")
+        case "current_place":
+            let current = try await currentPlace()
+            return ["places": register([current], distanceFrom: current.coordinate, searchResult: true)]
         case "find_house_outline":
             let center = try place(try text(args, "place_id"))
             let outline = await app.houseOutline(at: center.coordinate)
@@ -235,13 +273,29 @@ public final class AssistantTools {
             let item = try saved(args)
             try app.prepare(item.setup)
             prepared = item.setup
+            steps = []
             return ["loaded": summary(item)]
         case "set_up":
             try requireEditable()
-            let setup = try parseSetup(args)
-            try app.prepare(setup)
+            let origin = if args["to"] != nil, args["kind"] as? String == "route", args["saved_id"] == nil {
+                try await currentPlace()
+            } else { nil as AssistantPlace? }
+            let setup = try parseSetup(args, routeOrigin: origin)
+            let duration = try integer(args, "duration_minutes", range: AssistantStep.minuteRange)
+            try requireEditable()
+            if let duration {
+                guard case .wander = setup else {
+                    throw AssistantToolError("A setup duration is available for Wander.")
+                }
+                steps = [AssistantStep(setup: setup, minutes: duration)]
+            } else {
+                try app.prepare(setup)
+                steps = []
+            }
             prepared = setup
-            return ["prepared": setup.title]
+            var result: [String: Any] = ["prepared": setup.title]
+            result["duration_minutes"] = duration
+            return result
         case "create_save":
             try requireEditable()
             let name = try text(args, "name")
@@ -265,15 +319,11 @@ public final class AssistantTools {
             listedSaves[id] = nil
             return ["deleted": id]
         case "propose_plan":
+            try requireEditable()
             guard let entries = args["steps"] as? [[String: Any]], AssistantStep.countRange.contains(entries.count) else {
-                throw AssistantToolError("Provide 2–8 steps with durations.")
+                throw AssistantToolError("Provide 1–8 steps.")
             }
-            let proposed = try entries.map { entry in
-                guard let minutes = try integer(entry, "minutes", range: AssistantStep.minuteRange) else {
-                    throw AssistantToolError("Each step needs a duration in minutes.")
-                }
-                return AssistantStep(setup: try parseSetup(entry), minutes: minutes)
-            }
+            let proposed = try entries.map(parseStep)
             try AssistantStep.validate(proposed)
             steps = proposed
             return ["steps": steps.map { ["setup": $0.setup.title, "minutes": $0.minutes] }]
@@ -282,19 +332,166 @@ public final class AssistantTools {
         }
     }
 
+    private func search(_ args: [String: Any], geocode: Bool) async throws -> [String: Any] {
+        let queries: [String]
+        let batched = args["queries"] != nil
+        if batched {
+            guard !geocode, args["query"] == nil, let entries = args["queries"] as? [String],
+                  (1...8).contains(entries.count) else {
+                throw AssistantToolError("Provide one query or an array of 1–8 search queries.")
+            }
+            queries = try entries.map { try searchText(["query": $0], "query") }
+        } else {
+            queries = [try searchText(args, "query")]
+        }
+        let near: Coordinate?
+        if args["near"] != nil {
+            let region = try searchText(args, "near")
+            near = try await app.findPlaces(region, near: nil, geocode: true)
+                .first(where: { $0.coordinate.isValid })?.coordinate
+            guard near != nil else { throw AssistantToolError("Couldn’t find that region. Try a city and country.") }
+        } else {
+            near = try optionalPlace(args, "near_id")?.coordinate
+        }
+        let user = await app.currentLocation().flatMap { $0.isValid ? $0 : nil }
+        var groups: [[String: Any]] = []
+        for query in queries {
+            try Task.checkCancellation()
+            do {
+                let found = try await candidates(for: query, near: near, user: user, geocode: geocode)
+                try Task.checkCancellation()
+                groups.append(["query": query, "places": register(found, distanceFrom: user, searchResult: true)])
+            } catch {
+                try Task.checkCancellation()
+                guard batched else { throw error }
+                groups.append(["query": query, "error": (error as? AssistantToolError)?.message ?? "Place search failed."])
+            }
+        }
+        return batched ? ["results": groups] : groups[0]
+    }
+
+    private func candidates(for query: String, near: Coordinate?, user: Coordinate?,
+                            geocode: Bool) async throws -> [AssistantPlace] {
+        if query.localizedCaseInsensitiveCompare("Home") == .orderedSame {
+            guard let home = app.savedItems().first(where: { $0.kind == .home }),
+                  case let .teleport(place) = home.setup else {
+                throw AssistantToolError("There’s no saved Home. Ask for an address.")
+            }
+            return [place]
+        }
+        if let near {
+            return unique(try await app.findPlaces(query, near: near, geocode: geocode), limit: 5)
+        }
+        // One provider request can fail without suppressing results from the other region.
+        let global: [AssistantPlace]
+        do {
+            global = try await app.findPlaces(query, near: nil, geocode: geocode)
+        } catch {
+            try Task.checkCancellation()
+            guard let user else { throw error }
+            return unique(try await app.findPlaces(query, near: user, geocode: geocode), limit: 5)
+        }
+        guard let user else { return unique(global, limit: 5) }
+        let local: [AssistantPlace]
+        do {
+            local = try await app.findPlaces(query, near: user, geocode: geocode)
+                .filter { $0.coordinate.isValid }
+                .sorted { MovementGeodesy.distance(from: user, to: $0.coordinate)
+                    < MovementGeodesy.distance(from: user, to: $1.coordinate) }
+        } catch {
+            try Task.checkCancellation()
+            if global.isEmpty { throw error }
+            return unique(global, limit: 5)
+        }
+        // Reserve space for both sources, then fill any slots left by overlapping matches.
+        return unique(unique(global, limit: 2) + unique(local, limit: 3) + global + local, limit: 5)
+    }
+
+    private func unique(_ results: [AssistantPlace], limit: Int) -> [AssistantPlace] {
+        var found: [AssistantPlace] = []
+        for result in results where result.coordinate.isValid {
+            if found.contains(where: {
+                $0.name.compare(result.name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+                    && MovementGeodesy.distance(from: $0.coordinate, to: result.coordinate) < 40
+            }) { continue }
+            found.append(result)
+            if found.count == limit { break }
+        }
+        return found
+    }
+
+    private func searchText(_ args: [String: Any], _ key: String) throws -> String {
+        let query = try text(args, key)
+        let tokens = query.split { $0.isWhitespace || $0 == "," }
+        if tokens.count == 2, tokens.allSatisfy({ Double($0) != nil }) {
+            throw AssistantToolError("Search for a named place or street address.")
+        }
+        return query
+    }
+
+    private func currentPlace() async throws -> AssistantPlace {
+        guard let coordinate = await app.currentLocation(), coordinate.isValid else {
+            throw AssistantToolError("Parrot couldn’t find your current location. Allow location access or specify a place.")
+        }
+        try Task.checkCancellation()
+        return AssistantPlace(name: "Current location", coordinate: coordinate)
+    }
+
     private func requireEditable() throws {
         try Task.checkCancellation()
         guard app.canMakeChanges else { throw AssistantToolError("Wait until playback or location changes finish.") }
     }
 
-    private func parseSetup(_ args: [String: Any]) throws -> AssistantSetup {
+    private func parseStep(_ args: [String: Any]) throws -> AssistantStep {
+        let setup: AssistantSetup
+        let requiresDuration: Bool
+        switch try text(args, "kind") {
+        case "travel":
+            setup = .travel(to: try place(try text(args, "to")), mode: try mode(args))
+            requiresDuration = false
+        case "stay":
+            setup = .stay(at: try place(try text(args, "at")))
+            requiresDuration = true
+        case "teleport":
+            setup = .teleport(try place(try text(args, "to")))
+            requiresDuration = false
+        case "wander", "house":
+            setup = try parseSetup(args)
+            if case .wander = setup, args["kind"] as? String == "wander" {
+                requiresDuration = true
+            } else if case .house = setup, args["kind"] as? String == "house" {
+                requiresDuration = true
+            } else {
+                throw AssistantToolError("The saved setup must match the step kind.")
+            }
+        default: throw AssistantToolError("Choose travel, stay, wander, house or teleport.")
+        }
+        let minutes: Int?
+        if args["duration_minutes"] != nil {
+            guard case .wander = setup, args["minutes"] == nil else {
+                throw AssistantToolError("Use minutes or duration_minutes for a Wander, and minutes for other steps.")
+            }
+            minutes = try integer(args, "duration_minutes", range: AssistantStep.minuteRange)
+        } else {
+            minutes = try integer(args, "minutes", range: AssistantStep.minuteRange)
+        }
+        if requiresDuration, minutes == nil { throw AssistantToolError("This step needs a duration in minutes.") }
+        return AssistantStep(setup: setup, minutes: minutes ?? 0)
+    }
+
+    private func parseSetup(_ args: [String: Any], routeOrigin: AssistantPlace? = nil) throws -> AssistantSetup {
         if let savedID = args["saved_id"] as? String {
             return try saved(["id": savedID]).setup
         }
         switch try text(args, "kind") {
         case "teleport": return .teleport(try place(try text(args, "place_id")))
         case "route":
-            let stops = try points(args, "stop_ids", count: 2...25)
+            let stops: [AssistantPlace]
+            if let routeOrigin {
+                stops = [routeOrigin, try place(try text(args, "to"))]
+            } else {
+                stops = try points(args, "stop_ids", count: 2...25)
+            }
             guard Set(stops.map(\.coordinate)).count >= 2 else {
                 throw AssistantToolError("A route needs at least two different places.")
             }
@@ -305,9 +502,9 @@ public final class AssistantTools {
             guard travel != .drive else { throw AssistantToolError("Wander supports walking and biking.") }
             switch args["style"] as? String ?? "town" {
             case "town":
-                let center = try place(try text(args, "place_id")).coordinate
+                let center = try place(try text(args, args["center"] == nil ? "place_id" : "center")).coordinate
                 let radius = try integer(args, "radius_meters", range: 50...10_000) ?? 500
-                let start = try optionalPlace(args, "start_id")?.coordinate
+                let start = try optionalPlace(args, args["start_place"] == nil ? "start_id" : "start_place")?.coordinate
                 if let start, MovementGeodesy.distance(from: center, to: start) > Double(radius) + 805 {
                     throw AssistantToolError("Choose a start point closer to the Wander area.")
                 }
@@ -385,7 +582,8 @@ public final class AssistantTools {
         return try place(try text(args, key))
     }
 
-    private func register(_ results: [AssistantPlace]) -> [[String: Any]] {
+    private func register(_ results: [AssistantPlace], distanceFrom user: Coordinate? = nil,
+                          searchResult: Bool = false) -> [[String: Any]] {
         results.filter { $0.coordinate.isValid }.map { result in
             let id = UUID().uuidString
             places[id] = result
@@ -394,6 +592,13 @@ public final class AssistantTools {
             ]
             data["address"] = result.address
             data["opening_hours"] = result.openingHours
+            if searchResult {
+                data["locality"] = result.locality as Any? ?? NSNull()
+                data["country"] = result.country as Any? ?? NSNull()
+                data["distance_meters"] = user.map {
+                    MovementGeodesy.distance(from: $0, to: result.coordinate).rounded()
+                } as Any? ?? NSNull()
+            }
             return data
         }
     }
@@ -418,6 +623,7 @@ public final class AssistantTools {
         switch setup {
         case let .teleport(place): return [place]
         case let .route(stops, _, _): return stops
+        case let .travel(place, _), let .stay(place): return [place]
         case let .wander(area):
             var points = [AssistantPlace(name: "\(name) center", coordinate: area.center)]
             if let start = area.startPoint { points.append(AssistantPlace(name: "\(name) start", coordinate: start)) }
