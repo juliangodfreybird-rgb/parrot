@@ -5,6 +5,14 @@ import Security
 struct GeminiCredential: Codable {
     let key: String
     let model: String
+    // Older Keychain records lack this field and get one Lite-first migration.
+    let hasMigratedToLite: Bool?
+
+    init(key: String, model: String) {
+        self.key = key
+        self.model = model
+        self.hasMigratedToLite = true
+    }
 
     private static let query: [String: String] = [
         kSecClass as String: kSecClassGenericPassword as String,

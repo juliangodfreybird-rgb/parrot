@@ -14,9 +14,12 @@ public struct GeminiURLTransport: GeminiTransport {
         }
     }
 
+    fileprivate static let requestTimeout: TimeInterval = 60
+
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = GeminiURLTransport.requestTimeout
+        config.timeoutIntervalForResource = GeminiURLTransport.requestTimeout
         return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
@@ -72,8 +75,8 @@ private struct GeminiQuotaFailure: Error {
                 return seconds
             }
 
-        let hasZeroLimit = (error?["message"] as? String)?
-            .range(of: #"(?i)\blimit\s*:\s*0\b(?!\.\d)"#, options: .regularExpression) != nil
+        let message = error?["message"] as? String ?? ""
+        let hasZeroLimit = message.range(of: #"(?i)\blimit\s*:\s*0\b(?!\.\d)"#, options: .regularExpression) != nil
         let hasZeroFreeTierViolation = violations.contains { violation in
             guard (violation["quotaId"] as? String)?.localizedCaseInsensitiveContains("FreeTier") == true else {
                 return false
@@ -88,7 +91,8 @@ private struct GeminiQuotaFailure: Error {
         }
         if hasZeroLimit || hasZeroFreeTierViolation {
             kind = .noFreeQuota
-        } else if quotas.contains(where: { $0.contains("perday") }) {
+        } else if quotas.contains(where: { $0.contains("perday") })
+            || message.range(of: #"(?i)\bper\s+day\b"#, options: .regularExpression) != nil {
             kind = .perDay
         } else if quotas.contains(where: { $0.contains("perminute") }) || retryDelay.map({ $0 <= 45 }) == true {
             kind = .perMinute
@@ -98,10 +102,37 @@ private struct GeminiQuotaFailure: Error {
     }
 }
 
+private struct GeminiThinkingRejected: Error {}
+
+private struct GeminiModelUnavailable: Error {
+    let suggestedModel: String?
+
+    init?(status: Int, error: [String: Any]?) {
+        let message = error?["message"] as? String ?? ""
+        let unavailable = #"(?i)\b(?:unsupported|not supported|does not support|unavailable|not available|no longer available|not found)\b"#
+        let describesUnavailability = message.range(of: unavailable, options: .regularExpression) != nil
+        switch status {
+        case 404 where error?["status"] as? String == "NOT_FOUND" || describesUnavailability:
+            break
+        case 400 where describesUnavailability
+            && message.range(of: #"(?i)\bmodels?\b"#, options: .regularExpression) != nil:
+            break
+        default:
+            return nil
+        }
+
+        let suggestion = #"(?i)\buse\s+[`'"]?models/[a-z0-9]+(?:[.-][a-z0-9]+)*(?=$|[\s`'",;!?)]|\.(?:\s|$))"#
+        suggestedModel = status == 404
+            ? message.range(of: suggestion, options: .regularExpression)
+                .flatMap { message[$0].split(separator: "/").last.map(String.init) }
+            : nil
+    }
+}
+
 @MainActor
 public struct GeminiClient {
-    public nonisolated static let fallbackModel = "gemini-2.5-flash"
-    private static let preferredModels = [fallbackModel, "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite"]
+    public nonisolated static let fallbackModel = "gemini-flash-lite-latest"
+    private static let flashAlias = "gemini-flash-latest"
     private let transport: any GeminiTransport
     private let now: () -> ContinuousClock.Instant
     private let sleep: (Duration) async throws -> Void
@@ -110,6 +141,7 @@ public struct GeminiClient {
         .appending(queryItems: [URLQueryItem(name: "pageSize", value: "1000")])
     private static let maxToolRounds = 8
     private static let maxQuotaWaits = 3
+    private static let questionTimeout: Duration = .seconds(180)
 
     public init(transport: any GeminiTransport = GeminiURLTransport(),
                 now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
@@ -128,86 +160,167 @@ public struct GeminiClient {
             return model
         } catch let quota as GeminiQuotaFailure {
             throw quota.userError
+        } catch is GeminiModelUnavailable {
+            throw GeminiError.rejected
         }
     }
 
     static func pickModel(_ models: [[String: Any]]) -> String {
-        orderedModels(models).first ?? fallbackModel
+        orderedModels(eligibleModels(models)).first ?? fallbackModel
     }
 
-    private static func orderedModels(_ models: [[String: Any]]) -> [String] {
-        let candidates = Set(models.compactMap { model -> String? in
+    private static func eligibleModels(_ models: [[String: Any]]) -> Set<String> {
+        Set(models.compactMap { model -> String? in
             guard let path = model["name"] as? String, path.hasPrefix("models/"),
                   let methods = model["supportedGenerationMethods"] as? [String],
                   methods.contains("generateContent") else { return nil }
             let id = String(path.dropFirst("models/".count))
-            guard validModelID(id), id.hasPrefix("gemini-"), id.contains("-flash"),
-                  !["image", "audio", "tts", "live", "preview", "-exp", "latest"].contains(where: id.contains) else {
-                return nil
-            }
-            return id
+            return isPreferredModel(id) ? id : nil
         })
-        return preferredModels.filter(candidates.contains) + candidates.subtracting(preferredModels).sorted {
-            $0.compare($1, options: [.numeric, .literal]) == .orderedDescending
-        }
     }
 
-    private static func validModelID(_ id: String) -> Bool {
-        !id.isEmpty && id.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 }
+    private static func orderedModels(_ candidates: Set<String>) -> [String] {
+        let numbered = candidates.subtracting([fallbackModel, flashAlias]).sorted {
+            $0.compare($1, options: [.numeric, .literal]) == .orderedDescending
+        }
+        return [fallbackModel].filter(candidates.contains)
+            + numbered.filter { $0.contains("-lite") }
+            + [flashAlias].filter(candidates.contains)
+            + numbered.filter { !$0.contains("-lite") }
+    }
+
+    private static func isPreferredModel(_ id: String) -> Bool {
+        if id == fallbackModel || id == flashAlias { return true }
+        return !id.hasPrefix("gemini-2.5-") && !id.hasPrefix("gemini-2.0-")
+            && id.range(of: #"^gemini-[0-9]+(?:\.[0-9]+)*-flash(?:-lite)?(?:-[0-9]+)?$"#,
+                        options: .regularExpression) == id.startIndex..<id.endIndex
     }
 
     /// The transcript, including Gemini's opaque thought signatures, lives only in this call.
     public func ask(_ prompt: String, key: String, model: String, tools: AssistantTools,
-                    onModelChange: (String) -> Void = { _ in }) async throws -> String {
+                    migrateToLite: Bool = true,
+                    onModelChange: @escaping @MainActor @Sendable (String) -> Void = { _ in }) async throws -> String {
+        let deadline = now().advanced(by: Self.questionTimeout)
+        let answer: @MainActor @Sendable () async throws -> String = {
+            try await self.answer(prompt, key: key, model: model, tools: tools, migrateToLite: migrateToLite,
+                                  deadline: deadline, onModelChange: onModelChange)
+        }
+        return try await withThrowingTaskGroup(of: String.self) { group in
+            group.addTask {
+                try await Task.sleep(until: deadline)
+                throw GeminiError.timeout
+            }
+            group.addTask { try await answer() }
+            defer { group.cancelAll() }
+            guard let reply = try await group.next() else { throw CancellationError() }
+            try Task.checkCancellation()
+            return reply
+        }
+    }
+
+    private func answer(_ prompt: String, key: String, model: String, tools: AssistantTools,
+                        migrateToLite: Bool, deadline: ContinuousClock.Instant,
+                        onModelChange: (String) -> Void) async throws -> String {
         guard !key.isEmpty else { throw GeminiError.key }
         guard !prompt.contains(key) else { throw GeminiError.keyInMessage }
-        var id = Self.validModelID(model) ? model : Self.fallbackModel
-        guard !id.contains(key) else { throw GeminiError.key }
-        var lastWorkingModel = model
-        var fallbackModels: [String]?
+        let keepModel = Self.isPreferredModel(model) && (!migrateToLite || model.contains("-lite"))
+        var id = keepModel ? model : Self.fallbackModel
+        guard !model.contains(key), !id.contains(key) else { throw GeminiError.key }
+        // Report a successful migration even if fallback returns to the stored model.
+        var lastWorkingModel: String? = keepModel ? model : nil
+        var fallbackModels: Set<String>?
+        var unavailableModels: Set<String> = []
+        var timedOutModels: Set<String> = []
+        var requestedModels: Set<String> = []
+        var modelsWithoutThinking: Set<String> = []
+        var hitDailyQuota = false
         var quotaWaits = 0
         var lastRequestStart: ContinuousClock.Instant?
         var contents: [[String: Any]] = [["role": "user", "parts": [["text": prompt]]]]
 
+        func checkDeadline() throws {
+            try Task.checkCancellation()
+            guard now() < deadline else { throw GeminiError.timeout }
+        }
+
+        func wait(_ delay: Duration) async throws {
+            try Task.checkCancellation()
+            guard delay < now().duration(to: deadline) else { throw GeminiError.timeout }
+            try await sleep(delay)
+        }
+
         func pacedRequest(_ url: URL, body: [String: Any]? = nil) async throws -> [String: Any] {
             if let lastRequestStart {
                 let remaining = now().duration(to: lastRequestStart.advanced(by: .seconds(1)))
-                if remaining > .zero { try await sleep(remaining) }
+                if remaining > .zero { try await wait(remaining) }
             }
+            try checkDeadline()
             lastRequestStart = now()
-            return try await request(url, key: key, body: body, prompt: prompt)
+            let response = try await request(url, key: key, body: body, prompt: prompt)
+            try checkDeadline()
+            return response
+        }
+
+        func nextModel(after unavailable: String, suggested: String? = nil,
+                       failure: GeminiError) async throws -> String {
+            unavailableModels.insert(unavailable)
+            if fallbackModels == nil {
+                do {
+                    let result = try await pacedRequest(Self.modelsURL)
+                    fallbackModels = Self.eligibleModels(result["models"] as? [[String: Any]] ?? [])
+                } catch is GeminiQuotaFailure {
+                    throw GeminiError.quota
+                } catch is GeminiModelUnavailable {
+                    throw GeminiError.rejected
+                }
+            }
+            if let suggested, Self.isPreferredModel(suggested) {
+                fallbackModels?.insert(suggested)
+            }
+            guard let next = Self.orderedModels(fallbackModels ?? []).first(where: {
+                !unavailableModels.contains($0) && !$0.contains(key)
+            }) else { throw hitDailyQuota ? GeminiError.dailyQuota : failure }
+            return next
         }
 
         var round = 0
         while true {
             let url = Self.endpoint.appending(path: "models/\(id):generateContent")
+            let firstRequest = requestedModels.insert(id).inserted
+            var body: [String: Any] = [
+                "systemInstruction": ["parts": [["text": Self.systemPrompt]]],
+                "contents": contents,
+                "tools": [["functionDeclarations": AssistantTools.declarations]]
+            ]
+            if !modelsWithoutThinking.contains(id) {
+                body["generationConfig"] = ["thinkingConfig": ["thinkingLevel": "low"]]
+            }
             let response: [String: Any]
             do {
-                response = try await pacedRequest(url, body: [
-                    "systemInstruction": ["parts": [["text": Self.systemPrompt]]],
-                    "contents": contents,
-                    "tools": [["functionDeclarations": AssistantTools.declarations]]
-                ])
+                response = try await pacedRequest(url, body: body)
+            } catch is GeminiThinkingRejected {
+                guard firstRequest else { throw GeminiError.rejected }
+                modelsWithoutThinking.insert(id)
+                continue
+            } catch let unavailable as GeminiModelUnavailable {
+                id = try await nextModel(after: id, suggested: unavailable.suggestedModel, failure: .rejected)
+                continue
             } catch let quota as GeminiQuotaFailure {
                 switch quota.kind {
-                case .noFreeQuota:
-                    if fallbackModels == nil {
-                        do {
-                            let result = try await pacedRequest(Self.modelsURL)
-                            fallbackModels = Self.orderedModels(result["models"] as? [[String: Any]] ?? [])
-                                .filter { $0 != id && !$0.contains(key) }
-                        } catch let listQuota as GeminiQuotaFailure {
-                            throw listQuota.userError
-                        }
-                    }
-                    guard let next = fallbackModels?.first else { throw quota.userError }
-                    fallbackModels?.removeFirst()
-                    id = next
+                case .noFreeQuota, .perDay:
+                    hitDailyQuota = hitDailyQuota || quota.kind == .perDay
+                    id = try await nextModel(after: id, failure: quota.userError)
                 case .perMinute where quotaWaits < Self.maxQuotaWaits:
                     quotaWaits += 1
-                    try await sleep(.seconds(quota.retryDelay ?? 60))
+                    try await wait(.seconds(quota.retryDelay ?? 60))
                 default:
                     throw quota.userError
+                }
+                continue
+            } catch GeminiError.timeout {
+                try checkDeadline()
+                if !timedOutModels.insert(id).inserted {
+                    id = try await nextModel(after: id, failure: .timeout)
                 }
                 continue
             }
@@ -230,7 +343,7 @@ public struct GeminiClient {
             contents.append(content)
             var replies = [[String: Any]]()
             for call in calls {
-                try Task.checkCancellation()
+                try checkDeadline()
                 guard let name = call["name"] as? String else { throw GeminiError.response }
                 let result = await tools.call(name, arguments: call["args"] as? [String: Any] ?? [:])
                 let safeResult = Self.containsKey(result, key: key)
@@ -261,7 +374,7 @@ public struct GeminiClient {
         do {
             try Task.checkCancellation()
             guard !key.isEmpty, key.utf8.allSatisfy({ (33...126).contains($0) }) else { throw GeminiError.key }
-            var request = URLRequest(url: url, timeoutInterval: 20)
+            var request = URLRequest(url: url, timeoutInterval: GeminiURLTransport.requestTimeout)
             request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
             if let body {
                 request.httpMethod = "POST"
@@ -271,31 +384,39 @@ public struct GeminiClient {
             let (data, status) = try await transport.send(request)
             try Task.checkCancellation()
             let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let error = payload?["error"] as? [String: Any]
             switch status {
             case 200..<300:
                 guard let payload else { throw GeminiError.response }
                 return payload
             case 401, 403: throw GeminiError.key
             case 429:
-                let quota = GeminiQuotaFailure(payload?["error"] as? [String: Any])
+                let quota = GeminiQuotaFailure(error)
                 let safeIDs = quota.quotaIDs.filter { id in
                     !id.contains(key) && !(prompt.map { id.contains($0) } ?? false)
                 }
                 ParrotLog.geminiQuota(quota.kind.rawValue, quotaIDs: safeIDs, retryDelay: quota.retryDelay)
                 throw quota
-            case 400:
-                let error = payload?["error"] as? [String: Any]
+            case 400, 404:
                 let details = error?["details"] as? [[String: Any]]
-                if details?.contains(where: { ($0["reason"] as? String)?.hasPrefix("API_KEY_") == true }) == true {
+                if status == 400,
+                   details?.contains(where: { ($0["reason"] as? String)?.hasPrefix("API_KEY_") == true }) == true {
                     throw GeminiError.key
                 }
+                if status == 400, body != nil, let message = error?["message"] as? String,
+                   message.range(of: #"(?i)thinking|\binvalid[\s_]+argument\b"#, options: .regularExpression) != nil {
+                    throw GeminiThinkingRejected()
+                }
+                if let unavailable = GeminiModelUnavailable(status: status, error: error) { throw unavailable }
                 throw GeminiError.rejected
             case 500...599: throw GeminiError.network
             default: throw GeminiError.rejected
             }
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
-            if let quota = error as? GeminiQuotaFailure { throw quota }
+            if error is GeminiQuotaFailure || error is GeminiModelUnavailable || error is GeminiThinkingRejected {
+                throw error
+            }
             let failure = (error as? GeminiError) ?? ((error as? URLError)?.code == .timedOut ? .timeout : .network)
             ParrotLog.write(.network, "Gemini request failed (\(failure.rawValue))", level: .error)
             throw failure

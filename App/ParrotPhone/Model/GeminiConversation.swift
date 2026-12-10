@@ -55,7 +55,8 @@ final class GeminiConversation {
             var savedModel = credential.model
             do {
                 let response = try await client.ask(
-                    prompt, key: credential.key, model: credential.model, tools: tools
+                    prompt, key: credential.key, model: credential.model, tools: tools,
+                    migrateToLite: credential.hasMigratedToLite != true
                 ) { model in
                     guard !Task.isCancelled, let self else { return }
                     do {
