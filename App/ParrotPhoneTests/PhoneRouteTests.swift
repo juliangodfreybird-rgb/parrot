@@ -53,6 +53,31 @@ struct PhoneRouteTests {
         #expect(planner.planCalls == 0)
     }
 
+    @Test func startRefreshesTheCurrentLocationWaypointAfterPreview() async throws {
+        let planner = FakePlanner()
+        let (session, locator, _) = makeSession(planner: planner)
+        session.settings.followRealRoads = true
+        let previewOrigin = Self.point(0)
+        let liveOrigin = Self.point(1)
+        let destination = Self.point(2)
+        session.lastRealFix = .init(coordinate: previewOrigin, timestamp: .now, restoredAt: nil)
+        locator.result = liveOrigin
+        let draft = draft()
+        draft.load(mode: .drive, waypoints: [
+            .init(coordinate: previewOrigin, name: "Current location", isCurrentLocation: true),
+            .init(coordinate: destination, name: "Destination")
+        ])
+        await draft.waitForPlanning()
+        let preview = try #require(draft.plannedRoute)
+        #expect(preview.waypoints == [previewOrigin, destination])
+
+        let liveOriginIndex = draft.waypoints.firstIndex(where: \.isCurrentLocation)
+        await session.start(route: preview, settings: draft.movement, liveOriginIndex: liveOriginIndex)
+        #expect(session.playingRoute?.waypoints == [liveOrigin, destination])
+        #expect(await planner.calls == 1)
+        await session.stop()
+    }
+
     @Test func capsAtTwentyFivePoints() {
         let draft = draft()
         for n in 0..<30 { draft.add(Self.point(n)) }

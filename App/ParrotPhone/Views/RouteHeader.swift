@@ -91,7 +91,8 @@ struct RouteHeader: View {
             }
             Button {
                 guard let route = draft.plannedRoute else { return }
-                Task { await session.start(route: route, settings: settings) }
+                let liveOriginIndex = draft.waypoints.firstIndex(where: \.isCurrentLocation)
+                Task { await session.start(route: route, settings: settings, liveOriginIndex: liveOriginIndex) }
             } label: {
                 Label("Start route", systemImage: "play.fill")
                     .frame(maxWidth: .infinity, minHeight: 25)

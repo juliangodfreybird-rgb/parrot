@@ -6,6 +6,7 @@ struct PhoneRouteWaypoint: Identifiable, Equatable {
     let id = UUID()
     var coordinate: Coordinate
     var name: String
+    var isCurrentLocation = false
 }
 
 /// The route being built on the Route tab: stops, travel mode and the debounced plan.

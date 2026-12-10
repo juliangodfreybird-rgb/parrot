@@ -586,12 +586,13 @@ final class PhoneSession {
         return try await LoggedRoutePlanner(base: StraightLineRoutePlanner()).plan(mode: mode, waypoints: waypoints)
     }
 
-    func start(route: PlannedRoute, settings: MovementSettings) async {
+    func start(route: PlannedRoute, settings: MovementSettings, liveOriginIndex: Int? = nil) async {
         guard pendingCommands == 0 else { return }
-        await start(route: route, settings: settings, drivingHome: false)
+        await start(route: route, settings: settings, drivingHome: false, liveOriginIndex: liveOriginIndex)
     }
 
-    private func start(route: PlannedRoute, settings: MovementSettings, drivingHome: Bool) async {
+    private func start(route: PlannedRoute, settings: MovementSettings, drivingHome: Bool,
+                       liveOriginIndex: Int? = nil) async {
         await withCommand {
             guard !isRunningAssistantPlan else { return }
             if drivingHome {
@@ -602,8 +603,32 @@ final class PhoneSession {
                 guard playingRoute == nil, playingAmbient == nil else { return }
                 resetGoHome()
             }
+            let readyRoute: PlannedRoute
+            if let liveOriginIndex {
+                let location = await assistantLocation(preferFresh: true)
+                guard !Task.isCancelled else { return }
+                guard let origin = location, route.waypoints.indices.contains(liveOriginIndex) else {
+                    message = "Parrot couldn’t find your current location. Allow location access or specify a place."
+                    return
+                }
+                var points = route.waypoints
+                points[liveOriginIndex] = origin
+                guard Set(points).count >= 2 else {
+                    message = "A route needs at least two different places."
+                    return
+                }
+                do {
+                    readyRoute = points == route.waypoints ? route : try await planRoute(mode: route.mode, waypoints: points)
+                } catch {
+                    if !Task.isCancelled { message = error.localizedDescription }
+                    return
+                }
+                guard !Task.isCancelled else { return }
+            } else {
+                readyRoute = route
+            }
             ParrotLog.write(.playback, drivingHome ? "Start Go home playback" : "Start route playback")
-            await playRoute(route, settings: settings)
+            await playRoute(readyRoute, settings: settings)
         }
     }
 
@@ -1095,7 +1120,7 @@ extension PhoneSession {
     }
 
     func startAssistantPlan(_ steps: [AssistantStep], onTeleport: @escaping (AssistantPlace) -> Void = { _ in }) throws {
-        try AssistantStep.validate(steps)
+        let steps = try AssistantStep.validate(steps, from: current)
         guard isConnected, !hasPlayback, playingRoute == nil, playingAmbient == nil,
               !isRestoring, !isSubmittingLocation, pendingCommands == 0, goHomePhase == .idle,
               !isLocationUncertain else {
@@ -1148,7 +1173,8 @@ extension PhoneSession {
 
             case let .travel(place, mode):
                 let origin = try await assistantOrigin(id)
-                try await playAssistantRoute(mode: mode, waypoints: [origin, place.coordinate], movement: movement, id: id)
+                try await playAssistantRoute(mode: mode, waypoints: [origin, place.coordinate], movement: movement,
+                                             id: id, estimatedMinutes: step.minutes)
 
             case let .stay(place):
                 guard try await assistantOrigin(id) == place.coordinate else {
@@ -1168,7 +1194,8 @@ extension PhoneSession {
                 let origin = try await assistantOrigin(id)
                 let points = stops.map(\.coordinate)
                 let waypoints = points.first == origin ? points : [origin] + points
-                try await playAssistantRoute(mode: mode, waypoints: waypoints, movement: movement, id: id)
+                try await playAssistantRoute(mode: mode, waypoints: waypoints, movement: movement,
+                                             id: id, estimatedMinutes: step.minutes)
 
             case let .wander(area):
                 try await runAssistantAmbient(.wander(area), mode: area.mode, step: step, movement: movement, id: id)
@@ -1241,14 +1268,16 @@ extension PhoneSession {
         return location
     }
 
-    func assistantLocation() async -> Coordinate? {
+    func assistantLocation(preferFresh: Bool = false) async -> Coordinate? {
         if let current, current.isValid, !isLocationUncertain { return current }
-        let restoredAt = realLocationRestoredAt
-        let cached = CurrentLocationChoice.cachedFix(
-            map: lastRealFix, manager: startSpots.coreLocation?.cachedRealFix(restoredAt: restoredAt),
-            restoredAt: restoredAt, lastSimulated: lastSimulatedLocationBeforeRestore
-        )
-        if let cached, cached.isRecent() { return cached.coordinate }
+        if !preferFresh {
+            let restoredAt = realLocationRestoredAt
+            let cached = CurrentLocationChoice.cachedFix(
+                map: lastRealFix, manager: startSpots.coreLocation?.cachedRealFix(restoredAt: restoredAt),
+                restoredAt: restoredAt, lastSimulated: lastSimulatedLocationBeforeRestore
+            )
+            if let cached, cached.isRecent() { return cached.coordinate }
+        }
         let real = await startSpots.freshLocation()
         guard let coordinate = real, coordinate.isValid,
               coordinate != lastSimulatedLocationBeforeRestore else {
@@ -1258,7 +1287,7 @@ extension PhoneSession {
     }
 
     private func playAssistantRoute(
-        mode: TravelMode, waypoints: [Coordinate], movement: MovementSettings, id: UUID
+        mode: TravelMode, waypoints: [Coordinate], movement: MovementSettings, id: UUID, estimatedMinutes: Int? = nil
     ) async throws {
         guard let origin = waypoints.first, let destination = waypoints.last else {
             throw AssistantToolError("This route has no destination.")
@@ -1274,7 +1303,9 @@ extension PhoneSession {
             try checkAssistantStep(id)
             try requireAssistantPlayback()
         }
-        try await waitForAssistantPlayback(id: id, destination: destination)
+        let estimate = estimatedMinutes ?? AssistantStep.estimatedTravelMinutes(mode: mode, waypoints: waypoints)
+        let deadline = ContinuousClock.now + assistantStepDuration(estimate * 3 + 10)
+        try await waitForAssistantPlayback(id: id, destination: destination, deadline: deadline)
     }
 
     private func holdAssistantStep(minutes: Int, id: UUID) async throws {
@@ -1308,14 +1339,17 @@ extension PhoneSession {
             let playbackState = await player.state
             if case let .failed(error) = playbackState { throw error }
             if awaitingFirstFix, await player.lastAcknowledgedFix != nil { return }
+            if let destination, case .finished = playbackState,
+               await player.lastAcknowledgedFix?.coordinate == destination { return }
             if let deadline, ContinuousClock.now >= deadline {
+                if destination != nil {
+                    throw AssistantToolError("Travel took too long to reach the destination.")
+                }
                 if awaitingFirstFix {
                     throw AssistantToolError("The iPhone didn’t confirm the first location for this step.")
                 }
                 return
             }
-            if let destination, case .finished = playbackState,
-               await player.lastAcknowledgedFix?.coordinate == destination { return }
             if (awaitingFirstFix || destination != nil || playingAmbient != nil), playbackState == .idle {
                 throw AssistantToolError("Playback stopped before finishing this step.")
             }

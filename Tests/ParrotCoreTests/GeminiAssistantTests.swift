@@ -378,7 +378,8 @@ final class GeminiAssistantTests: XCTestCase {
     }
 
     @MainActor func testThinkingRejectionRetriesWithoutThinkingAcrossToolRounds() async throws {
-        for message in ["This model does not support thinking", "Unknown field thinkingLevel", "Invalid argument"] {
+        for message in ["This model does not support thinking", "Thinking is not supported by this model",
+                        "Unknown field thinkingLevel", "Invalid argument"] {
             let error = #"{"error":{"message":"\#(message)"}}"#
             let transport = ScriptedGemini([(error, 400), (Self.settingsCall, 200), (Self.answer, 200)])
             let reply = try await GeminiTestClock().client(transport).ask(
@@ -396,21 +397,85 @@ final class GeminiAssistantTests: XCTestCase {
         }
     }
 
-    @MainActor func testThinkingRejectionRetriesOnlyOnceAndOnlyOnFirstRequest() async {
+    @MainActor func testThinkingRejectionOnLaterToolRoundDoesNotRetry() async {
         let error = (#"{"error":{"message":"Invalid argument"}}"#, 400)
-        for first in [error, (Self.settingsCall, 200)] {
-            let transport = ScriptedGemini([first, error, (Self.answer, 200)])
-            do {
-                _ = try await GeminiTestClock().client(transport).ask(
-                    "Read settings", key: "test-key", model: GeminiClient.fallbackModel, tools: AssistantTools(app: AssistantAppStub())
-                )
-                XCTFail("Expected the bad request to be rejected")
-            } catch {
-                XCTAssertEqual(error as? GeminiError, .rejected)
-            }
-            let count = await transport.requests.count
-            XCTAssertEqual(count, 2)
+        let transport = ScriptedGemini([(Self.settingsCall, 200), error])
+        do {
+            _ = try await GeminiTestClock().client(transport).ask(
+                "Read settings", key: "test-key", model: GeminiClient.fallbackModel, tools: AssistantTools(app: AssistantAppStub())
+            )
+            XCTFail("Expected the bad request to be rejected")
+        } catch {
+            XCTAssertEqual(error as? GeminiError, .rejected)
         }
+        let count = await transport.requests.count
+        XCTAssertEqual(count, 2)
+    }
+
+    @MainActor func testUnavailableModelTakesPriorityOverInvalidArgument() async throws {
+        let model = "gemini-3.5-flash-lite"
+        let transport = ScriptedGemini([
+            (#"{"error":{"message":"Invalid argument: this model is unavailable, even with thinking disabled"}}"#, 400),
+            (Self.models(model), 200), (Self.answer, 200)
+        ])
+        let reply = try await GeminiTestClock().client(transport).ask(
+            "Find a cafe", key: "test-key", model: GeminiClient.fallbackModel, tools: AssistantTools(app: AssistantAppStub())
+        )
+        XCTAssertEqual(reply, "I found a cafe.")
+        let paths = await transport.requests.compactMap { $0.url?.path }
+        XCTAssertEqual(paths, ["/v1beta/models/\(GeminiClient.fallbackModel):generateContent",
+                               "/v1beta/models", "/v1beta/models/\(model):generateContent"])
+    }
+
+    @MainActor func testRepeatedInvalidArgumentAfterDisablingThinkingFallsBack() async throws {
+        let model = "gemini-3.5-flash-lite"
+        let error = (#"{"error":{"message":"Invalid argument"}}"#, 400)
+        let transport = ScriptedGemini([error, error, (Self.models(model), 200), (Self.answer, 200)])
+        var changes: [String] = []
+        _ = try await GeminiTestClock().client(transport).ask(
+            "Find a cafe", key: "test-key", model: GeminiClient.fallbackModel, tools: AssistantTools(app: AssistantAppStub())
+        ) { changes.append($0) }
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map { $0.httpMethod }, ["POST", "POST", "GET", "POST"])
+        XCTAssertNotNil(try json(requests[0])["generationConfig"])
+        XCTAssertNil(try json(requests[1])["generationConfig"])
+        XCTAssertEqual(changes, [model])
+    }
+
+    @MainActor func testEmptyFallbackRepliesOnlyReportTheModelWithAFinalAnswer() async throws {
+        let working = "gemini-3.1-flash-lite"
+        let transport = ScriptedGemini([
+            (#"{"error":{"message":"This model is unavailable"}}"#, 400),
+            (Self.models("gemini-3.8-flash-lite", "gemini-3.5-flash-lite", "gemini-3.3-flash-lite", working), 200),
+            (Self.settingsCall, 200),
+            (#"{"candidates":[{"content":{"parts":[]}}]}"#, 200),
+            (#"{"candidates":[{"finishReason":"SAFETY","content":{"parts":[{"text":"hidden","thought":true}]}}]}"#, 200),
+            (#"{"candidates":[{"finishReason":"OTHER","content":{"parts":[{"text":" "}]}}]}"#, 200),
+            (Self.answer, 200)
+        ])
+        var changes: [String] = []
+        let reply = try await GeminiTestClock().client(transport).ask(
+            "Read settings", key: "test-key", model: GeminiClient.fallbackModel, tools: AssistantTools(app: AssistantAppStub())
+        ) { changes.append($0) }
+        XCTAssertEqual(reply, "I found a cafe.")
+        XCTAssertEqual(changes, [working])
+    }
+
+    @MainActor func testToolCallFollowedByMissingPartsNeverReportsAModelChange() async {
+        let transport = ScriptedGemini([
+            (Self.settingsCall, 200), (#"{"candidates":[{"content":{"role":"model"}}]}"#, 200),
+            (Self.models(GeminiClient.fallbackModel), 200)
+        ])
+        var changes: [String] = []
+        do {
+            _ = try await GeminiTestClock().client(transport).ask(
+                "Read settings", key: "test-key", model: "gemini-retired-pro", tools: AssistantTools(app: AssistantAppStub())
+            ) { changes.append($0) }
+            XCTFail("Expected unusable reply to fail")
+        } catch {
+            XCTAssertEqual(error as? GeminiError, .response)
+        }
+        XCTAssertTrue(changes.isEmpty)
     }
 
     @MainActor func testTimeoutRetriesEachModelOnceBeforeFallingBack() async throws {
@@ -630,13 +695,13 @@ final class GeminiAssistantTests: XCTestCase {
         let second: [String: Any] = ["kind": "wander", "center": id, "minutes": 20]
         let success = await tools.call("propose_plan", arguments: ["steps": [first, second]])
         XCTAssertNil(success["error"])
-        XCTAssertEqual(tools.steps.map(\.minutes), [0, 20])
+        XCTAssertEqual(tools.steps.map(\.minutes), [1, 20])
         XCTAssertEqual(tools.steps.first?.setup, .travel(to: app.cafe, mode: .drive))
         let unconnected = await tools.call("propose_plan", arguments: [
             "steps": [["kind": "stay", "at": id, "minutes": 30]]
         ])
         XCTAssertNotNil(unconnected["error"])
-        XCTAssertEqual(tools.steps.map(\.minutes), [0, 20])
+        XCTAssertEqual(tools.steps.map(\.minutes), [1, 20])
         XCTAssertTrue(app.prepared.isEmpty)
     }
 
@@ -659,6 +724,84 @@ final class GeminiAssistantTests: XCTestCase {
             XCTAssertNotNil(rejected["error"])
             XCTAssertEqual(tools.steps.map(\.minutes), [720, 239, 1])
         }
+    }
+
+    @MainActor func testUnestimatedTravelUsesModeAndPreviousStopAndCountsTowardThePlanCap() async throws {
+        let app = AssistantAppStub()
+        let start = Coordinate(latitude: 0, longitude: 0)
+        let end = MovementGeodesy.destination(from: start, bearing: 90, distance: 4_990)
+        app.location = start
+        app.saves = [.init(id: "home", kind: .home, name: "Home",
+                           setup: .teleport(.init(name: "Home", coordinate: start)))]
+        app.searchResults = { _, _, _ in [AssistantPlace(name: "Cafe", coordinate: end)] }
+        let tools = AssistantTools(app: app)
+        let cafe = try await lookup(tools)
+        let search = await tools.call("search_places", arguments: ["query": "Home"])
+        let places = try XCTUnwrap(search["places"] as? [[String: Any]])
+        let home = try XCTUnwrap(places.first?["id"] as? String)
+        let walk: [String: Any] = ["kind": "travel", "to": cafe, "mode": "walk"]
+        let bike: [String: Any] = ["kind": "travel", "to": home, "mode": "bike"]
+        let drive: [String: Any] = ["kind": "travel", "to": cafe, "mode": "drive"]
+        let plan = await tools.call("propose_plan", arguments: ["steps": [walk, bike, drive]])
+        let rows = try XCTUnwrap(plan["steps"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["minutes"] as? Int }, [78, 26, 10])
+        XCTAssertEqual(tools.steps.map(\.minutes), [78, 26, 10])
+
+        let stay: [String: Any] = ["kind": "stay", "at": cafe, "minutes": 720]
+        var secondStay: [String: Any] = ["kind": "stay", "at": cafe, "minutes": 126]
+        let atCap = await tools.call("propose_plan", arguments: ["steps": [walk, bike, drive, stay, secondStay]])
+        XCTAssertNil(atCap["error"])
+        secondStay["minutes"] = 127
+        let rejected = await tools.call("propose_plan", arguments: ["steps": [walk, bike, drive, stay, secondStay]])
+        let error = try XCTUnwrap(rejected["error"] as? String)
+        XCTAssertTrue(error.hasPrefix("Keep the plan to 16 hours or less."))
+        XCTAssertTrue(error.contains("Leg 1: walk 5 km from the current location to Cafe ≈ 1 h 18 min."))
+        XCTAssertTrue(error.contains("Leg 2: bike 5 km from Cafe to Home ≈ 26 min."))
+        XCTAssertTrue(error.contains("Leg 3: drive 5 km from Home to Cafe ≈ 10 min."))
+        XCTAssertEqual(tools.steps.map(\.minutes), [78, 26, 10, 720, 126])
+    }
+
+    @MainActor func testLongWalkReturnsLegEstimatesAndDriveThenWalkPasses() async throws {
+        let app = AssistantAppStub()
+        let start = Coordinate(latitude: 0, longitude: 0)
+        let market = MovementGeodesy.destination(from: start, bearing: 90, distance: 59_990)
+        let bell = MovementGeodesy.destination(from: market, bearing: 90, distance: 990)
+        let trail = MovementGeodesy.destination(from: bell, bearing: 90, distance: 990)
+        app.location = start
+        app.searchResults = { _, _, _ in [
+            AssistantPlace(name: "Reading Terminal Market", coordinate: market),
+            AssistantPlace(name: "Liberty Bell", coordinate: bell),
+            AssistantPlace(name: "Schuylkill River Trail", coordinate: trail)
+        ] }
+        let tools = AssistantTools(app: app)
+        let search = await tools.call("search_places", arguments: ["query": "Philadelphia stops"])
+        let places = try XCTUnwrap(search["places"] as? [[String: Any]])
+        let ids = try places.map { try XCTUnwrap($0["id"] as? String) }
+        XCTAssertEqual(ids.count, 3)
+        let walks: [[String: Any]] = ids.map { ["kind": "travel", "to": $0, "mode": "walk"] }
+        let firstWalk = try XCTUnwrap(walks.first)
+
+        let longLeg = await tools.call("propose_plan", arguments: ["steps": [firstWalk]])
+        let legError = try XCTUnwrap(longLeg["error"] as? String)
+        XCTAssertTrue(legError.hasPrefix("Keep each travel leg to 2 hours or less."))
+        XCTAssertTrue(legError.contains("Leg 1: walk 60 km from the current location to Reading Terminal Market ≈ 15 h 36 min."))
+        XCTAssertTrue(legError.contains("Use mode \"drive\" for legs longer than about 5 km unless the user asked to walk or bike that far."))
+
+        let overCap = await tools.call("propose_plan", arguments: ["steps": walks])
+        let capError = try XCTUnwrap(overCap["error"] as? String)
+        XCTAssertTrue(capError.hasPrefix("Keep the plan to 16 hours or less."))
+        XCTAssertTrue(capError.contains("Leg 2: walk 1 km from Reading Terminal Market to Liberty Bell ≈ 16 min."))
+        XCTAssertTrue(capError.contains("Leg 3: walk 1 km from Liberty Bell to Schuylkill River Trail ≈ 16 min."))
+        XCTAssertTrue(tools.steps.isEmpty)
+
+        var revised = walks
+        revised[0]["mode"] = "drive"
+        let plan = await tools.call("propose_plan", arguments: ["steps": revised])
+        XCTAssertNil(plan["error"])
+        XCTAssertEqual(tools.steps.map(\.minutes), [117, 16, 16])
+        XCTAssertEqual(tools.steps.map { $0.setup.title }, [
+            "Drive to Reading Terminal Market", "Walk to Liberty Bell", "Walk to Schuylkill River Trail"
+        ])
     }
 
     @MainActor func testPlaceSearchOffersGlobalAndLocalLandmarksAndBatchesRegionQueries() async throws {
@@ -746,19 +889,19 @@ final class GeminiAssistantTests: XCTestCase {
                 ["kind": "travel", "to": "@Cafe@", "mode": "drive"],
                 ["kind": "wander", "center": "@Cafe@", "start_place": "@Cafe@", "duration_minutes": 180],
                 ["kind": "travel", "to": "@Home@", "mode": "drive"]
-            ], [.init(setup: .travel(to: app.cafe, mode: .drive), minutes: 0),
+            ], [.init(setup: .travel(to: app.cafe, mode: .drive), minutes: 1),
                 .init(setup: .wander(wander), minutes: 180),
-                .init(setup: .travel(to: home, mode: .drive), minutes: 0)]),
+                .init(setup: .travel(to: home, mode: .drive), minutes: 1)]),
             ("Work at the café 9 to 5", [
                 ["kind": "travel", "to": "@Cafe@", "mode": "walk"],
                 ["kind": "stay", "at": "@Cafe@", "minutes": 480]
-            ], [.init(setup: .travel(to: app.cafe, mode: .walk), minutes: 0),
+            ], [.init(setup: .travel(to: app.cafe, mode: .walk), minutes: 7),
                 .init(setup: .stay(at: app.cafe), minutes: 480)]),
             ("Teleport to the café then walk home", [
                 ["kind": "teleport", "to": "@Cafe@"],
                 ["kind": "travel", "to": "@Home@", "mode": "walk"]
             ], [.init(setup: .teleport(app.cafe), minutes: 0),
-                .init(setup: .travel(to: home, mode: .walk), minutes: 0)])
+                .init(setup: .travel(to: home, mode: .walk), minutes: 7)])
         ]
         for (prompt, steps, expected) in cases {
             let tools = AssistantTools(app: app)
@@ -776,7 +919,8 @@ final class GeminiAssistantTests: XCTestCase {
 
     @MainActor func testSingleTravelPreparesARouteFromCurrentLocation() async throws {
         let app = AssistantAppStub()
-        let origin = AssistantPlace(name: "Current location", coordinate: try XCTUnwrap(app.location))
+        let origin = AssistantPlace(name: "Current location", coordinate: try XCTUnwrap(app.location),
+                                    isCurrentLocation: true)
         for (prompt, mode) in [("Start walking to the train station now", TravelMode.walk),
                                ("Go to the nearest pharmacy by bike", .bike), ("Drive to the cafe", .drive)] {
             let transport = try toolScript([

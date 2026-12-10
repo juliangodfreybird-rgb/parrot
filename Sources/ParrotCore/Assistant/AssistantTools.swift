@@ -8,15 +8,17 @@ public struct AssistantPlace: Sendable, Equatable {
     public let openingHours: String?
     public let locality: String?
     public let country: String?
+    public let isCurrentLocation: Bool
 
     public init(name: String, coordinate: Coordinate, address: String? = nil, openingHours: String? = nil,
-                locality: String? = nil, country: String? = nil) {
+                locality: String? = nil, country: String? = nil, isCurrentLocation: Bool = false) {
         self.name = name
         self.coordinate = coordinate
         self.address = address
         self.openingHours = openingHours
         self.locality = locality
         self.country = country
+        self.isCurrentLocation = isCurrentLocation
     }
 }
 
@@ -66,36 +68,116 @@ public struct AssistantStep: Sendable, Equatable {
     static let countRange = 1...8
     static let minuteRange = 1...720
     static let maximumTotalMinutes = 960
+    private static let maximumTravelMinutes = 120
 
-    public static func validate(_ steps: [Self]) throws(AssistantToolError) {
+    public static func estimatedTravelMinutes(mode: TravelMode, waypoints: [Coordinate]) -> Int {
+        let kilometersPerHour: Double = switch mode {
+        case .walk: 5
+        case .bike: 15
+        case .drive: 40
+        }
+        return max(1, Int((travelMeters(waypoints) * 1.3 * 60 / (kilometersPerHour * 1_000)).rounded(.up)))
+    }
+
+    private static func travelMeters(_ waypoints: [Coordinate]) -> Double {
+        zip(waypoints, waypoints.dropFirst()).reduce(0.0) {
+            $0 + MovementGeodesy.distance(from: $1.0, to: $1.1)
+        }
+    }
+
+    private static func travelSummary(
+        number: Int, mode: TravelMode, waypoints: [Coordinate], from: String, to: String, minutes: Int
+    ) -> String {
+        var distance = ""
+        if waypoints.count >= 2, waypoints.allSatisfy(\.isValid) {
+            let kilometers = Int((travelMeters(waypoints) / 1_000).rounded())
+            distance = kilometers == 0 ? " <1 km" : " \(kilometers) km"
+        }
+        let duration = switch (minutes / 60, minutes % 60) {
+        case (0, let remainder): "\(remainder) min"
+        case (let hours, 0): "\(hours) h"
+        case (let hours, let remainder): "\(hours) h \(remainder) min"
+        }
+        return "Leg \(number): \(mode.rawValue)\(distance) from \(from) to \(to) ≈ \(duration)."
+    }
+
+    @discardableResult
+    public static func validate(_ steps: [Self], from origin: Coordinate? = nil) throws(AssistantToolError) -> [Self] {
         guard countRange.contains(steps.count) else {
             throw AssistantToolError("A plan needs 1–8 steps.")
         }
         var arrival: Coordinate?
+        var position = origin
+        var positionName = "the current location"
+        var travelSummaries: [String] = []
+        var hasLongTravel = false
+        var validated: [Self] = []
         for step in steps {
+            var minutes = step.minutes
             switch step.setup {
-            case let .travel(place, _), let .teleport(place):
+            case let .travel(place, mode):
+                let start = position.flatMap { $0.isValid ? $0 : nil }
+                guard minutes != 0 || start != nil else {
+                    throw AssistantToolError("Parrot couldn’t estimate travel from your current location. Allow location access or start with a Teleport step.")
+                }
+                let points = [start].compactMap { $0 } + [place.coordinate]
+                if minutes >= 0, start != nil {
+                    minutes = max(minutes, estimatedTravelMinutes(mode: mode, waypoints: points))
+                }
+                travelSummaries.append(travelSummary(number: travelSummaries.count + 1, mode: mode, waypoints: points,
+                                                     from: positionName, to: place.name, minutes: minutes))
                 arrival = place.coordinate
+                position = arrival
+                positionName = place.name
+            case let .teleport(place):
+                arrival = place.coordinate
+                position = arrival
+                positionName = place.name
             case let .stay(place):
                 guard arrival == place.coordinate else {
                     throw AssistantToolError("Put a travel step to the same place before a stay.")
                 }
-            case let .route(stops, _, _):
+            case let .route(stops, mode, _):
+                let points = [position].compactMap { $0 } + stops.map(\.coordinate)
+                if minutes == 0 {
+                    minutes = estimatedTravelMinutes(mode: mode, waypoints: points)
+                }
+                let destination = stops.last?.name ?? "the destination"
+                travelSummaries.append(travelSummary(number: travelSummaries.count + 1, mode: mode, waypoints: points,
+                                                     from: position == nil ? stops.first?.name ?? positionName : positionName,
+                                                     to: destination, minutes: minutes))
                 arrival = stops.last?.coordinate
-            case .wander, .house:
+                position = arrival
+                positionName = destination
+            case let .wander(area):
                 arrival = nil
+                position = area.startPoint ?? area.center
+                positionName = "the wander area"
+            case let .house(area):
+                arrival = nil
+                position = area.outline.first
+                positionName = "the house"
             }
-            if step.minutes == 0 {
-                if step.setup.endsOnArrival { continue }
-                if case .teleport = step.setup { continue }
+            if step.setup.endsOnArrival {
+                guard minutes >= 1 else { throw AssistantToolError("Travel estimates must be positive.") }
+                hasLongTravel = hasLongTravel || minutes > maximumTravelMinutes
+            } else if !minuteRange.contains(minutes) {
+                guard minutes == 0, case .teleport = step.setup else {
+                    throw AssistantToolError("Step durations must be from 1 minute to 12 hours.")
+                }
             }
-            guard minuteRange.contains(step.minutes) else {
-                throw AssistantToolError("Step durations must be from 1 minute to 12 hours.")
-            }
+            validated.append(Self(setup: step.setup, minutes: minutes))
         }
-        guard steps.reduce(0, { $0 + $1.minutes }) <= maximumTotalMinutes else {
-            throw AssistantToolError("Keep the plan to 16 hours or less.")
+        let exceedsPlanCap = validated.reduce(0) { $0 + min($1.minutes, maximumTotalMinutes + 1) } > maximumTotalMinutes
+        if exceedsPlanCap || hasLongTravel {
+            let reason = exceedsPlanCap
+                ? "Keep the plan to 16 hours or less."
+                : "Keep each travel leg to 2 hours or less."
+            guard !travelSummaries.isEmpty else { throw AssistantToolError(reason) }
+            let guidance = "Use mode \"drive\" for legs longer than about 5 km unless the user asked to walk or bike that far. Shorten the itinerary if needed."
+            throw AssistantToolError(([reason] + travelSummaries + [guidance]).joined(separator: "\n"))
         }
+        return validated
     }
 }
 
@@ -278,7 +360,7 @@ public final class AssistantTools {
         case "set_up":
             try requireEditable()
             let origin = if args["to"] != nil, args["kind"] as? String == "route", args["saved_id"] == nil {
-                try await currentPlace()
+                try await currentPlace(isRouteOrigin: true)
             } else { nil as AssistantPlace? }
             let setup = try parseSetup(args, routeOrigin: origin)
             let duration = try integer(args, "duration_minutes", range: AssistantStep.minuteRange)
@@ -324,8 +406,11 @@ public final class AssistantTools {
                 throw AssistantToolError("Provide 1–8 steps.")
             }
             let proposed = try entries.map(parseStep)
-            try AssistantStep.validate(proposed)
-            steps = proposed
+            let origin = if proposed.first?.setup.endsOnArrival == true {
+                await app.currentLocation()
+            } else { nil as Coordinate? }
+            try requireEditable()
+            steps = try AssistantStep.validate(proposed, from: origin)
             return ["steps": steps.map { ["setup": $0.setup.title, "minutes": $0.minutes] }]
         default:
             throw AssistantToolError("Unknown tool. Only setup tools are available.")
@@ -429,12 +514,12 @@ public final class AssistantTools {
         return query
     }
 
-    private func currentPlace() async throws -> AssistantPlace {
+    private func currentPlace(isRouteOrigin: Bool = false) async throws -> AssistantPlace {
         guard let coordinate = await app.currentLocation(), coordinate.isValid else {
             throw AssistantToolError("Parrot couldn’t find your current location. Allow location access or specify a place.")
         }
         try Task.checkCancellation()
-        return AssistantPlace(name: "Current location", coordinate: coordinate)
+        return AssistantPlace(name: "Current location", coordinate: coordinate, isCurrentLocation: isRouteOrigin)
     }
 
     private func requireEditable() throws {

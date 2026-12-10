@@ -45,7 +45,7 @@ extension AssistantTools {
             "to": string("Destination place ID for travel or teleport."),
             "at": string("Place ID for stay, immediately after arriving there."),
             "center": string("Place ID for the Town Wander center."),
-            "mode": string("walk, bike or drive for travel. walk or bike for wander. Defaults to walk."),
+            "mode": string("Choose per leg. In town, use the requested mode or walk. Drive between towns (about 5 km or more) unless asked otherwise. Wander uses walk or bike."),
             "radius_meters": whole("Town Wander radius in meters, 50–10000."),
             "start_place": startPlace,
             "duration_minutes": whole("For Wander only, an alternative to minutes."),

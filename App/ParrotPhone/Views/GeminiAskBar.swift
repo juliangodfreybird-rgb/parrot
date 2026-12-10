@@ -87,8 +87,7 @@ struct GeminiAskBar: View {
             ForEach(conversation.steps.indices, id: \.self) { index in
                 let step = conversation.steps[index]
                 if step.setup.endsOnArrival {
-                    let estimate = step.minutes > 0 ? "Est. \(step.minutes) min, " : ""
-                    Text("\(index + 1). \(step.setup.title) · \(estimate)ends on arrival")
+                    Text("\(index + 1). \(step.setup.title) · Est. \(step.minutes) min, ends on arrival")
                 } else if step.minutes == 0 {
                     Text("\(index + 1). \(step.setup.title)")
                 } else {

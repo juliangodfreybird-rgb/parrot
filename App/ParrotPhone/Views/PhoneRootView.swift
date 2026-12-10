@@ -852,7 +852,9 @@ struct PhoneRootView: View {
             tab = .teleport
             selectPlace(PlaceResult(name: place.name, subtitle: place.address ?? "", coordinate: place.coordinate))
         case let .route(stops, mode, speed):
-            let waypoints = stops.map { PhoneRouteWaypoint(coordinate: $0.coordinate, name: $0.name) }
+            let waypoints = stops.map {
+                PhoneRouteWaypoint(coordinate: $0.coordinate, name: $0.name, isCurrentLocation: $0.isCurrentLocation)
+            }
             guard routeDraft.load(mode: mode, waypoints: waypoints) else {
                 throw AssistantToolError(SavedLoad.blockedMessage)
             }

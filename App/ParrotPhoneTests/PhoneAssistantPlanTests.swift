@@ -36,7 +36,7 @@ import Testing
     }
 
     @Test func timedTeleportHoldsThenHandsOffToAConnectingRouteInTheStepMode() async throws {
-        let (session, control, planner) = makePlanSession(duration: { _ in .milliseconds(150) })
+        let (session, control, planner) = makePlanSession(duration: { $0 == 1 ? .milliseconds(150) : .seconds($0 * 60) })
         let trail = origin.moved(meters: 0.5, heading: 0)
         let farEnd = trail.moved(meters: 20, heading: 90)
         let park = try #require(WanderArea(parkPaths: [[trail, farEnd]], mode: .bike))
@@ -58,7 +58,7 @@ import Testing
     }
 
     @Test func travelArrivesBeforeStayAndNextTravelStartsAtTheHeldFix() async throws {
-        let (session, control, planner) = makePlanSession(duration: { _ in .milliseconds(300) })
+        let (session, control, planner) = makePlanSession(duration: { $0 == 30 ? .milliseconds(300) : .seconds($0 * 60) })
         let destination = origin.moved(meters: 0.3, heading: 90)
         let end = destination.moved(meters: 0.3, heading: 90)
         await session.teleport(to: origin)
@@ -79,6 +79,28 @@ import Testing
         #expect(control.location == end)
         #expect(teleports.isEmpty)
         #expect(session.message == nil)
+    }
+
+    @Test func travelDeadlineStopsPlaybackAndDoesNotAdvanceThePlan() async throws {
+        var durations: [Int] = []
+        let (session, control, _) = makePlanSession(duration: { minutes in
+            durations.append(minutes)
+            return .milliseconds(100)
+        })
+        await session.teleport(to: origin)
+        let destination = origin.moved(meters: 1_000, heading: 90)
+        let next = origin.moved(meters: 1_000, heading: 0)
+        try session.startAssistantPlan([
+            .init(setup: .travel(to: place(destination), mode: .walk), minutes: 0),
+            .init(setup: .teleport(place(next)), minutes: 0)
+        ])
+
+        #expect(await waitUntil { !session.isRunningAssistantPlan })
+        #expect(durations == [58]) // Sixteen estimated minutes, tripled, plus ten.
+        #expect(session.message == "Plan ended. Travel took too long to reach the destination.")
+        #expect(!session.hasPlayback)
+        #expect(!control.writes.contains(destination))
+        #expect(!control.writes.contains(next))
     }
 
     @Test func skipCancelsTheOldPlannerAndNormalStopEndsThePlan() async throws {

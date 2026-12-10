@@ -102,20 +102,27 @@ private struct GeminiQuotaFailure: Error {
     }
 }
 
-private struct GeminiThinkingRejected: Error {}
+private struct GeminiThinkingRejected: Error {
+    let message: String
+}
 
 private struct GeminiModelUnavailable: Error {
     let suggestedModel: String?
 
     init?(status: Int, error: [String: Any]?) {
         let message = error?["message"] as? String ?? ""
-        let unavailable = #"(?i)\b(?:unsupported|not supported|does not support|unavailable|not available|no longer available|not found)\b"#
-        let describesUnavailability = message.range(of: unavailable, options: .regularExpression) != nil
+        let unavailable = #"\b(?:unsupported|not supported|does not support|unavailable|not available|no longer available|not found)\b"#
+        let options: String.CompareOptions = [.caseInsensitive, .regularExpression]
+        let describesUnavailability = message.range(of: unavailable, options: options) != nil
+        // A thinking error can also mention the model. Require the availability claim to describe the model itself.
+        let explicitModelFailure = #"\bmodels?(?:[ /](?:models/)?gemini-[\w.-]+)?\s+(?:(?:is|are)\s+)?\#(unavailable)(?!\s+(?:for |with )?thinking)|\b(?:unsupported|unavailable)\s+model\b"#
         switch status {
         case 404 where error?["status"] as? String == "NOT_FOUND" || describesUnavailability:
             break
         case 400 where describesUnavailability
-            && message.range(of: #"(?i)\bmodels?\b"#, options: .regularExpression) != nil:
+            && message.range(of: #"\bmodels?\b"#, options: options) != nil
+            && (!message.localizedCaseInsensitiveContains("thinking")
+                || message.range(of: explicitModelFailure, options: options) != nil):
             break
         default:
             return nil
@@ -202,11 +209,11 @@ public struct GeminiClient {
                     migrateToLite: Bool = true,
                     onModelChange: @escaping @MainActor @Sendable (String) -> Void = { _ in }) async throws -> String {
         let deadline = now().advanced(by: Self.questionTimeout)
-        let answer: @MainActor @Sendable () async throws -> String = {
+        let answer: @MainActor @Sendable () async throws -> Answer = {
             try await self.answer(prompt, key: key, model: model, tools: tools, migrateToLite: migrateToLite,
-                                  deadline: deadline, onModelChange: onModelChange)
+                                  deadline: deadline)
         }
-        return try await withThrowingTaskGroup(of: String.self) { group in
+        let reply = try await withThrowingTaskGroup(of: Answer.self) { group in
             group.addTask {
                 try await Task.sleep(until: deadline)
                 throw GeminiError.timeout
@@ -214,26 +221,31 @@ public struct GeminiClient {
             group.addTask { try await answer() }
             defer { group.cancelAll() }
             guard let reply = try await group.next() else { throw CancellationError() }
-            try Task.checkCancellation()
             return reply
         }
+        try Task.checkCancellation()
+        if let model = reply.modelChange { onModelChange(model) }
+        return reply.text
+    }
+
+    private struct Answer: Sendable {
+        let text: String
+        let modelChange: String?
     }
 
     private func answer(_ prompt: String, key: String, model: String, tools: AssistantTools,
-                        migrateToLite: Bool, deadline: ContinuousClock.Instant,
-                        onModelChange: (String) -> Void) async throws -> String {
+                        migrateToLite: Bool, deadline: ContinuousClock.Instant) async throws -> Answer {
         guard !key.isEmpty else { throw GeminiError.key }
         guard !prompt.contains(key) else { throw GeminiError.keyInMessage }
         let keepModel = Self.isPreferredModel(model) && (!migrateToLite || model.contains("-lite"))
         var id = keepModel ? model : Self.fallbackModel
         guard !model.contains(key), !id.contains(key) else { throw GeminiError.key }
-        // Report a successful migration even if fallback returns to the stored model.
-        var lastWorkingModel: String? = keepModel ? model : nil
         var fallbackModels: Set<String>?
         var unavailableModels: Set<String> = []
         var timedOutModels: Set<String> = []
         var requestedModels: Set<String> = []
         var modelsWithoutThinking: Set<String> = []
+        var thinkingRetryMessage: String?
         var hitDailyQuota = false
         var quotaWaits = 0
         var lastRequestStart: ContinuousClock.Instant?
@@ -288,6 +300,8 @@ public struct GeminiClient {
         while true {
             let url = Self.endpoint.appending(path: "models/\(id):generateContent")
             let firstRequest = requestedModels.insert(id).inserted
+            let originalThinkingRejection = thinkingRetryMessage
+            thinkingRetryMessage = nil
             var body: [String: Any] = [
                 "systemInstruction": ["parts": [["text": Self.systemPrompt]]],
                 "contents": contents,
@@ -299,9 +313,15 @@ public struct GeminiClient {
             let response: [String: Any]
             do {
                 response = try await pacedRequest(url, body: body)
-            } catch is GeminiThinkingRejected {
-                guard firstRequest else { throw GeminiError.rejected }
-                modelsWithoutThinking.insert(id)
+            } catch let rejection as GeminiThinkingRejected {
+                if firstRequest {
+                    modelsWithoutThinking.insert(id)
+                    thinkingRetryMessage = rejection.message
+                } else if originalThinkingRejection == rejection.message {
+                    id = try await nextModel(after: id, failure: .rejected)
+                } else {
+                    throw GeminiError.rejected
+                }
                 continue
             } catch let unavailable as GeminiModelUnavailable {
                 id = try await nextModel(after: id, suggested: unavailable.suggestedModel, failure: .rejected)
@@ -325,29 +345,35 @@ public struct GeminiClient {
                 }
                 continue
             }
-            guard let content = (response["candidates"] as? [[String: Any]])?.first?["content"] as? [String: Any],
-                  let parts = content["parts"] as? [[String: Any]] else { throw GeminiError.response }
+            let candidate = (response["candidates"] as? [[String: Any]])?.first
+            let content = candidate?["content"] as? [String: Any] ?? [:]
+            let parts = content["parts"] as? [[String: Any]] ?? []
             guard !Self.containsKey(content, key: key) else { throw GeminiError.response }
-            if id != lastWorkingModel {
-                onModelChange(id)
-                lastWorkingModel = id
+            let reply = parts.filter { $0["thought"] as? Bool != true }
+                .compactMap { $0["text"] as? String }.joined(separator: " ")
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let finishReason = candidate?["finishReason"] as? String
+            if parts.isEmpty || (reply.isEmpty && (finishReason == "SAFETY" || finishReason == "OTHER")) {
+                id = try await nextModel(after: id, failure: .response)
+                continue
             }
             let calls = parts.compactMap { $0["functionCall"] as? [String: Any] }
             if calls.isEmpty {
-                let reply = parts.filter { $0["thought"] as? Bool != true }
-                    .compactMap { $0["text"] as? String }.joined(separator: " ")
-                    .split(whereSeparator: \.isWhitespace).joined(separator: " ")
                 guard !reply.isEmpty else { throw GeminiError.response }
+                // Report a successful migration even if fallback returns to the stored model.
+                let modelChange = keepModel && id == model ? nil : id
                 if tools.hasSetup, !reply.hasSuffix(Self.startInstruction) {
                     let summary = reply.replacingOccurrences(
                         of: #"(?i)(?:^|(?<=[.!?])\s+)(?:press|tap|hit|select)\s+.*\bstart\b[^.!?]*[.!?]?$"#,
                         with: "", options: .regularExpression
                     )
-                    guard let last = summary.last else { return Self.startInstruction }
+                    guard let last = summary.last else {
+                        return Answer(text: Self.startInstruction, modelChange: modelChange)
+                    }
                     let punctuation = ".!?".contains(last) ? "" : "."
-                    return summary + punctuation + " " + Self.startInstruction
+                    return Answer(text: summary + punctuation + " " + Self.startInstruction, modelChange: modelChange)
                 }
-                return reply
+                return Answer(text: reply, modelChange: modelChange)
             }
             guard round < Self.maxToolRounds, calls.count <= 12 else { throw GeminiError.toolLimit }
             contents.append(content)
@@ -413,11 +439,11 @@ public struct GeminiClient {
                    details?.contains(where: { ($0["reason"] as? String)?.hasPrefix("API_KEY_") == true }) == true {
                     throw GeminiError.key
                 }
+                if let unavailable = GeminiModelUnavailable(status: status, error: error) { throw unavailable }
                 if status == 400, body != nil, let message = error?["message"] as? String,
                    message.range(of: #"(?i)thinking|\binvalid[\s_]+argument\b"#, options: .regularExpression) != nil {
-                    throw GeminiThinkingRejected()
+                    throw GeminiThinkingRejected(message: message)
                 }
-                if let unavailable = GeminiModelUnavailable(status: status, error: error) { throw unavailable }
                 throw GeminiError.rejected
             case 500...599: throw GeminiError.network
             default: throw GeminiError.rejected
@@ -456,14 +482,15 @@ public struct GeminiClient {
 
     For multiple activities use propose_plan. Travel goes to a place by walk, bike or drive from where the previous
     step ended. Stay holds at the same place after arrival for the given minutes. Wander uses a center, radius,
-    minutes and optional start_place. House uses minutes and a saved or verified outline. Teleport jumps to a place
-    only if explicitly requested. Use walking between nearby stops when the user gives no other mode.
+    minutes and optional start_place. House uses minutes and a saved or verified outline.
+    Choose mode per leg. Within town, use the user's stated mode or default to walk. Drive to another town or city
+    (about 5 km or more) unless the user asks otherwise. Use Teleport only if explicitly requested (teleport or jump).
     For work hours at a named place, travel there and stay for the requested time (9 to 5 is 480 minutes).
     Examples:
     - Drive to Princeton, wander for three hours, then drive to saved Home.
     - Walk to a café near Nassau Street and stay for coffee, walk to a bookstore and stay to browse,
       walk to a park and stay thirty minutes, then walk to saved Home.
-    - Travel to Reading Terminal Market and stay for lunch, walk to the Liberty Bell and stay for a visit,
+    - From Princeton, drive to Reading Terminal Market and stay for lunch, walk to the Liberty Bell and stay for a visit,
       then walk to the Schuylkill River Trail and wander there for an hour.
     - Teleport to Times Square, then walk to Central Park.
     """
