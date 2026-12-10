@@ -8,6 +8,7 @@ enum PhoneConnectionStatus: Sendable, Equatable { case notConnected, ready }
 protocol PhoneLocationControl: AnyObject {
     var status: PhoneConnectionStatus { get }
     var setupMessage: String? { get }
+    var isTestingConnection: Bool { get }
     var developerModeEnabled: Bool? { get }
     func setLocation(_ c: Coordinate) async throws
     func setRouteLocation(_ c: Coordinate) async throws
@@ -20,6 +21,7 @@ protocol PhoneLocationControl: AnyObject {
 
 extension PhoneLocationControl {
     var setupMessage: String? { nil }
+    var isTestingConnection: Bool { false }
     var developerModeEnabled: Bool? { status == .ready ? true : nil }
 
     func setRouteLocation(_ c: Coordinate) async throws { try await setLocation(c) }

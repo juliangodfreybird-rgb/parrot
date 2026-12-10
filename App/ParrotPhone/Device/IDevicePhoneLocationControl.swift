@@ -6,6 +6,7 @@ import ParrotCore
 final class IDevicePhoneLocationControl: PhoneLocationControl {
     private(set) var linkStatus: DeviceLinkStatus = .disconnected
     var status: PhoneConnectionStatus { linkStatus == .ready ? .ready : .notConnected }
+    var isTestingConnection: Bool { connectionTest != nil }
 
     var setupMessage: String? {
         switch linkStatus {
@@ -27,6 +28,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
     private let automaticallyResends: Bool
     private let sleep: @Sendable (Duration) async throws -> Void
 
+    private var connectionTest: Task<PhoneConnectionStatus, Never>?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var resendTask: Task<Void, Never>?
     @ObservationIgnored private var pairing: PairingFile?
@@ -63,17 +65,28 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
     }
 
     func testConnection() async -> PhoneConnectionStatus {
-        await withOperation {
-            if !needsRestore { _ = await refreshPairing() }
-            return await link.status == .ready ? .ready : .notConnected
+        if let connectionTest { return await connectionTest.value }
+        // The app owns this test so dismissing Setup cannot cancel a tunnel rebuild.
+        let test = Task<PhoneConnectionStatus, Never> {
+            defer { connectionTest = nil }
+            return await withOperation {
+                if needsRestore, let pairing {
+                    await checkLocationConnection(pairing, reason: "Setup")
+                } else {
+                    _ = await refreshPairing(testingConnection: true)
+                }
+                return await link.status == .ready ? .ready : .notConnected
+            }
         }
+        connectionTest = test
+        return await test.value
     }
 
     func deleteDeveloperImage() async throws {
         try await withOperation { try await DDIDownloader.shared.delete() }
     }
 
-    private func refreshPairing() async -> Bool {
+    private func refreshPairing(testingConnection: Bool = false) async -> Bool {
         guard !Task.isCancelled else { return false }
         let file: PairingFile?
         do {
@@ -91,7 +104,10 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
 
         if let file, file == pairing {
             if needsRestore { return false }
-            if await link.status == .ready { return false }
+            if await link.status == .ready {
+                if testingConnection { await checkLocationConnection(file, reason: "Setup") }
+                return false
+            }
         }
         let endedSimulation = needsRestore
         if endedSimulation {
@@ -135,25 +151,6 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
             needsRestore = true
             try await sendLocation(coordinate)
             startResending()
-        }
-    }
-
-    /// Route writes stay on their original channel. A lost channel ends playback.
-    func setRouteLocation(_ coordinate: Coordinate) async throws {
-        try await withOperation {
-            try Task.checkCancellation()
-            guard coordinate.isValid else { throw DeviceLinkError.invalidCoordinate }
-            needsRestore = true
-            do {
-                try await link.setLocation(coordinate)
-                current = coordinate
-                startResending()
-            } catch {
-                ParrotLog.failure(.connection, "IDevicePhoneLocationControl.setRouteLocation", error)
-                current = nil
-                stopResending()
-                throw error
-            }
         }
     }
 
@@ -201,13 +198,7 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
             stopResending()
             current = nil
             guard needsRestore else { return }
-            if await link.status == .ready {
-                try await link.clear(reconnectWith: pairing)
-            } else {
-                guard let pairing else { throw DeviceLinkError.disconnected }
-                try await link.connect(pairing: pairing)
-                try await link.clear()
-            }
+            try await link.clear(reconnectWith: pairing)
             needsRestore = false
         }
     }
@@ -222,8 +213,21 @@ final class IDevicePhoneLocationControl: PhoneLocationControl {
     func refreshLocationConnectionAfterBackground() async {
         await withOperation {
             guard !Task.isCancelled, let pairing else { return }
-            // DeviceLink publishes a failure if the idle connection cannot be recovered.
-            await ParrotLog.optionalAsync(.connection, "IDevicePhoneLocationControl.refreshLocationConnectionAfterBackground", operation: { try await link.refreshLocationConnectionIfIdle(pairing: pairing, holding: current) })
+            await checkLocationConnection(pairing, reason: "Foreground")
+        }
+    }
+
+    private func checkLocationConnection(_ pairing: PairingFile, reason: String) async {
+        ParrotLog.write(.connection, "\(reason) location connection check started")
+        do {
+            try await link.checkLocationConnection(pairing: pairing, holding: current)
+            ParrotLog.write(.connection, "\(reason) location connection check succeeded")
+        } catch {
+            ParrotLog.failure(.connection, "\(reason) location connection check", error)
+            if !(error is CancellationError) {
+                current = nil
+                stopResending()
+            }
         }
     }
 

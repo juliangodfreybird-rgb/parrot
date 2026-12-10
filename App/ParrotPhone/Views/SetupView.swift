@@ -20,6 +20,8 @@ struct SetupView: View {
         model.control.developerModeEnabled ?? developerModeConfirmed
     }
 
+    private var connectionTestInProgress: Bool { isTesting || model.control.isTestingConnection }
+
     var body: some View {
         List {
             section(1, title: "Turn on LocalDevVPN", complete: vpnDetected || vpnConfirmed) {
@@ -60,7 +62,7 @@ struct SetupView: View {
                 }
             }
             section(4, title: "Test the connection", complete: testResult == .ready && model.isConnected) {
-                if isTesting {
+                if connectionTestInProgress {
                     ProgressView(model.control.setupMessage ?? "Testing this iPhone…")
                 } else if testResult == .ready, model.isConnected {
                     Text("Parrot is ready to change this iPhone’s location.")
@@ -76,12 +78,12 @@ struct SetupView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 Button("Test connection") {
-                    guard !isTesting else { return }
+                    guard !connectionTestInProgress else { return }
                     isTesting = true
                 }
                 .buttonStyle(ParrotPrimaryButtonStyle())
-                .disabled(isTesting)
-                if !isTesting, testResult == .notConnected {
+                .disabled(connectionTestInProgress)
+                if !connectionTestInProgress, testResult == .notConnected {
                     ShareLink(item: DiagnosticsExport(header: DiagnosticsExport.deviceHeader),
                               preview: SharePreview("Export activity log")) {
                         Label("Export activity log", systemImage: "square.and.arrow.up")
@@ -106,7 +108,10 @@ struct SetupView: View {
             ParrotLog.write(.ui, "Setup connection test started")
             let revision = store.revision
             let result = await model.control.testConnection()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                ParrotLog.write(.ui, "Setup connection test view dismissed", level: .debug)
+                return
+            }
             if revision == store.revision {
                 testResult = result
                 if result == .ready {

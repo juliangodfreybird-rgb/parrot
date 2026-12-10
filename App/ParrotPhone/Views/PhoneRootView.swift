@@ -34,7 +34,7 @@ struct PhoneRootView: View {
     private static let initialCenter = Coordinate(latitude: 37.3349, longitude: -122.0090)
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var backgroundedAt: ContinuousClock.Instant?
+    @State private var wasBackgrounded = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("phoneMapAppearance") private var mapAppearance = MapAppearance.standard
     @AppStorage("joystickVisible") private var joystickVisible = false
@@ -542,11 +542,10 @@ struct PhoneRootView: View {
                 if phase == .active { pairingStore.checkInstallerPairing() }
                 if phase == .background {
                     currentSpotDeadline = nil
-                    backgroundedAt = .now
-                } else if phase == .active, let backgroundedAt {
-                    self.backgroundedAt = nil
-                    if ContinuousClock.now - backgroundedAt > .seconds(60),
-                       let control = session.control as? IDevicePhoneLocationControl {
+                    wasBackgrounded = true
+                } else if phase == .active, wasBackgrounded {
+                    wasBackgrounded = false
+                    if let control = session.control as? IDevicePhoneLocationControl {
                         Task { await control.refreshLocationConnectionAfterBackground() }
                     }
                 }

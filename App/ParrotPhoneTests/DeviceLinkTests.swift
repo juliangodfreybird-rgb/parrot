@@ -19,6 +19,7 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
     private var mounted: Bool
     private var faults: [DeviceLinkError?]
     private var clearFaults: [DeviceLinkError]
+    private var openFaults: [DeviceLinkError?]
     private let connectError: DeviceLinkError?
     private let mountError: DeviceLinkError?
     private let mountBecomesVisible: Bool
@@ -27,7 +28,7 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
 
     init(mounted: Bool = true, modeEnabled: Bool = true, connectError: DeviceLinkError? = nil,
          mountError: DeviceLinkError? = nil, faults: [DeviceLinkError?] = [],
-         clearFaults: [DeviceLinkError] = [], mountBecomesVisible: Bool = true) {
+         clearFaults: [DeviceLinkError] = [], openFaults: [DeviceLinkError?] = [], mountBecomesVisible: Bool = true) {
         self.mounted = mounted
         self.modeEnabled = modeEnabled
         self.connectError = connectError
@@ -35,6 +36,7 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
         self.mountBecomesVisible = mountBecomesVisible
         self.faults = faults
         self.clearFaults = clearFaults
+        self.openFaults = openFaults
     }
 
     var calls: [Call] { lock.withLock { history } }
@@ -69,7 +71,10 @@ private final class FakeDeviceFFI: DeviceFFI, @unchecked Sendable {
         mounted = mountBecomesVisible
     }
 
-    func openLocationSimulation() throws(DeviceLinkError) { record(.open) }
+    func openLocationSimulation() throws(DeviceLinkError) {
+        record(.open)
+        if !openFaults.isEmpty, let error = openFaults.removeFirst() { throw error }
+    }
 
     func setLocation(_ coordinate: Coordinate) throws(DeviceLinkError) {
         record(.location(coordinate))
@@ -285,6 +290,7 @@ private struct ResendClock: Sendable {
 
     @Test func locationCommandRetryPolicy() {
         #expect(DeviceLinkError.connectionLost.shouldRetryLocationCommand(hasPairing: true, alreadyRetried: false))
+        #expect(DeviceLinkError.disconnected.shouldRetryLocationCommand(hasPairing: true, alreadyRetried: false))
         #expect(!DeviceLinkError.connectionLost.shouldRetryLocationCommand(hasPairing: false, alreadyRetried: false))
         #expect(!DeviceLinkError.connectionLost.shouldRetryLocationCommand(hasPairing: true, alreadyRetried: true))
         #expect(!DeviceLinkError.needsVPN.shouldRetryLocationCommand(hasPairing: true, alreadyRetried: false))
@@ -317,6 +323,105 @@ private struct ResendClock: Sendable {
         #expect(await link.status == .ready)
         await control.disconnect()
         #expect(await statuses.next() == .disconnected)
+    }
+
+    @Test(arguments: [DeviceLinkError.connectionLost, .disconnected])
+    func routeWriteRebuildsTunnelAndRetries(_ error: DeviceLinkError) async throws {
+        let ffi = FakeDeviceFFI(faults: [error])
+        let link = DeviceLink(ffi: ffi)
+        let control = IDevicePhoneLocationControl(link: link, automaticallyResends: false)
+        try await control.connect(pairing: pairing)
+        let deadline = ContinuousClock.now + .seconds(1)
+        while control.status != .ready, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(control.status == .ready)
+        let service = PhoneLocationService(control: control)
+        let phone = PhoneLocationService.udid
+        let binding = try await service.bindRouteLocation(udid: phone)
+
+        _ = try await service.setRouteLocation(first, udid: phone, binding: binding,
+                                               continuing: nil, onSubmit: { _ in })
+
+        #expect(await service.fenceLocationWrites(udid: phone, binding: binding) == .settled)
+        #expect(ffi.calls.suffix(7) == [.location(first), .close, .connect(.rppairing),
+                                        .developerMode, .lookup, .open, .location(first)])
+        #expect(await link.status == .ready)
+    }
+
+    @Test func setupTestReconnectsAfterAnUnconfirmedRouteWrite() async throws {
+        let ffi = FakeDeviceFFI(faults: [.connectionLost, .connectionLost])
+        let link = DeviceLink(ffi: ffi)
+        let control = IDevicePhoneLocationControl(link: link, loadPairing: { pairing }, automaticallyResends: false)
+        try await control.connect(pairing: pairing)
+
+        await #expect(throws: DeviceLinkError.connectionLost) { try await control.setRouteLocation(first) }
+        #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 2)
+        #expect(await control.testConnection() == .ready)
+        #expect(ffi.calls.suffix(5) == [.close, .connect(.rppairing), .developerMode, .lookup, .open])
+        #expect(ffi.writes == [first, first])
+
+        try await control.clear()
+        #expect(ffi.calls.last == .clear)
+    }
+
+    @Test func setupTestSurvivesDismissalAndSharesTheInFlightAttempt() async {
+        let ffi = FakeDeviceFFI(mounted: false)
+        let (preparations, started) = AsyncStream<Void>.makeStream()
+        let (releases, release) = AsyncStream<Void>.makeStream()
+        let link = DeviceLink(ffi: ffi) { _ in
+            started.yield(())
+            for await _ in releases { break }
+        }
+        let control = IDevicePhoneLocationControl(link: link, loadPairing: { pairing }, automaticallyResends: false)
+        var preparation = preparations.makeAsyncIterator()
+        let firstTest = Task { await control.testConnection() }
+        _ = await preparation.next()
+        #expect(control.isTestingConnection)
+        firstTest.cancel()
+
+        let (joins, joined) = AsyncStream<Void>.makeStream()
+        var join = joins.makeAsyncIterator()
+        let secondTest = Task {
+            joined.yield(())
+            return await control.testConnection()
+        }
+        _ = await join.next()
+        release.finish()
+
+        #expect(await firstTest.value == .ready)
+        #expect(await secondTest.value == .ready)
+        #expect(!control.isTestingConnection)
+        #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 1)
+        #expect(ffi.calls.filter { $0 == .open }.count == 1)
+    }
+
+    @Test func foregroundCheckProbesHealthyIdleTunnelAndRecoversDeadOne() async throws {
+        let ffi = FakeDeviceFFI(openFaults: [nil, nil, .connectionLost])
+        let link = DeviceLink(ffi: ffi)
+        let control = IDevicePhoneLocationControl(link: link, automaticallyResends: false)
+        try await control.connect(pairing: pairing)
+
+        await control.refreshLocationConnectionAfterBackground()
+        #expect(ffi.calls.suffix(2) == [.open, .open])
+        #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 1)
+
+        await control.refreshLocationConnectionAfterBackground()
+        #expect(ffi.calls.suffix(6) == [.open, .close, .connect(.rppairing), .developerMode, .lookup, .open])
+        #expect(ffi.writes.isEmpty)
+        #expect(await link.status == .ready)
+    }
+
+    @Test func foregroundCheckRetriesConfirmedHeldPointOnARebuiltTunnel() async throws {
+        let ffi = FakeDeviceFFI(faults: [nil, .connectionLost])
+        let link = DeviceLink(ffi: ffi)
+        let control = IDevicePhoneLocationControl(link: link, automaticallyResends: false)
+        try await control.connect(pairing: pairing)
+        try await control.setLocation(first)
+
+        await control.refreshLocationConnectionAfterBackground()
+
+        #expect(ffi.calls.filter { $0 == .connect(.rppairing) }.count == 2)
+        #expect(ffi.writes == [first, first, first])
+        #expect(await link.status == .ready)
     }
 
     @Test func restoresAfterADropWithoutReapplyingTheFakeLocation() async throws {
@@ -375,10 +480,11 @@ private struct ResendClock: Sendable {
         stored.file = PairingFile(data: Data([2]), kind: .lockdown, udid: "replacement")
         #expect(await control.testConnection() == .ready)
         #expect(!ffi.calls.contains(.connect(.lockdown)))
+        #expect(ffi.writes == [first, first])
         #expect(await control.reloadPairing())
         #expect(ffi.calls.contains(.connect(.lockdown)))
         await #expect(throws: DeviceLinkError.disconnected) { try await control.resendTick(at: first) }
-        #expect(ffi.writes == [first])
+        #expect(ffi.writes == [first, first])
     }
 
     @Test func testConnectionReadsPairingAndReportsItMissing() async {

@@ -197,6 +197,7 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
         pairingForMount = nil
         if let imageMounter { image_mounter_free(imageMounter) }
         imageMounter = nil
+        closeLocationSimulation()
         try check(remote_server_connect_rsd(adapter, handshake, &remoteServer),
                   step: "Connect to location service over RSD", category: .location,
                   otherwise: .failure("Parrot couldn’t open the iPhone’s location service. Reconnect in Setup."))
@@ -219,17 +220,21 @@ final class IDeviceFFI: DeviceFFI, @unchecked Sendable {
                   otherwise: .connectionLost)
     }
 
-    func disconnect() {
+    private func closeLocationSimulation() {
         if let simulation { location_simulation_free(simulation) }
         if let remoteServer { remote_server_free(remoteServer) }
+        simulation = nil
+        remoteServer = nil
+    }
+
+    func disconnect() {
+        closeLocationSimulation()
         if let imageMounter { image_mounter_free(imageMounter) }
         if let handshake { rsd_handshake_free(handshake) }
         if let adapter {
             _ = takeError(adapter_close(adapter), step: "Close developer tunnel", category: .connection)
             adapter_free(adapter)
         }
-        simulation = nil
-        remoteServer = nil
         imageMounter = nil
         handshake = nil
         adapter = nil

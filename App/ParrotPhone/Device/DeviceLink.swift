@@ -57,7 +57,7 @@ enum DeviceLinkError: LocalizedError, Equatable, Sendable {
     }
 
     func shouldRetryLocationCommand(hasPairing: Bool, alreadyRetried: Bool) -> Bool {
-        self == .connectionLost && hasPairing && !alreadyRetried
+        (self == .connectionLost || self == .disconnected) && hasPairing && !alreadyRetried
     }
 
     var status: DeviceLinkStatus {
@@ -93,7 +93,6 @@ actor DeviceLink {
     private var preparing = false
     private var listeners: [UUID: AsyncStream<DeviceLinkStatus>.Continuation] = [:]
     private var tunnelOpen = false
-    private var lastLocationActivity: ContinuousClock.Instant?
     private(set) var status: DeviceLinkStatus = .disconnected
 
     init(
@@ -183,7 +182,6 @@ actor DeviceLink {
                 }
             }
             try ffi.openLocationSimulation()
-            lastLocationActivity = .now
             publish(.ready)
         } catch {
             ParrotLog.failure(.connection, "DeviceLink.prepareLocationSimulation", error)
@@ -209,14 +207,22 @@ actor DeviceLink {
         publish(error.status)
     }
 
-    func refreshLocationConnectionIfIdle(pairing: PairingFile, holding coordinate: Coordinate?) async throws {
-        guard status == .ready, let lastLocationActivity,
-              ContinuousClock.now - lastLocationActivity >= .seconds(60) else { return }
-        ParrotLog.write(.connection, "Refreshing idle location service after foregrounding")
+    func checkLocationConnection(pairing: PairingFile, holding coordinate: Coordinate?) async throws {
+        try Task.checkCancellation()
+        guard !preparing else { throw DDIDownloader.Failure.busy }
         if let coordinate {
-            // The service has no ping. A write of the held point checks the existing channel.
+            // The location protocol has no ping. Re-send only a confirmed, held fix.
             try await setLocation(coordinate, reconnectWith: pairing)
+        } else if status == .ready, tunnelOpen {
+            do {
+                // Open a fresh location channel over RSD without changing the location.
+                try ffi.openLocationSimulation()
+            } catch {
+                ParrotLog.write(.connection, "Location service probe failed; rebuilding developer tunnel", level: .warning)
+                try await connect(pairing: pairing, recovering: true)
+            }
         } else {
+            ParrotLog.write(.connection, "No active developer tunnel; reconnecting", level: .warning)
             try await connect(pairing: pairing, recovering: true)
         }
     }
@@ -242,22 +248,31 @@ actor DeviceLink {
     private func performLocationCommand(
         _ step: String, pairing: PairingFile?, _ command: () throws(DeviceLinkError) -> Void
     ) async throws {
-        guard status == .ready, tunnelOpen, !preparing else {
-            ParrotLog.write(.location, "\(step) rejected: device disconnected", level: .error)
-            throw DeviceLinkError.disconnected
-        }
+        try Task.checkCancellation()
+        guard !preparing else { throw DDIDownloader.Failure.busy }
         var alreadyRetried = false
+        if status != .ready || !tunnelOpen {
+            guard let pairing else {
+                ParrotLog.write(.location, "\(step) rejected: device disconnected", level: .error)
+                throw DeviceLinkError.disconnected
+            }
+            ParrotLog.write(.connection, "No active developer tunnel; reconnecting before \(step)", level: .warning)
+            alreadyRetried = true
+            try await connect(pairing: pairing, recovering: true)
+        }
         while true {
+            try Task.checkCancellation()
             do {
                 try command()
-                lastLocationActivity = .now
+                if alreadyRetried { ParrotLog.write(.location, "\(step) succeeded after reconnecting") }
                 return
             } catch {
                 if error.shouldRetryLocationCommand(hasPairing: pairing != nil, alreadyRetried: alreadyRetried),
                    let pairing, !Task.isCancelled {
-                    ParrotLog.write(.connection, "Location command lost connection; attempting to reconnect", level: .warning)
+                    ParrotLog.write(.connection, "\(step) lost connection; rebuilding developer tunnel", level: .warning)
                     alreadyRetried = true
                     try await connect(pairing: pairing, recovering: true)
+                    ParrotLog.write(.location, "Retrying \(step) after reconnecting")
                     continue
                 }
                 ParrotLog.write(.location, "\(step) failed: \(error.localizedDescription)", level: .error)
@@ -281,7 +296,6 @@ actor DeviceLink {
     private func closeTunnel() {
         ffi.disconnect()
         tunnelOpen = false
-        lastLocationActivity = nil
     }
 
     private func publish(_ next: DeviceLinkStatus) {
