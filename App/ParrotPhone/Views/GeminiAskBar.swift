@@ -84,8 +84,8 @@ struct GeminiAskBar: View {
 
     private var steps: some View {
         VStack(alignment: .leading, spacing: 3) {
-            ForEach(conversation.steps.indices, id: \.self) { index in
-                let step = conversation.steps[index]
+            // Rows carry their own step: Start clears `steps` while these rows may still be on screen.
+            ForEach(Array(conversation.steps.enumerated()), id: \.offset) { index, step in
                 if step.setup.endsOnArrival {
                     Text("\(index + 1). \(step.setup.title) · Est. \(step.minutes) min, ends on arrival")
                 } else if step.minutes == 0 {
