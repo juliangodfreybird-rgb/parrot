@@ -12,15 +12,16 @@ wander around a town or park, or act out a day at a house.
 
 ## Install
 
-The quickest way is to paste this into Terminal. It downloads the latest release
-into Applications, clears the first-open warning and opens Parrot. Quit Parrot
-first if you are updating.
+With [Homebrew](https://brew.sh):
 
 ```bash
-curl -fL -o /tmp/Parrot.zip https://github.com/juliangodfreybird-rgb/parrot/releases/latest/download/Parrot.zip && rm -rf /Applications/Parrot.app && ditto -x -k /tmp/Parrot.zip /Applications && xattr -dr com.apple.quarantine /Applications/Parrot.app; open /Applications/Parrot.app
+brew install --cask juliangodfreybird-rgb/parrot/parrot
 ```
 
-To get the drag-to-Applications window instead:
+Already dragged Parrot into Applications yourself? Quit it and add `--force` to
+replace that copy. Update later with `brew upgrade --cask parrot`.
+
+Without Homebrew, this opens the drag-to-Applications window:
 
 ```bash
 curl -fL -o /tmp/Parrot.dmg https://github.com/juliangodfreybird-rgb/parrot/releases/latest/download/Parrot.dmg && open /tmp/Parrot.dmg
