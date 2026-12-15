@@ -28,7 +28,7 @@ curl -fL -o /tmp/Parrot.dmg https://github.com/juliangodfreybird-rgb/parrot/rele
 
 Or install it by hand:
 
-1. Open `Parrot-1.1.dmg` from the Releases page and drag **Parrot** onto
+1. Open `Parrot.dmg` from the Releases page and drag **Parrot** onto
    **Applications**. Keep it in `/Applications`.
 2. The first time you open it, macOS says it can't verify the app, because
    Parrot is free and not notarized by Apple. To allow it:
