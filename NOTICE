@@ -28,3 +28,6 @@ OpenCelliD (CC BY-SA 4.0)
   Downloaded with the user's own API token and stored on the user's Mac.
 
 Apple Maps tiles and search are provided by Apple MapKit under Apple's terms.
+
+The iPhone installer (isideload, MacAnisette and their dependencies) carries the
+licenses listed in installer/THIRD_PARTY_NOTICES.md.

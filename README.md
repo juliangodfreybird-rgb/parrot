@@ -12,9 +12,24 @@ wander around a town or park, or act out a day at a house.
 
 ## Install
 
-1. Open the `Parrot-1.0.dmg` you were given and drag **Parrot** onto
-   **Applications** (or unzip `Parrot-1.0.zip` and move `Parrot.app` into
-   `/Applications`). Keep it in `/Applications`.
+The quickest way is to paste this into Terminal. It downloads the latest release
+into Applications, clears the first-open warning and opens Parrot. Quit Parrot
+first if you are updating.
+
+```bash
+curl -fL -o /tmp/Parrot.zip https://github.com/juliangodfreybird-rgb/parrot/releases/latest/download/Parrot.zip && rm -rf /Applications/Parrot.app && ditto -x -k /tmp/Parrot.zip /Applications && xattr -dr com.apple.quarantine /Applications/Parrot.app; open /Applications/Parrot.app
+```
+
+To get the drag-to-Applications window instead:
+
+```bash
+curl -fL -o /tmp/Parrot.dmg https://github.com/juliangodfreybird-rgb/parrot/releases/latest/download/Parrot.dmg && open /tmp/Parrot.dmg
+```
+
+Or install it by hand:
+
+1. Open `Parrot-1.1.dmg` from the Releases page and drag **Parrot** onto
+   **Applications**. Keep it in `/Applications`.
 2. The first time you open it, macOS says it can't verify the app, because
    Parrot is free and not notarized by Apple. To allow it:
    - macOS 15 or later: open Parrot once, then go to **System Settings →
@@ -41,6 +56,15 @@ service** removes it; restore your real location first.
 Then plug in and unlock the phone, tap **Trust**, turn on Developer Mode, and
 let Parrot prepare the developer tools (a few minutes, internet needed).
 
+## Install Parrot on your iPhone
+
+Plug in and unlock the iPhone, then choose **Install on iPhone…** in the Mac
+app and sign in with your Apple ID. With a free Apple ID the iPhone app expires
+after 7 days. Tick **Remember for automatic renewal** and Parrot renews it while
+the Mac app is running and the phone is on USB or the same Wi-Fi. Your Apple ID
+and password are then saved in this Mac's Keychain. Details:
+[installer/README.md](installer/README.md).
+
 ## Using Parrot
 
 - **Teleport**: search or click the map, then go there. Drop a pin by clicking.
@@ -62,17 +86,19 @@ let Parrot prepare the developer tools (a few minutes, internet needed).
 
 ## Privacy
 
-No analytics or accounts. Parrot contacts:
+No analytics or Parrot accounts. Parrot contacts:
 
 - Valhalla (routing) and Overpass (map data), both OpenStreetMap-based public
   services, only when **Use real roads** is on, and for Wander.
 - OpenCelliD only when you download cell towers. Your routes are never sent.
 - Apple Maps for map tiles and place search.
+- Apple sign-in and developer services, only when you install or renew the
+  iPhone app.
 - PyPI and the Python release host, only during setup or Repair.
 
 ## Security
 
-Parrot has an ad-hoc signature, not Apple notarization. Accepted risks: malware
+Parrot is self-signed, without Apple notarization. Accepted risks: malware
 on your Mac account could tamper with the app and gain root if you approve the
 password prompt; the service runs third-party Python as root (pinned and
 hash-checked, but not audited); and local processes running as you can use the

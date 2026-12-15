@@ -33,7 +33,9 @@ esac
 echo "Architectures: $ARCHS_BUILT"
 
 # Preserve the signed anisette helper bytes pinned by the Rust installer.
-codesign --force --sign - "$APP"
+# A stable identity keeps saved Keychain items readable across updates.
+codesign --force --sign "${PARROT_SIGN_IDENTITY:-Parrot Local Signing}" \
+  --preserve-metadata=identifier,entitlements,flags,runtime "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 ZIP="$DIST/Parrot-$VERSION.zip"
